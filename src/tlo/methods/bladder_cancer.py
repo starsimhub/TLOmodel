@@ -5,45 +5,27 @@ Limitations to note:
 * Needs to represent the DxTest 'cystoscopy_blood_urine_bladder_cancer' requires use of a cystoscope
 * Footprints of HSI -- pending input from expert on resources required.
 """
-from __future__ import annotations
-
-from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional
-
-import pandas as pd
-
-from tlo import DateOffset, Module, Parameter, Property, Types, logging
-from tlo.analysis.utils import get_counts_by_sex_and_age_group
-from tlo.events import IndividualScopeEventMixin, PopulationScopeEventMixin, RegularEvent
+from tlo import Module, Parameter, Property, Types, logging
+from tlo.events import IndividualScopeEventMixin
 from tlo.lm import LinearModel, LinearModelType, Predictor
-from tlo.methods import Metadata
-from tlo.methods.cancer_consumables import get_consumable_item_codes_cancers
+from tlo.methods import Metadata, cancer_common
 from tlo.methods.causes import Cause
-from tlo.methods.demography import InstantaneousDeath
-from tlo.methods.dxmanager import DxTest
 from tlo.methods.hsi_event import HSI_Event
 from tlo.methods.hsi_generic_first_appts import GenericFirstAppointmentsMixin
-from tlo.methods.symptommanager import Symptom
-from tlo.util import read_csv_files
 
-if TYPE_CHECKING:
-    from tlo.methods.hsi_generic_first_appts import HSIEventScheduler
-    from tlo.population import IndividualProperties
-
+# NB. The events defined in this module log (via `cancer_common`) to this logger
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 
-class BladderCancer(Module, GenericFirstAppointmentsMixin):
-    """Bladder Cancer Disease Module"""
+class BladderCancer(cancer_common.CancerModuleMixin, Module, GenericFirstAppointmentsMixin):
+    """Bladder Cancer Disease Module (the logic common to the cancer modules is in `cancer_common`)"""
 
-    def __init__(self, name=None):
-        super().__init__(name)
-        self.linear_models_for_progession_of_bc_status = dict()
-        self.lm_onset_blood_urine = None
-        self.lm_onset_pelvic_pain = None
-        self.daly_wts = dict()
-        self.item_codes_bladder_can = dict()
+    # Names retained for attributes now held in common containers
+    linear_models_for_progession_of_bc_status = cancer_common.alias('progression_lms')
+    lm_onset_blood_urine = cancer_common.alias('onset_lms', 'blood_urine')
+    lm_onset_pelvic_pain = cancer_common.alias('onset_lms', 'pelvic_pain')
+    item_codes_bladder_can = cancer_common.alias('item_codes')
 
     INIT_DEPENDENCIES = {'Demography', 'Lifestyle', 'HealthSystem', 'SymptomManager'}
 
@@ -242,46 +224,42 @@ class BladderCancer(Module, GenericFirstAppointmentsMixin):
         )
     }
 
-    def read_parameters(self, resourcefilepath: Optional[Path] = None):
-        """Setup parameters used by the module, now including disability weights"""
+    # ----- Configuration of the common logic (see `cancer_common.CancerModuleMixin`) -----
+    PREFIX = 'bc'
+    RESOURCE_FILE = "ResourceFile_Bladder_Cancer"
+    SYMPTOMS = (
+        ('blood_urine', 'odds_ratio_health_seeking_blood_urine', True),
+        ('pelvic_pain', 'odds_ratio_health_seeking_pelvic_pain', True),
+    )
+    INIT_STAGE_PARAM = 'init_prop_bladder_cancer_stage'
+    INIT_SYMPTOM_PARAMS = (
+        ('blood_urine', 'init_prop_blood_urine_bladder_cancer_by_stage'),
+        ('pelvic_pain', 'init_prop_pelvic_pain_bladder_cancer_by_stage'),
+    )
+    # NB. Only those with the symptom blood_urine are diagnosed at initialisation
+    INIT_DIAGNOSIS = ('blood_urine', 'init_prop_with_blood_urine_diagnosed_bladder_cancer_by_stage')
+    INIT_TREATMENT_PARAM = 'init_prop_treatment_status_bladder_cancer'
+    # NB. The stage at which treatment is begun at initialisation is assumed to be t2p (not the current stage)
+    INIT_STAGE_TREATED = 't2p'
+    INITIAL_POLLING_DELAY_MONTHS = 'delay_initial_main_polling_event_days'
+    POLLING_FREQUENCY_MONTHS = 'main_polling_frequency_months'
+    DEATH_PARAM = 'r_death_bladder_cancer'
+    # Diagnostic tests representing the use of a cystoscope to diagnose bladder cancer, conditional on the test being
+    # done only to persons with the symptom 'blood_urine' or 'pelvic_pain'.
+    DX_TESTS = {
+        'cystoscopy_for_bladder_cancer_given_blood_urine': 'sensitivity_of_cystoscopy_for_bladder_cancer_blood_urine',
+        'cystoscopy_for_bladder_cancer_given_pelvic_pain': 'sensitivity_of_cystoscopy_for_bladder_cancer_pelvic_pain',
+    }
+    # todo: may need to consider reducing daly weight for early (tis_t1) as physical symptoms are unlikely
+    DALY_WT_KEYS = ('tis_t1_t2p', 'tis_t1_t2p_treated', 'metastatic', 'metastatic_palliative_care')
+    PALLIATIVE_CARE_DALY_WT_SAME_AS = 'tis_t1_t2p'
+    DALY_STAGES = ('tis_t1', 't2p')
+    INIT_PALLIATIVE_CARE_TIMING = ('initial_polling_start_months_palliative_care',
+                                   'initial_polling_start_delay_weeks_palliative_care')
+    MIN_AGE_INVESTIGATION = 'min_age_investigation'
 
-        # Update parameters from the resourcefile
-        self.load_parameters_from_dataframe(
-            read_csv_files(resourcefilepath / "ResourceFile_Bladder_Cancer",
-                           files="parameter_values")
-        )
-
-        # Register Symptom that this module will use
-        self.sim.modules['SymptomManager'].register_symptom(
-            Symptom(name='blood_urine',
-                    odds_ratio_health_seeking_in_adults=self.parameters['odds_ratio_health_seeking_blood_urine'],
-                    no_healthcareseeking_in_children=True)
-        )
-        # Register Symptom that this module will use
-        self.sim.modules['SymptomManager'].register_symptom(
-            Symptom(name='pelvic_pain',
-                    odds_ratio_health_seeking_in_adults=self.parameters['odds_ratio_health_seeking_pelvic_pain'],
-                    no_healthcareseeking_in_children=True)
-        )
-
-    def initialise_population(self, population):
-        """Set property values for the initial population."""
-        df = population.props  # a shortcut to the data-frame
+    def _lm_init_any_stage(self, intercept):
         p = self.parameters
-
-        # defaults
-        df.loc[df.is_alive, "bc_status"] = "none"
-        df.loc[df.is_alive, "bc_date_diagnosis"] = pd.NaT
-        df.loc[df.is_alive, "bc_date_treatment"] = pd.NaT
-        df.loc[df.is_alive, "bc_stage_at_which_treatment_given"] = "none"
-        df.loc[df.is_alive, "bc_date_palliative_care"] = pd.NaT
-        df.loc[df.is_alive, "bc_date_death"] = pd.NaT
-
-        # -------------------- bc_status -----------
-        # Determine who has cancer at ANY cancer stage:
-        # check parameters are sensible: probability of having any cancer stage cannot exceed 1.0
-        assert sum(p['init_prop_bladder_cancer_stage']) <= 1.0
-
         predictors = [
             Predictor('li_tob').when(True, p['rp_bladder_cancer_tobacco']),
             Predictor('age_years', conditions_are_mutually_exclusive=True)
@@ -290,160 +268,13 @@ class BladderCancer(Module, GenericFirstAppointmentsMixin):
             .when('.between(70,120)', p['rp_bladder_cancer_agege70'])
             .when('.between(0,14)', 0.0)
         ]
-
         conditional_predictors = [
             Predictor('ss_sh_infection_status').when('High-infection', p['rp_bladder_cancer_schisto_h']),
         ] if "Schisto" in self.sim.modules else []
+        return LinearModel(LinearModelType.MULTIPLICATIVE, intercept, *(predictors + conditional_predictors))
 
-        lm_init_bc_status_any_stage = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            sum(p['init_prop_bladder_cancer_stage']),
-            *(predictors + conditional_predictors)
-        )
-
-        bc_status_any_stage = lm_init_bc_status_any_stage.predict(df.loc[df.is_alive], self.rng)
-
-        # Determine the stage of the cancer for those who do have a cancer:
-        if bc_status_any_stage.sum():
-            sum_probs = sum(p['init_prop_bladder_cancer_stage'])
-            if sum_probs > 0:
-                prob_by_stage_of_cancer_if_cancer = [i / sum_probs for i in p['init_prop_bladder_cancer_stage']]
-                assert (sum(prob_by_stage_of_cancer_if_cancer) - 1.0) < 1e-10
-                df.loc[bc_status_any_stage, "bc_status"] = self.rng.choice(
-                    [val for val in df.bc_status.cat.categories if val != 'none'],
-                    size=bc_status_any_stage.sum(),
-                    p=prob_by_stage_of_cancer_if_cancer
-                )
-
-        # -------------------- SYMPTOMS -----------
-        # ----- Impose the symptom of random sample of those in each cancer stage to have the symptom of blood_urine:
-        lm_init_blood_urine = LinearModel.multiplicative(
-            Predictor(
-                'bc_status',
-                conditions_are_mutually_exclusive=True,
-                conditions_are_exhaustive=True,
-            )
-            .when("none", 0.0)
-            .when("tis_t1", p['init_prop_blood_urine_bladder_cancer_by_stage'][0])
-            .when("t2p", p['init_prop_blood_urine_bladder_cancer_by_stage'][1])
-            .when("metastatic", p['init_prop_blood_urine_bladder_cancer_by_stage'][2])
-        )
-        has_blood_urine_at_init = lm_init_blood_urine.predict(df.loc[df.is_alive], self.rng)
-        self.sim.modules['SymptomManager'].change_symptom(
-            person_id=has_blood_urine_at_init.index[has_blood_urine_at_init].tolist(),
-            symptom_string='blood_urine',
-            add_or_remove='+',
-            disease_module=self
-        )
-
-        # ----- Impose the symptom of random sample of those in each cancer stage to have the symptom of pelvic pain:
-        lm_init_pelvic_pain = LinearModel.multiplicative(
-            Predictor(
-                'bc_status',
-                conditions_are_mutually_exclusive=True,
-                conditions_are_exhaustive=True,
-            )
-            .when("none", 0.0)
-            .when("tis_t1", p['init_prop_pelvic_pain_bladder_cancer_by_stage'][0])
-            .when("t2p", p['init_prop_pelvic_pain_bladder_cancer_by_stage'][1])
-            .when("metastatic", p['init_prop_pelvic_pain_bladder_cancer_by_stage'][2])
-        )
-        has_pelvic_pain_at_init = lm_init_pelvic_pain.predict(df.loc[df.is_alive], self.rng)
-        self.sim.modules['SymptomManager'].change_symptom(
-            person_id=has_pelvic_pain_at_init.index[has_pelvic_pain_at_init].tolist(),
-            symptom_string='pelvic_pain',
-            add_or_remove='+',
-            disease_module=self
-        )
-
-        # -------------------- bc_date_diagnosis -----------
-        lm_init_diagnosed = LinearModel.multiplicative(
-            Predictor(
-                'bc_status',
-                conditions_are_mutually_exclusive=True,
-                conditions_are_exhaustive=True,
-            )
-            .when("none", 0.0)
-            .when("tis_t1", p['init_prop_with_blood_urine_diagnosed_bladder_cancer_by_stage'][0])
-            .when("t2p", p['init_prop_with_blood_urine_diagnosed_bladder_cancer_by_stage'][1])
-            .when("metastatic", p['init_prop_with_blood_urine_diagnosed_bladder_cancer_by_stage'][2])
-        )
-        ever_diagnosed = lm_init_diagnosed.predict(df.loc[df.is_alive], self.rng)
-
-        # ensure that persons who have not ever had the symptom blood_urine are diagnosed:
-        ever_diagnosed.loc[~has_blood_urine_at_init] = False
-
-        # For those that have been diagnosed, set date of diagnosis to today's date
-        df.loc[ever_diagnosed, "bc_date_diagnosis"] = self.sim.date
-
-        # -------------------- bc_date_treatment -----------
-        lm_init_treatment_for_those_diagnosed = LinearModel.multiplicative(
-            Predictor(
-                'bc_status',
-                conditions_are_mutually_exclusive=True,
-                conditions_are_exhaustive=True,
-            )
-            .when("none", 0.0)
-            .when("tis_t1", p['init_prop_treatment_status_bladder_cancer'][0])
-            .when("t2p", p['init_prop_treatment_status_bladder_cancer'][1])
-            .when("metastatic", p['init_prop_treatment_status_bladder_cancer'][2])
-        )
-        treatment_initiated = lm_init_treatment_for_those_diagnosed.predict(df.loc[df.is_alive], self.rng)
-
-        # prevent treatment having been initiated for anyone who is not yet diagnosed
-        treatment_initiated.loc[pd.isnull(df.bc_date_diagnosis)] = False
-
-        # assume that the stage at which treatment is begun is the stage the person is in now;
-        # df.loc[treatment_initiated, "bc_stage_at_which_treatment_given"] = df.loc[treatment_initiated, "bc_status"]
-        df.loc[treatment_initiated, "bc_stage_at_which_treatment_given"] = "t2p"
-
-        # set date at which treatment began: same as diagnosis (NB. no HSI is established for this)
-        df.loc[treatment_initiated, "bc_date_treatment"] = df.loc[treatment_initiated, "bc_date_diagnosis"]
-
-        # -------------------- bc_date_palliative_care -----------
-        in_metastatic_diagnosed = df.index[
-            df.is_alive &
-            (df.bc_status == 'metastatic') &
-            ~pd.isnull(df.bc_date_diagnosis)
-            ]
-
-        select_for_care = self.rng.random_sample(size=len(in_metastatic_diagnosed)) < p['init_prob_palliative_care']
-        select_for_care = in_metastatic_diagnosed[select_for_care]
-
-        # set date of palliative care being initiated: same as diagnosis (NB. future HSI will be scheduled for this)
-        df.loc[select_for_care, "bc_date_palliative_care"] = df.loc[select_for_care, "bc_date_diagnosis"]
-
-    def initialise_simulation(self, sim):
-        """
-        * Schedule the main polling event
-        * Schedule the main logging event
-        * Define the LinearModels
-        * Define the Diagnostic used
-        * Define the Disability-weights
-        * Schedule the palliative care appointments for those that are on palliative care at initiation
-        """
-        # We call the following function to store the required consumables for the simulation run within the appropriate
-        # dictionary
-        self.item_codes_bladder_can = get_consumable_item_codes_cancers(self)
-
-        # ----- SCHEDULE LOGGING EVENTS -----
-        # Schedule logging event to happen immediately
-        sim.schedule_event(BladderCancerLoggingEvent(self), sim.date + DateOffset(months=0))
-
-        # ----- SCHEDULE MAIN POLLING EVENTS -----
-        # Schedule main polling event to happen immediately
-        sim.schedule_event(BladderCancerMainPollingEvent(self), sim.date +
-                           DateOffset(months=self.parameters['delay_initial_main_polling_event_days']))
-
-        # ----- LINEAR MODELS -----
-        # Define LinearModels for the progression of cancer, in each 3 month period
-        # NB. The effect being produced is that treatment only has the effect for during the stage at which the
-        # treatment was received.
-
-        df = sim.population.props
+    def _build_progression_lms(self):
         p = self.parameters
-        lm = self.linear_models_for_progession_of_bc_status
-
         predictors = [
             Predictor('age_years', conditions_are_mutually_exclusive=True)
             .when('.between(30,49)', p['rp_bladder_cancer_age3049'])
@@ -455,230 +286,41 @@ class BladderCancer(Module, GenericFirstAppointmentsMixin):
             # Predictor('tmp_').when(True, p['rr_tis_t1_bladder_cancer_none_ex_alc']),
             Predictor('bc_status').when('none', 1.0).otherwise(0.0),
         ]
-
         conditional_predictors = [
             Predictor('ss_sh_infection_status').when('High-infection', p['rp_bladder_cancer_schisto_h']),
         ] if "Schisto" in self.sim.modules else []
+        return {
+            'tis_t1': LinearModel(LinearModelType.MULTIPLICATIVE, p['r_tis_t1_bladder_cancer_none'],
+                                  *(predictors + conditional_predictors)),
+            't2p': self._progression_lm(p['r_t2p_bladder_cancer_tis_t1'],
+                                        p['rr_t2p_bladder_cancer_undergone_curative_treatment'], 'tis_t1'),
+            'metastatic': self._progression_lm(p['r_metastatic_t2p_bladder_cancer'],
+                                               p['rr_metastatic_undergone_curative_treatment'], 't2p'),
+        }
 
-        lm["tis_t1"] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_tis_t1_bladder_cancer_none'],
-            *(predictors + conditional_predictors)
-        )
-
-        lm['t2p'] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_t2p_bladder_cancer_tis_t1'],
-            Predictor('had_treatment_during_this_stage',
-                      external=True).when(True, p['rr_t2p_bladder_cancer_undergone_curative_treatment']),
-            Predictor('bc_status').when('tis_t1', 1.0)
-            .otherwise(0.0)
-        )
-
-        lm['metastatic'] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_metastatic_t2p_bladder_cancer'],
-            Predictor('had_treatment_during_this_stage',
-                      external=True).when(True, p['rr_metastatic_undergone_curative_treatment']),
-            Predictor('bc_status').when('t2p', 1.0)
-            .otherwise(0.0)
-        )
-
-        # Check that the dict labels are correct as these are used to set the value of bc_status
-        assert set(lm).union({'none'}) == set(df.bc_status.cat.categories)
-
-        # Linear Model for the onset of blood_urine, in each 3 month period
-        self.lm_onset_blood_urine = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_blood_urine_tis_t1_bladder_cancer'],
-            Predictor(
-                'bc_status',
-                conditions_are_mutually_exclusive=True,
-                conditions_are_exhaustive=True,
-            )
-            .when('tis_t1', 1.0)
-            .when('t2p', p['rr_blood_urine_t2p_bladder_cancer'])
-            .when('metastatic', p['rr_blood_urine_metastatic_bladder_cancer'])
-            .when('none', 0.0)
-        )
-
-        # Linear Model for the onset of pelvic_pain, in each 3 month period
-        self.lm_onset_pelvic_pain = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_pelvic_pain_tis_t1_bladder_cancer'],
-            Predictor(
-                'bc_status',
-                conditions_are_mutually_exclusive=True,
-                conditions_are_exhaustive=True,
-            )
-            .when('tis_t1', 1.0)
-            .when('t2p', p['rr_pelvic_pain_t2p_bladder_cancer'])
-            .when('metastatic', p['rr_pelvic_pain_metastatic_bladder_cancer'])
-            .when('none', 0.0)
-        )
-
-        # ----- DX TESTS -----
-        # Create the diagnostic test representing the use of a cytoscope to diagnose bladder cancer
-        # This properties of conditional on the test being done only to persons with the Symptom, 'blood_urine'.
-
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            cystoscopy_for_bladder_cancer_given_blood_urine=DxTest(
-                property='bc_status',
-                sensitivity=self.parameters['sensitivity_of_cystoscopy_for_bladder_cancer_blood_urine'],
-                target_categories=["tis_t1", "t2p", "metastatic"]
-            )
-        )
-
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            cystoscopy_for_bladder_cancer_given_pelvic_pain=DxTest(
-                property='bc_status',
-                sensitivity=self.parameters['sensitivity_of_cystoscopy_for_bladder_cancer_pelvic_pain'],
-                target_categories=["tis_t1", "t2p", "metastatic"]
-            )
-        )
-
-        # ----- DISABILITY-WEIGHT -----
-        if "HealthBurden" in self.sim.modules:
-            health_burden = self.sim.modules["HealthBurden"]
-
-            # For those with cancer (any stage prior to metastatic) and never treated
-            self.daly_wts["tis_t1_t2p"] = health_burden.get_daly_weight(
-                sequlae_code=550
-                # todo: may need to consider reducing daly weight for early (tis_t1) as physical symptoms are unlikely
-                # "Diagnosis and primary therapy phase of bladder cancer":
-                # "Cancer, diagnosis and primary therapy ","has pain, nausea, fatigue, weight loss and high anxiety."
-            )
-
-            # For those with cancer (any stage prior to metastatic) and has been treated
-            self.daly_wts["tis_t1_t2p_treated"] = health_burden.get_daly_weight(
-                sequlae_code=547
-                # "Controlled phase of bladder cancer,Generic uncomplicated disease":
-                # "worry and daily medication,has a chronic disease that requires medication every day and causes some
-                #  worry but minimal interference with daily activities".
-            )
-
-            # For those in metastatic: no palliative care
-            self.daly_wts["metastatic"] = health_burden.get_daly_weight(
-                sequlae_code=549
-                # "Metastatic phase of esophageal cancer:
-                # "Cancer, metastatic","has severe pain, extreme fatigue, weight loss and high anxiety."
-            )
-
-            # For those in metastatic: with palliative care
-            self.daly_wts["metastatic_palliative_care"] = self.daly_wts["tis_t1_t2p"]
-            # By assumption, we say that that the weight for those in metastatic with palliative care is the same as
-            # that for those with earlier stage cancers. (this may be over-optimistic)
-
-        # ----- HSI FOR PALLIATIVE CARE -----
-        on_palliative_care_at_initiation = df.index[df.is_alive & ~pd.isnull(df.bc_date_palliative_care)]
-        for person_id in on_palliative_care_at_initiation:
-            self.sim.modules['HealthSystem'].schedule_hsi_event(
-                hsi_event=HSI_BladderCancer_PalliativeCare(module=self, person_id=person_id),
-                priority=0,
-                topen=self.sim.date +
-                      DateOffset(months=self.parameters['initial_polling_start_months_palliative_care']),
-                tclose=self.sim.date +
-                       DateOffset(months=self.parameters['initial_polling_start_months_palliative_care'])
-                       + DateOffset(weeks=self.parameters['initial_polling_start_delay_weeks_palliative_care'])
-            )
-
-    def on_birth(self, mother_id, child_id):
-        """Initialise properties for a newborn individual.
-        :param mother_id: the mother for this child
-        :param child_id: the new child
-        """
-        df = self.sim.population.props
-        df.at[child_id, "bc_status"] = "none"
-        df.at[child_id, "bc_date_diagnosis"] = pd.NaT
-        df.at[child_id, "bc_date_treatment"] = pd.NaT
-        df.at[child_id, "bc_stage_at_which_treatment_given"] = "none"
-        df.at[child_id, "bc_date_palliative_care"] = pd.NaT
-        df.at[child_id, "bc_date_death"] = pd.NaT
-
-    def on_hsi_alert(self, person_id, treatment_id):
-        pass
-
-    def report_daly_values(self):
-        # This must send back a dataframe that reports on the HealthStates for all individuals over the past month
-
-        df = self.sim.population.props  # shortcut to population properties dataframe for alive persons
-
-        disability_series_for_alive_persons = pd.Series(index=df.index[df.is_alive], data=0.0)
-
-        # Assign daly_wt to those with cancer stages before metastatic and have either never been treated or
-        # are no longer in the stage in which they were treated
-        disability_series_for_alive_persons.loc[
-            (
-                (df.bc_status == "tis_t1") | (df.bc_status == "t2p")
-            )
-        ] = self.daly_wts['tis_t1_t2p']
-
-        # Assign daly_wt to those with cancer stages before metastatic and who have been treated and
-        # who are still in the stage in which they were treated.
-        disability_series_for_alive_persons.loc[
-            (
-                ~pd.isnull(df.bc_date_treatment) &
-                ((df.bc_status == "tis_t1") | (df.bc_status == "t2p")) &
-                (df.bc_status == df.bc_stage_at_which_treatment_given)
-            )
-        ] = self.daly_wts['tis_t1_t2p_treated']
-
-        # Assign daly_wt to those in metastatic cancer (who have not had palliative care)
-        disability_series_for_alive_persons.loc[
-            (df.bc_status == "metastatic") &
-            (pd.isnull(df.bc_date_palliative_care))
-            ] = self.daly_wts['metastatic']
-
-        # Assign daly_wt to those in metastatic cancer, who have had palliative care
-        disability_series_for_alive_persons.loc[
-            (df.bc_status == "metastatic") &
-            (~pd.isnull(df.bc_date_palliative_care))
-            ] = self.daly_wts['metastatic_palliative_care']
-
-        return disability_series_for_alive_persons
-
-    def report_summary_stats(self):
-        # This reports age- and sex-specific prevalence of bladder cancer for all individuals
-        df = self.sim.population.props
-        number_by_age_group_sex = get_counts_by_sex_and_age_group(df, 'bc_status', ("tis_t1", "t2p", "metastatic"))
-        return {'number_at_any_stage': number_by_age_group_sex}
-
-
-    def do_at_generic_first_appt(
-        self,
-        person_id: int,
-        individual_properties: IndividualProperties,
-        symptoms: List[str],
-        schedule_hsi_event: HSIEventScheduler,
-        **kwargs,
-    ) -> None:
-
+    def _build_onset_lms(self):
+        # Linear Models for the onset of blood_urine and of pelvic_pain, in each 3 month period
         p = self.parameters
-        # Only investigate if the patient is above the minimum age for investigation
-        if individual_properties["age_years"] > p["min_age_investigation"]:
-            # Begin investigation if symptoms are present.
-            if "blood_urine" in symptoms:
-                event = HSI_BladderCancer_Investigation_Following_Blood_Urine(
-                    person_id=person_id, module=self
-                )
-                schedule_hsi_event(
-                    event, topen=self.sim.date, priority=0
-                )
-
-            if "pelvic_pain" in symptoms:
-                event = HSI_BladderCancer_Investigation_Following_pelvic_pain(
-                    person_id=person_id, module=self
-                )
-                schedule_hsi_event(
-                    event, topen=self.sim.date, priority=0
-                )
+        return {
+            symptom: LinearModel(
+                LinearModelType.MULTIPLICATIVE,
+                p[f'r_{symptom}_tis_t1_bladder_cancer'],
+                cancer_common.stage_predictor('bc_status', [
+                    ('tis_t1', 1.0),
+                    ('t2p', p[f'rr_{symptom}_t2p_bladder_cancer']),
+                    ('metastatic', p[f'rr_{symptom}_metastatic_bladder_cancer']),
+                    ('none', 0.0),
+                ])
+            )
+            for symptom in ('blood_urine', 'pelvic_pain')
+        }
 
 
 # ---------------------------------------------------------------------------------------------------------
 #   DISEASE MODULE EVENTS
 # ---------------------------------------------------------------------------------------------------------
 
-class BladderCancerMainPollingEvent(RegularEvent, PopulationScopeEventMixin):
+class BladderCancerMainPollingEvent(cancer_common.CancerMainPollingEvent):
     """
     Regular event that updates all bladder cancer properties for population:
     * Acquisition and progression of bladder Cancer
@@ -686,67 +328,14 @@ class BladderCancerMainPollingEvent(RegularEvent, PopulationScopeEventMixin):
     * Deaths from bladder Cancer for those in metastatic
     """
 
-    def __init__(self, module):
-        super().__init__(module, frequency=DateOffset(months=module.parameters['main_polling_frequency_months']))
-        # scheduled to run every 3 months: do not change as this is hard-wired into the values of all the parameters.
-
-    def apply(self, population):
-        df = population.props  # shortcut to dataframe
-        m = self.module
-        rng = m.rng
-
-        # -------------------- ACQUISITION AND PROGRESSION OF CANCER (bc_status) -----------------------------------
-        # determine if the person had a treatment during this stage of cancer (nb. treatment only has an effect on
-        # reducing progression risk during the stage at which is received.
-        had_treatment_during_this_stage = (
-            df.is_alive & ~pd.isnull(df.bc_date_treatment) & (df.bc_status == df.bc_stage_at_which_treatment_given)
-        )
-
-        for stage, lm in m.linear_models_for_progession_of_bc_status.items():
-            gets_new_stage = lm.predict(df.loc[df.is_alive], rng,
-                                        had_treatment_during_this_stage=had_treatment_during_this_stage)
-            df.loc[gets_new_stage[gets_new_stage].index, 'bc_status'] = stage
-
-        # -------------------- UPDATING OF SYMPTOM OF blood_urine OVER TIME --------------------------------
-        # Each time this event is called (event 3 months) individuals may develop the symptom of blood_urine.
-        # Once the symptom is developed it never resolves naturally. It may trigger health-care-seeking behaviour.
-        onset_blood_urine = m.lm_onset_blood_urine.predict(df.loc[df.is_alive], rng)
-        self.sim.modules['SymptomManager'].change_symptom(
-            person_id=onset_blood_urine[onset_blood_urine].index.tolist(),
-            symptom_string='blood_urine',
-            add_or_remove='+',
-            disease_module=m
-        )
-
-        # -------------------- UPDATING OF SYMPTOM OF PELVIC PAIN OVER TIME --------------------------------
-        # Each time this event is called (event 3 months) individuals may develop the symptom of pelvic pain.
-        # Once the symptom is developed it never resolves naturally. It may trigger health-care-seeking behaviour.
-        onset_pelvic_pain = m.lm_onset_pelvic_pain.predict(df.loc[df.is_alive], rng)
-        self.sim.modules['SymptomManager'].change_symptom(
-            person_id=onset_pelvic_pain[onset_pelvic_pain].index.tolist(),
-            symptom_string='pelvic_pain',
-            add_or_remove='+',
-            disease_module=m
-        )
-
-        # -------------------- DEATH FROM bladder CANCER ---------------------------------------
-        # There is a risk of death for those in metastatic only. Death is assumed to go instantly.
-        metastatic_idx = df.index[df.is_alive & (df.bc_status == "metastatic")]
-        selected_to_die = metastatic_idx[
-            rng.random_sample(size=len(metastatic_idx)) < m.parameters['r_death_bladder_cancer']]
-
-        for person_id in selected_to_die:
-            self.sim.schedule_event(
-                InstantaneousDeath(m, person_id, "BladderCancer"), self.sim.date
-            )
-            df.loc[selected_to_die, 'bc_date_death'] = self.sim.date
-
 
 # ---------------------------------------------------------------------------------------------------------
 #   HEALTH SYSTEM INTERACTION EVENTS
 # ---------------------------------------------------------------------------------------------------------
 
-class HSI_BladderCancer_Investigation_Following_Blood_Urine(HSI_Event, IndividualScopeEventMixin):
+class HSI_BladderCancer_Investigation_Following_Blood_Urine(
+    cancer_common.InvestigationMixin, HSI_Event, IndividualScopeEventMixin
+):
     """
     This event is scheduled by HSI_GenericFirstApptAtFacilityLevel1 following presentation for care with the symptom
     blood_urine.
@@ -754,317 +343,79 @@ class HSI_BladderCancer_Investigation_Following_Blood_Urine(HSI_Event, Individua
     treatment or palliative care.
     It is for people with the symptom blood_urine.
     """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        self.TREATMENT_ID = "BladderCancer_Investigation"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1b'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-
-        # Ignore this event if the person is no longer alive:
-        if not df.at[person_id, 'is_alive']:
-            return hs.get_blank_appt_footprint()
-
-        # Check that this event has been called for someone with the symptom blood_urine
-        assert 'blood_urine' in self.sim.modules['SymptomManager'].has_what(person_id=person_id)
-
-        # If the person is already diagnosed, then take no action:
-        if not pd.isnull(df.at[person_id, "bc_date_diagnosis"]):
-            return hs.get_blank_appt_footprint()
-
-        # Check consumables are available
-        cons_avail = self.get_consumables(item_codes=self.module.item_codes_bladder_can['screening_cystoscopy_core'],
-                                          optional_item_codes=self.module.item_codes_bladder_can[
-                                              'screening_biopsy_endoscopy_cystoscopy_optional'])
-
-        if cons_avail:
-            # Use a biopsy to diagnose whether the person has bladder Cancer
-            # If consumables are available update the use of equipment and run the dx_test representing the biopsy
-            self.add_equipment({
-                'Cystoscope',
-                'Ordinary Microscope',
-                'Ultrasound scanning machine',
-                'Analyser, Haematology',
-                'Analyser, Chemistry',
-                'X-ray machine',
-                'Sample Rack',
-                'Safety Goggles'
-            })
-
-            # Use a cystoscope to diagnose whether the person has bladder Cancer:
-            dx_result = hs.dx_manager.run_dx_test(
-                dx_tests_to_run='cystoscopy_for_bladder_cancer_given_blood_urine',
-                hsi_event=self
-            )
-
-            if dx_result:
-                # record date of diagnosis:
-                df.at[person_id, 'bc_date_diagnosis'] = self.sim.date
-
-                # Check if is in metastatic:
-                in_metastatic = df.at[person_id, 'bc_status'] == 'metastatic'
-
-                # If diagnosis detects cancer, we assume classification as metastatic is accurate
-                if not in_metastatic:
-                    # start treatment:
-                    hs.schedule_hsi_event(
-                        hsi_event=HSI_BladderCancer_StartTreatment(
-                            module=self.module,
-                            person_id=person_id
-                        ),
-                        priority=0,
-                        topen=self.sim.date,
-                        tclose=None
-                    )
-
-                else:
-                    # start palliative care:
-                    hs.schedule_hsi_event(
-                        hsi_event=HSI_BladderCancer_PalliativeCare(
-                            module=self.module,
-                            person_id=person_id
-                        ),
-                        priority=0,
-                        topen=self.sim.date,
-                        tclose=None
-                    )
+    TREATMENT_ID = "BladderCancer_Investigation"
+    SYMPTOM = 'blood_urine'
+    # Use a cystoscope to diagnose whether the person has bladder Cancer:
+    DX_TEST = 'cystoscopy_for_bladder_cancer_given_blood_urine'
+    CONSUMABLES_CORE = 'screening_cystoscopy_core'
+    EQUIPMENT = {
+        'Cystoscope',
+        'Ordinary Microscope',
+        'Ultrasound scanning machine',
+        'Analyser, Haematology',
+        'Analyser, Chemistry',
+        'X-ray machine',
+        'Sample Rack',
+        'Safety Goggles'
+    }
 
 
-class HSI_BladderCancer_Investigation_Following_pelvic_pain(HSI_Event, IndividualScopeEventMixin):
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        self.TREATMENT_ID = "BladderCancer_Investigation"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1b'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-
-        # Ignore this event if the person is no longer alive:
-        if not df.at[person_id, 'is_alive']:
-            return hs.get_blank_appt_footprint()
-
-        # Check that this event has been called for someone with the symptom pelvic_pain
-        assert 'pelvic_pain' in self.sim.modules['SymptomManager'].has_what(person_id=person_id)
-
-        # If the person is already diagnosed, then take no action:
-        if not pd.isnull(df.at[person_id, "bc_date_diagnosis"]):
-            return hs.get_blank_appt_footprint()
-
-        # Check consumables are available
-        cons_avail = self.get_consumables(item_codes=self.module.item_codes_bladder_can['screening_cystoscopy_core'],
-                                          optional_item_codes=self.module.item_codes_bladder_can[
-                                              'screening_biopsy_endoscopy_cystoscopy_optional'])
-
-        if cons_avail:
-            # Use a biopsy to diagnose whether the person has bladder Cancer
-            # If consumables are available log the use of equipment and run the dx_test representing the biopsy
-            self.add_equipment({
-                'Cystoscope',
-                'Ordinary Microscope',
-                'Ultrasound scanning machine',
-                'Analyser, Haematology',
-                'Analyser, Chemistry',
-                'X-ray machine',
-                'Sample Rack',
-                'Safety Goggles'
-            })
-
-            # Use a cystoscope to diagnose whether the person has bladder Cancer:
-            dx_result = hs.dx_manager.run_dx_test(
-                dx_tests_to_run='cystoscopy_for_bladder_cancer_given_pelvic_pain',
-                hsi_event=self
-            )
-
-            if dx_result:
-                # record date of diagnosis:
-                df.at[person_id, 'bc_date_diagnosis'] = self.sim.date
-
-                # Check if is in metastatic:
-                in_metastatic = df.at[person_id, 'bc_status'] == 'metastatic'
-
-                # If diagnosis detects cancer, we assume classification as metastatic is accurate
-                if not in_metastatic:
-                    # start treatment:
-                    hs.schedule_hsi_event(
-                        hsi_event=HSI_BladderCancer_StartTreatment(
-                            module=self.module,
-                            person_id=person_id
-                        ),
-                        priority=0,
-                        topen=self.sim.date,
-                        tclose=None
-                    )
-
-                else:
-                    # start palliative care:
-                    hs.schedule_hsi_event(
-                        hsi_event=HSI_BladderCancer_PalliativeCare(
-                            module=self.module,
-                            person_id=person_id
-                        ),
-                        priority=0,
-                        topen=self.sim.date,
-                        tclose=None
-                    )
+class HSI_BladderCancer_Investigation_Following_pelvic_pain(HSI_BladderCancer_Investigation_Following_Blood_Urine):
+    """As HSI_BladderCancer_Investigation_Following_Blood_Urine, but for people with the symptom pelvic_pain."""
+    SYMPTOM = 'pelvic_pain'
+    DX_TEST = 'cystoscopy_for_bladder_cancer_given_pelvic_pain'
 
 
-class HSI_BladderCancer_StartTreatment(HSI_Event, IndividualScopeEventMixin):
+class HSI_BladderCancer_StartTreatment(cancer_common.StartTreatmentMixin, HSI_Event, IndividualScopeEventMixin):
     """
     Scheduled by HSI_bladderCancer_Investigation_Following_blood_urine or pelvic pain following a
     diagnosis of bladder Cancer using cystoscopy. It initiates the treatment of bladder Cancer.
     It is only for persons with a cancer that is not in metastatic and who have been diagnosed.
     """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        self.TREATMENT_ID = "BladderCancer_Treatment"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'MajorSurg': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '3'
-        self.BEDDAYS_FOOTPRINT = self.make_beddays_footprint({'general_bed': module.parameters['beddays_treatment']})
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-        p = self.module.parameters
-
-        if not df.at[person_id, 'is_alive']:
-            return hs.get_blank_appt_footprint()
-
-        # If the status is metastatic, start palliative care (instead of treatment)
-        if df.at[person_id, "bc_status"] == 'metastatic':
-            logger.warning(key="warning", data="Cancer is metastatic - aborting HSI_BladderCancer_StartTreatment,"
-                                               "scheduling HSI_BladderCancer_PalliativeCare")
-
-            hs.schedule_hsi_event(
-                hsi_event=HSI_BladderCancer_PalliativeCare(
-                    module=self.module,
-                    person_id=person_id,
-                ),
-                topen=self.sim.date,
-                tclose=None,
-                priority=0
-            )
-            return self.make_appt_footprint({})
-
-        # Check that the person has cancer, has been diagnosed and is not on treatment
-        assert not df.at[person_id, "bc_status"] == 'none'
-        assert not pd.isnull(df.at[person_id, "bc_date_diagnosis"])
-        assert pd.isnull(df.at[person_id, "bc_date_treatment"])
-
-        # Check consumables are available
-        cons_avail = self.get_consumables(item_codes=self.module.item_codes_bladder_can['treatment_surgery_core'],
-                                          optional_item_codes=
-                                          self.module.item_codes_bladder_can['treatment_surgery_optional'])
-
-        if cons_avail:
-            # If consumables are available and the treatment will go ahead - update the equipment
-            self.add_equipment(self.healthcare_system.equipment.from_pkg_names('Major Surgery'))
-
-            # Additional cancer treatment equipment for bladder cancer surgery
-            self.add_equipment({
-                'Analyser, Haematology',
-                'Analyser, Chemistry',
-                'Analyser, Hormones',
-                'X-ray machine',
-                'Ultrasound scanning machine',
-                'Cystoscope',
-                'Sample Rack',
-                'Ordinary Microscope',
-                'Safety Goggles'
-            })
-
-            # Record date and stage of starting treatment
-            df.at[person_id, "bc_date_treatment"] = self.sim.date
-            df.at[person_id, "bc_stage_at_which_treatment_given"] = df.at[person_id, "bc_status"]
-
-            # Schedule a post-treatment check for 12 months:
-            hs.schedule_hsi_event(
-                hsi_event=HSI_BladderCancer_PostTreatmentCheck(
-                    module=self.module,
-                    person_id=person_id,
-                ),
-                topen=self.sim.date + DateOffset(years=p['post_treatment_check_interval_months']),
-                tclose=None,
-                priority=0
-            )
+    TREATMENT_ID = "BladderCancer_Treatment"
+    BEDDAYS = 'beddays_treatment'
+    LAST_STAGE_WARNING = ("Cancer is metastatic - aborting HSI_BladderCancer_StartTreatment,"
+                          "scheduling HSI_BladderCancer_PalliativeCare")
+    # Additional cancer treatment equipment for bladder cancer surgery
+    EQUIPMENT = {
+        'Analyser, Haematology',
+        'Analyser, Chemistry',
+        'Analyser, Hormones',
+        'X-ray machine',
+        'Ultrasound scanning machine',
+        'Cystoscope',
+        'Sample Rack',
+        'Ordinary Microscope',
+        'Safety Goggles'
+    }
+    # NB. The parameter (named as months) is used as a number of years
+    POST_TREATMENT_CHECK_DELAY = ('years', 'post_treatment_check_interval_months')
 
 
-class HSI_BladderCancer_PostTreatmentCheck(HSI_Event, IndividualScopeEventMixin):
+class HSI_BladderCancer_PostTreatmentCheck(
+    cancer_common.PostTreatmentCheckMixin, HSI_Event, IndividualScopeEventMixin
+):
     """
     Scheduled by HSI_BladderCancer_StartTreatment and itself.
     It is only for those who have undergone treatment for Bladder Cancer.
     If the person has developed cancer to metastatic, the patient is initiated on palliative care; otherwise a further
     appointment is scheduled for one year.
     """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        self.TREATMENT_ID = "BladderCancer_Treatment"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '3'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-        p = self.module.parameters
-
-        if not df.at[person_id, 'is_alive']:
-            return hs.get_blank_appt_footprint()
-
-        # Check that the person is has cancer and is on treatment
-        assert not df.at[person_id, "bc_status"] == 'none'
-        assert not pd.isnull(df.at[person_id, "bc_date_diagnosis"])
-        assert not pd.isnull(df.at[person_id, "bc_date_treatment"])
-
-        # Equipment for post-treatment monitoring and follow-up
-        self.add_equipment({
-            'Analyser, Haematology',
-            'Analyser, Chemistry',
-            'X-ray machine',
-            'Ultrasound scanning machine',
-            'Cystoscope',
-            'Sample Rack',
-            'Safety Goggles'
-        })
-
-        if df.at[person_id, 'bc_status'] == 'metastatic':
-            # If has progressed to metastatic, then start Palliative Care immediately:
-            hs.schedule_hsi_event(
-                hsi_event=HSI_BladderCancer_PalliativeCare(
-                    module=self.module,
-                    person_id=person_id
-                ),
-                topen=self.sim.date,
-                tclose=None,
-                priority=0
-            )
-
-        else:
-            # Schedule another HSI_BladderCancer_PostTreatmentCheck event
-            hs.schedule_hsi_event(
-                hsi_event=HSI_BladderCancer_PostTreatmentCheck(
-                    module=self.module,
-                    person_id=person_id
-                ),
-                topen=self.sim.date +
-                      DateOffset(years=p['post_treatment_followup_interval_months']),
-                tclose=None,
-                priority=0
-            )
+    TREATMENT_ID = "BladderCancer_Treatment"
+    EQUIPMENT = {
+        'Analyser, Haematology',
+        'Analyser, Chemistry',
+        'X-ray machine',
+        'Ultrasound scanning machine',
+        'Cystoscope',
+        'Sample Rack',
+        'Safety Goggles'
+    }
+    # NB. The parameter (named as months) is used as a number of years
+    NEXT_CHECK_DELAY = ('years', 'post_treatment_followup_interval_months')
 
 
-class HSI_BladderCancer_PalliativeCare(HSI_Event, IndividualScopeEventMixin):
+class HSI_BladderCancer_PalliativeCare(cancer_common.PalliativeCareMixin, HSI_Event, IndividualScopeEventMixin):
     """
     This is the event for palliative care. It does not affect the patients progress but does affect the disability
      weight and takes resources from the healthsystem.
@@ -1074,110 +425,39 @@ class HSI_BladderCancer_PalliativeCare(HSI_Event, IndividualScopeEventMixin):
     * Itself for the continuance of care.
     It is only for persons with a cancer in metastatic.
     """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        self.TREATMENT_ID = "BladderCancer_PalliativeCare"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({})
-        self.ACCEPTED_FACILITY_LEVEL = '2'
-        self.BEDDAYS_FOOTPRINT = (
-            self.make_beddays_footprint({'general_bed': module.parameters['beddays_palliative_care']}))
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-        p = self.module.parameters
-
-        if not df.at[person_id, 'is_alive']:
-            return hs.get_blank_appt_footprint()
-
-        # Check that the person is in metastatic
-        assert df.at[person_id, "bc_status"] == 'metastatic'
-
-        # Check consumables are available
-        cons_available = self.get_consumables(
-            item_codes=self.module.item_codes_bladder_can['palliation'])
-
-        if cons_available:
-            # If consumables are available and the treatment will go ahead - update the equipment
-            self.add_equipment({
-                'Infusion pump',
-                'Drip stand',
-                'Analyser, Haematology',
-                'Analyser, Chemistry',
-                'X-ray machine',
-                'Ultrasound scanning machine',
-                'Sample Rack',
-                'Safety Goggles'
-            })
-
-            # Record the start of palliative care if this is first appointment
-            if pd.isnull(df.at[person_id, "bc_date_palliative_care"]):
-                df.at[person_id, "bc_date_palliative_care"] = self.sim.date
-
-            # Schedule another instance of the event
-            hs.schedule_hsi_event(
-                hsi_event=HSI_BladderCancer_PalliativeCare(
-                    module=self.module,
-                    person_id=person_id
-                ),
-                topen=self.sim.date +
-                      DateOffset(months=p['palliative_care_repeat_interval_months']),
-                tclose=None,
-                priority=0
-            )
+    TREATMENT_ID = "BladderCancer_PalliativeCare"
+    BEDDAYS = 'beddays_palliative_care'
+    EQUIPMENT = {
+        'Infusion pump',
+        'Drip stand',
+        'Analyser, Haematology',
+        'Analyser, Chemistry',
+        'X-ray machine',
+        'Ultrasound scanning machine',
+        'Sample Rack',
+        'Safety Goggles'
+    }
+    REPEAT_INTERVAL_MONTHS = 'palliative_care_repeat_interval_months'
 
 
 # ---------------------------------------------------------------------------------------------------------
 #   LOGGING EVENTS
 # ---------------------------------------------------------------------------------------------------------
 
-class BladderCancerLoggingEvent(RegularEvent, PopulationScopeEventMixin):
-    """The only logging event for this module"""
+class BladderCancerLoggingEvent(cancer_common.CancerLoggingEvent):
+    """The only logging event for this module (repeats every 1 month)"""
+    REPEAT = ('months', 1)
+    LOG_PALLIATIVE_BY_STAGE = False
+    DEATHS_KEY = 'death_bladder_cancer_since_last_log'
 
-    def __init__(self, module):
-        """schedule logging to repeat every 1 month
-        """
-        self.repeat = 1
-        super().__init__(module, frequency=DateOffset(months=self.repeat))
 
-    def apply(self, population):
-        """Compute statistics regarding the current status of persons and output to the logger
-        """
-        df = population.props
-
-        # CURRENT STATUS COUNTS
-        # Create dictionary for each subset, adding prefix to key name, and adding to make a flat dict for logging.
-        out = {}
-
-        # Current counts, total
-        out.update({
-            f'total_{k}': v for k, v in df.loc[df.is_alive].bc_status.value_counts().items()})
-
-        # Current counts, undiagnosed
-        out.update({f'undiagnosed_{k}': v for k, v in df.loc[df.is_alive].loc[
-            pd.isnull(df.bc_date_diagnosis), 'bc_status'].value_counts().items()})
-
-        # Current counts, diagnosed
-        out.update({f'diagnosed_{k}': v for k, v in df.loc[df.is_alive].loc[
-            ~pd.isnull(df.bc_date_diagnosis), 'bc_status'].value_counts().items()})
-
-        # Current counts, on treatment (excl. palliative care)
-        out.update({f'treatment_{k}': v for k, v in df.loc[df.is_alive].loc[(~pd.isnull(
-            df.bc_date_treatment) & pd.isnull(
-            df.bc_date_palliative_care)), 'bc_status'].value_counts().items()})
-
-        # Counts of those that have been diagnosed, started treatment or started palliative care since last logging
-        # event:
-        date_now = self.sim.date
-        date_lastlog = self.sim.date - pd.DateOffset(months=self.repeat)
-
-        out.update({
-            'diagnosed_since_last_log': df.bc_date_diagnosis.between(date_lastlog, date_now).sum(),
-            'treated_since_last_log': df.bc_date_treatment.between(date_lastlog, date_now).sum(),
-            'palliative_since_last_log': df.bc_date_palliative_care.between(date_lastlog, date_now).sum(),
-            'death_bladder_cancer_since_last_log': df.bc_date_death.between(date_lastlog, date_now).sum()
-        })
-
-        logger.info(key="summary_stats", data=out)
+# Connect the module to its event classes (used by the common logic)
+BladderCancer.MainPollingEvent = BladderCancerMainPollingEvent
+BladderCancer.LoggingEvent = BladderCancerLoggingEvent
+BladderCancer.HSI_StartTreatment = HSI_BladderCancer_StartTreatment
+BladderCancer.HSI_PostTreatmentCheck = HSI_BladderCancer_PostTreatmentCheck
+BladderCancer.HSI_PalliativeCare = HSI_BladderCancer_PalliativeCare
+BladderCancer.INVESTIGATIONS = {
+    'blood_urine': HSI_BladderCancer_Investigation_Following_Blood_Urine,
+    'pelvic_pain': HSI_BladderCancer_Investigation_Following_pelvic_pain,
+}

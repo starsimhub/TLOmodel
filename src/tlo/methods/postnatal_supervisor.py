@@ -428,15 +428,20 @@ class PostnatalSupervisor(Module):
 
         return daly_series
 
-    def apply_linear_model(self, lm, df):
+    def apply_linear_model(self, lm, where):
         """
-        Helper function will apply the linear model (lm) on the dataframe (df) to get a probability of some event
-        happening to each individual. It then returns a series with same index with bools indicating the outcome based
-        on the toss of the biased coin.
+        Helper function will apply the linear model (lm) on the rows of the population dataframe selected by `where`
+        to get a probability of some event happening to each individual. It then returns a series with same index with
+        bools indicating the outcome based on the toss of the biased coin.
         :param lm: The linear model
-        :param df: The dataframe
+        :param where: Boolean mask selecting the rows of the population dataframe
         :return: Series with same index containing outcomes (bool)
         """
+        population = self.sim.population.props
+        columns = lm.columns_used(population)
+        if isinstance(columns, list) and 'ps_premature_rupture_of_membranes' not in columns:
+            columns.append('ps_premature_rupture_of_membranes')
+        df = population.loc[where, columns]
         mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
         mni_df = pd.DataFrame.from_dict(mni, orient='index')
 
@@ -489,8 +494,8 @@ class PostnatalSupervisor(Module):
             """
             onset_condition = self.apply_linear_model(
                 self.pn_linear_models[f'{eq}'],
-                df.loc[df['is_alive'] & df['la_is_postpartum'] & (df['pn_postnatal_period_in_weeks'] == week) &
-                       ~df['hs_is_inpatient']])
+                df['is_alive'] & df['la_is_postpartum'] & (df['pn_postnatal_period_in_weeks'] == week) &
+                       ~df['hs_is_inpatient'])
             return onset_condition
 
         # -------------------------------------- SEPSIS --------------------------------------------------------------
@@ -651,8 +656,8 @@ class PostnatalSupervisor(Module):
         # pre-eclampsia and gestational hypertension
         pre_eclampsia = self.apply_linear_model(
             self.pn_linear_models['pre_eclampsia_pn'],
-            df.loc[df['is_alive'] & df['la_is_postpartum'] & (df['pn_postnatal_period_in_weeks'] == week) &
-                   (df['pn_htn_disorders'] == 'none')])
+            df['is_alive'] & df['la_is_postpartum'] & (df['pn_postnatal_period_in_weeks'] == week) &
+                   (df['pn_htn_disorders'] == 'none'))
 
         df.loc[pre_eclampsia.loc[pre_eclampsia].index, 'ps_prev_pre_eclamp'] = True
         df.loc[pre_eclampsia.loc[pre_eclampsia].index, 'pn_htn_disorders'] = 'mild_pre_eclamp'
@@ -662,8 +667,8 @@ class PostnatalSupervisor(Module):
         #  -------------------------------- RISK OF GESTATIONAL HYPERTENSION --------------------------------------
         gest_hypertension = self.apply_linear_model(
             self.pn_linear_models['gest_htn_pn'],
-            df.loc[df['is_alive'] & df['la_is_postpartum'] & (df['pn_postnatal_period_in_weeks'] == week) &
-                   (df['pn_htn_disorders'] == 'none')])
+            df['is_alive'] & df['la_is_postpartum'] & (df['pn_postnatal_period_in_weeks'] == week) &
+                   (df['pn_htn_disorders'] == 'none'))
 
         df.loc[gest_hypertension.loc[gest_hypertension].index, 'pn_htn_disorders'] = 'gest_htn'
         self.sim.modules['PregnancySupervisor'].mnh_outcome_counter[
@@ -779,10 +784,10 @@ class PostnatalSupervisor(Module):
         # Here we apply risk of late onset neonatal sepsis (sepsis onsetting after day 7) to newborns
         onset_sepsis = self.apply_linear_model(
             self.pn_linear_models['late_onset_neonatal_sepsis'],
-            df.loc[df['is_alive'] & (df['mother_id'] >= 0) & ~df['nb_death_after_birth'] &
+            df['is_alive'] & (df['mother_id'] >= 0) & ~df['nb_death_after_birth'] &
                    (df['age_days'] > upper_and_lower_day_limits[0]) &
                    (df['age_days'] < upper_and_lower_day_limits[1]) & (df['date_of_birth'] > self.sim.start_date) &
-                   ~df['hs_is_inpatient']])
+                   ~df['hs_is_inpatient'])
 
         df.loc[onset_sepsis.loc[onset_sepsis].index, 'pn_sepsis_late_neonatal'] = True
         for person in onset_sepsis.loc[onset_sepsis].index:

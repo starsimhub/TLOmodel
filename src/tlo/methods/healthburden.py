@@ -697,7 +697,7 @@ class Get_Current_DALYS(RegularEvent, PopulationScopeEventMixin):
 
         # Get the population dataframe
         df = self.sim.population.props
-        idx_alive = df.loc[df.is_alive].index
+        idx_alive = df.index[df.is_alive]
 
         # 1) Ask each disease module to log the DALYS for the previous month
         dalys_from_each_disease_module = list()

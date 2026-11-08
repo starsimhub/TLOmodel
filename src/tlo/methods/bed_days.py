@@ -531,9 +531,9 @@ class BedDays:
         exit_cols = self.list_of_cols_with_internal_dates['exits']
 
         # if any "date of last day in bed" in not null and in the future, then the person is an in-patient:
+        exit_dates = df.loc[df.is_alive, exit_cols]
         df.loc[df.is_alive, "hs_is_inpatient"] = \
-            (df.loc[df.is_alive, exit_cols].notnull() & (
-                df.loc[df.is_alive, exit_cols] >= self.hs_module.sim.date)).any(axis=1)
+            (exit_dates.notnull() & (exit_dates >= self.hs_module.sim.date)).any(axis=1)
 
     @staticmethod
     def add_first_day_inpatient_appts_to_footprint(appt_footprint):

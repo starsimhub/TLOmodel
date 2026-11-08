@@ -234,12 +234,12 @@ class SimplifiedBirthsPoll(RegularEvent, PopulationScopeEventMixin):
         df = self.sim.population.props  # get the population dataframe
 
         # find the women who are due to have delivered their babies before now
-        females_to_give_birth = df.loc[
+        females_to_give_birth = df.index[
             (df.sex == 'F') &
             df.is_alive &
             df.is_pregnant &
             (df.si_date_of_last_delivery <= self.sim.date)
-        ].index
+        ]
 
         if len(females_to_give_birth) > 0:
             # update properties in df:

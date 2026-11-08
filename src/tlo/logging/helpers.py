@@ -71,21 +71,28 @@ def get_dataframe_row_as_dict_for_logging(
     :returns: Dictionary with column names as keys and corresponding entries in row as
         values.
     """
-    dataframe = dataframe.convert_dtypes(convert_integer=False, convert_floating=False)
     columns = dataframe.columns if columns is None else columns
     row_index = dataframe.index.get_loc(row_label)
-    return {
-        column_name:
-        dataframe[column_name].values[row_index]
-        # pandas extension array datatypes such as nullable types and categoricals, will
-        # be type unstable if a scalar is returned as NA / NaT / NaN entries will have a
-        # different type from non-missing entries, therefore use a length 1 array of
-        # relevant NumPy or pandas extension type in these cases to ensure type
-        # stability across different rows.
-        if not is_extension_array_dtype(dataframe[column_name].dtype) else
-        dataframe[column_name].values[row_index:row_index+1]
-        for column_name in columns
-    }
+    row = {}
+    for column_name in columns:
+        column = dataframe[column_name]
+        # Equivalent to calling `convert_dtypes` on the whole dataframe, but much faster: with integer and floating
+        # conversion disabled, only bool(ean) and object columns can have their datatype changed.
+        # bool columns are converted to the nullable boolean type, which can be done for just the row needed.
+        if column.dtype == bool:
+            row[column_name] = pd.array(column.values[row_index:row_index + 1], dtype="boolean")
+            continue
+        if column.dtype == object:
+            column = column.convert_dtypes(convert_integer=False, convert_floating=False)
+        # pandas extension array datatypes such as nullable types and categoricals, will be type unstable if a scalar
+        # is returned as NA / NaT / NaN entries will have a different type from non-missing entries, therefore use a
+        # length 1 array of relevant NumPy or pandas extension type in these cases to ensure type stability across
+        # different rows.
+        row[column_name] = (
+            column.values[row_index:row_index + 1] if is_extension_array_dtype(column.dtype)
+            else column.values[row_index]
+        )
+    return row
 
 
 def grouped_counts_with_all_combinations(

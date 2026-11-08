@@ -1105,11 +1105,12 @@ class HealthSystem(Module):
         'GenericClinic' is returned. Note that we assume that a treatment ID is mapped to at most one clinic, returning
         the first match.
         """
-        eligible_treatment_ids = self._clinic_mapping.loc[
-            self._clinic_mapping["Treatment"] == treatment_id, "Clinic"
-        ]
-        clinic = eligible_treatment_ids.iloc[0] if not eligible_treatment_ids.empty else "GenericClinic"
-        return clinic
+        # The mapping from treatment ID to clinic is built once for (each assignment of) `self._clinic_mapping`
+        if getattr(self, '_clinic_lookup_source', None) is not self._clinic_mapping:
+            first_matches = self._clinic_mapping.drop_duplicates(subset="Treatment", keep="first")
+            self._clinic_lookup = dict(zip(first_matches["Treatment"], first_matches["Clinic"]))
+            self._clinic_lookup_source = self._clinic_mapping
+        return self._clinic_lookup.get(treatment_id, "GenericClinic")
 
     def format_daily_capabilities(
         self, capabilities, use_funded_or_actual_staffing: str

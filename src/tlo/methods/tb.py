@@ -1236,10 +1236,10 @@ class Tb(Module):
         now = self.sim.date
 
         # identify eligible people, not currently with active tb infection
-        eligible = df.loc[
+        eligible = df.index[
             df.is_alive
             & (df.tb_inf != "active")
-            ].index
+            ]
 
         # weight risk by individual characteristics
         # Compute chance that each susceptible person becomes infected:
@@ -1365,7 +1365,7 @@ class Tb(Module):
 
         # ---------------------- treatment end: first case ds-tb (6 months) ---------------------- #
         # end treatment for new tb (ds) cases
-        end_ds_tx_idx = df.loc[
+        end_ds_tx_idx = df.index[
             df.is_alive
             & df.tb_on_treatment
             & ((df.tb_treatment_regimen == "tb_tx_adult") | (df.tb_treatment_regimen == "tb_tx_child"))
@@ -1373,11 +1373,11 @@ class Tb(Module):
                 now
                 > (df.tb_date_treated + pd.DateOffset(months=p["ds_treatment_length"]))
             )
-            ].index
+            ]
 
         # ---------------------- treatment end: retreatment ds-tb (7 months) ---------------------- #
         # end treatment for retreatment cases
-        end_ds_retx_idx = df.loc[
+        end_ds_retx_idx = df.index[
             df.is_alive
             & df.tb_on_treatment
             & ((df.tb_treatment_regimen == "tb_retx_adult") | (df.tb_treatment_regimen == "tb_retx_child"))
@@ -1388,11 +1388,11 @@ class Tb(Module):
                     + pd.DateOffset(months=p["ds_retreatment_length"])
                 )
             )
-            ].index
+            ]
 
         # ---------------------- treatment end: mdr-tb (24 months) ---------------------- #
         # end treatment for mdr-tb cases
-        end_mdr_tx_idx = df.loc[
+        end_mdr_tx_idx = df.index[
             df.is_alive
             & df.tb_on_treatment
             & (df.tb_treatment_regimen == "tb_mdrtx")
@@ -1400,7 +1400,7 @@ class Tb(Module):
                 now
                 > (df.tb_date_treated + pd.DateOffset(months=p["mdr_treatment_length"]))
             )
-            ].index
+            ]
 
         # join indices
         end_tx_idx = end_ds_tx_idx.union(end_ds_retx_idx)
@@ -1412,38 +1412,38 @@ class Tb(Module):
         random_var = rng.random_sample(size=len(df))
 
         # children aged 0-4 ds-tb
-        ds_tx_failure0_4_idx = df.loc[
+        ds_tx_failure0_4_idx = df.index[
             (df.index.isin(end_ds_tx_idx))
             & (df.age_years < p["age_threshold_infant_years"])
             & (random_var < (1 - p["prob_tx_success_0_4"]))
-            ].index
+            ]
 
         # children aged 5-14 ds-tb
-        ds_tx_failure5_14_idx = df.loc[
+        ds_tx_failure5_14_idx = df.index[
             (df.index.isin(end_ds_tx_idx))
             & (df.age_years.between(p["age_threshold_infant_years"], p["age_threshold_adult_years"], inclusive="left"))
             & (random_var < (1 - p["prob_tx_success_5_14"]))
-            ].index
+            ]
 
         # adults ds-tb
-        ds_tx_failure_adult_idx = df.loc[
+        ds_tx_failure_adult_idx = df.index[
             (df.index.isin(end_ds_tx_idx))
             & (df.age_years >= p["age_threshold_adult_years"])
             & (random_var < (1 - p["prob_tx_success_ds"]))
-            ].index
+            ]
 
         # all mdr cases on ds tx will fail
-        failure_in_mdr_with_ds_tx_idx = df.loc[
+        failure_in_mdr_with_ds_tx_idx = df.index[
             (df.index.isin(end_ds_tx_idx))
             & (df.tb_strain == "mdr")
-            ].index
+            ]
 
         # some mdr cases on mdr treatment will fail
-        failure_due_to_mdr_idx = df.loc[
+        failure_due_to_mdr_idx = df.index[
             (df.index.isin(end_mdr_tx_idx))
             & (df.tb_strain == "mdr")
             & (random_var < (1 - p["prob_tx_success_mdr"]))
-            ].index
+            ]
 
         # join indices of failing cases together
         tx_failure = reduce(
@@ -1495,11 +1495,11 @@ class Tb(Module):
 
         # if HIV+ and on ART (virally suppressed), remove AIDS symptoms if cured of TB
         hiv_tb_infected = cure_idx.intersection(
-            df.loc[
+            df.index[
                 df.is_alive
                 & df.hv_inf
                 & (df.hv_art == "on_VL_suppressed")
-                ].index
+                ]
         )
 
         self.sim.modules["SymptomManager"].clear_symptoms(
@@ -1645,13 +1645,13 @@ class TbActiveEvent(RegularEvent, PopulationScopeEventMixin):
         # date of active disease scheduled to occur this week
         # some will be scheduled for future dates
         # if on IPT or treatment - do nothing
-        active_idx = df.loc[
+        active_idx = df.index[
             df.is_alive
             & (df.tb_scheduled_date_active < (now + DateOffset(days=self.repeat)))
             & (df.tb_scheduled_date_active >= now)
             & ~df.tb_on_ipt
             & ~df.tb_on_treatment
-            ].index
+            ]
 
         if active_idx.empty:
             return
@@ -1671,8 +1671,8 @@ class TbActiveEvent(RegularEvent, PopulationScopeEventMixin):
         )
 
         # -------- 3) if HIV+ assign smear status and schedule AIDS onset --------
-        active_and_hiv = df.loc[
-            (df.index.isin(active_idx) & df.hv_inf)].index
+        active_and_hiv = df.index[
+            (df.index.isin(active_idx) & df.hv_inf)]
 
         # lower probability of being smear positive than HIV-
         smear_pos = (
@@ -1747,9 +1747,9 @@ class TbActiveEvent(RegularEvent, PopulationScopeEventMixin):
         # randomly select some symptomatic individuals for screening and testing
         # would only be screened if have symptoms for >= 14 days
         # sample some of active_idx to go for screening
-        screen_active_idx = df.loc[
+        screen_active_idx = df.index[
             (df.index.isin(active_idx) & (random_draw < current_active_testing_rate))
-        ].index
+        ]
 
         # TB screening checks for symptoms lasting at least 14 days, so add delay
         for person in screen_active_idx:
@@ -1785,23 +1785,23 @@ class TbSelfCureEvent(RegularEvent, PopulationScopeEventMixin):
         random_draw = rng.random_sample(size=len(df))
 
         # hiv-negative
-        self_cure = df.loc[
+        self_cure = df.index[
             (df.tb_inf == "active")
             & df.is_alive
             & ~df.hv_inf
             & (df.tb_date_active < now)
             & (random_draw < prob_self_cure)
-            ].index
+            ]
 
         # hiv-positive, on art and virally suppressed
-        self_cure_art = df.loc[
+        self_cure_art = df.index[
             (df.tb_inf == "active")
             & df.is_alive
             & df.hv_inf
             & (df.hv_art == "on_VL_suppressed")
             & (df.tb_date_active < now)
             & (random_draw < prob_self_cure)
-            ].index
+            ]
 
         # resolve symptoms and change properties
         all_self_cure = [*self_cure, *self_cure_art]
@@ -2069,12 +2069,12 @@ class HSI_Tb_ScreeningAndRefer(HSI_Event, IndividualScopeEventMixin):
                 self.module.rng.rand() < ipt_coverage_paed
             ):
                 # randomly sample from eligible population within district
-                ipt_eligible = df.loc[
+                ipt_eligible = df.index[
                     (df.age_years <= p["age_eligibility_for_ipt"])
                     & ~df.tb_diagnosed
                     & df.is_alive
                     & (df.district_of_residence == district)
-                    ].index
+                    ]
 
                 if ipt_eligible.any():
 
@@ -2950,7 +2950,8 @@ class TbDecideDeathEvent(Event, IndividualScopeEventMixin):
 
         # use linear model to determine whether this person will die:
         rng = self.module.rng
-        will_die = self.module.lm["death_rate"].predict(df.loc[[person_id]], rng=rng)
+        death_rate_lm = self.module.lm["death_rate"]
+        will_die = death_rate_lm.predict(df.loc[[person_id], death_rate_lm.columns_used(df)], rng=rng)
 
         if will_die:
             # schedule hospital stay for this person
@@ -3223,16 +3224,16 @@ class TbLoggingEvent(RegularEvent, PopulationScopeEventMixin):
         # adults
         # get index of adults starting tx in last time-period
         # note tb onset may have been up to 3 years prior to treatment
-        adult_tx_idx = df.loc[(df.age_years >= 16) &
-                              (df.tb_date_treated >= (now - DateOffset(months=self.repeat)))].index
+        adult_tx_idx = df.index[(df.age_years >= 16) &
+                              (df.tb_date_treated >= (now - DateOffset(months=self.repeat)))]
 
         # calculate treatment_date - onset_date for each person in index
         adult_tx_delays = (df.loc[adult_tx_idx, "tb_date_treated"] - df.loc[adult_tx_idx, "tb_date_active"]).dt.days
         adult_tx_delays = adult_tx_delays.tolist()
 
         # children
-        child_tx_idx = df.loc[(df.age_years < 16) &
-                              (df.tb_date_treated >= (now - DateOffset(months=self.repeat)))].index
+        child_tx_idx = df.index[(df.age_years < 16) &
+                              (df.tb_date_treated >= (now - DateOffset(months=self.repeat)))]
         child_tx_delays = (df.loc[child_tx_idx, "tb_date_treated"] - df.loc[child_tx_idx, "tb_date_active"]).dt.days
         child_tx_delays = child_tx_delays.tolist()
 

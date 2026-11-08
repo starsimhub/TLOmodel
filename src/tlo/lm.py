@@ -1,13 +1,25 @@
 import ast
 import builtins
+import inspect
 import numbers
+import operator
+import textwrap
 from enum import Enum, auto
+from functools import reduce
 from math import prod
-from typing import Any, Callable, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
 from pandas.core.computation.parsing import clean_column_name
+
+try:
+    # Private pandas functions used to preprocess expressions exactly as `pandas.eval` does. If these are not
+    # available (e.g. in a different pandas version), linear models fall back to always using `pandas.eval`.
+    from pandas.core.computation.expr import _compose, _preparse, _replace_booleans, _replace_locals
+    from pandas.core.computation.parsing import clean_backtick_quoted_toks
+except ImportError:
+    _preparse = None
 
 from tlo import logging
 
@@ -137,6 +149,186 @@ class Predictor(object):
         return "\n  ".join(out)
 
 
+class _UnsupportedExpression(Exception):
+    """Raised when an expression cannot be handled by :py:class:`_CompiledExpression`."""
+
+
+class _CompiledExpression:
+    """An expression string compiled once and then evaluated without re-parsing.
+
+    This reproduces the results of ``pandas.eval(expression, engine="python")`` (with the default "pandas" parser) for
+    the subset of the expression syntax used in linear models: names, constants, lists, arithmetic, comparisons
+    (including chained comparisons and ``in`` / list-equality membership tests), boolean operators (``&``, ``|``,
+    ``~``, with the "pandas" parser precedence) and method calls on columns (e.g. ``x.between(0, 5)``). The same
+    elementwise operations are applied in the same order, so outputs are identical; comparisons involving
+    categorical or object columns are done with pandas, numeric operations with NumPy (which is what pandas uses).
+    ``pandas.eval`` re-parses the expression on each call, which dominates the cost of predicting with a model.
+
+    Raises :py:class:`_UnsupportedExpression` (at compilation or evaluation) for anything outside of this subset,
+    in which case the caller should fall back to ``pandas.eval``.
+    """
+
+    _BINARY_OPS = {
+        ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+        ast.Pow: operator.pow, ast.BitAnd: operator.and_, ast.BitOr: operator.or_,
+    }
+    _BOOL_OPS = {ast.And: operator.and_, ast.Or: operator.or_}
+    _UNARY_OPS = {ast.Invert: operator.invert, ast.Not: operator.invert, ast.USub: operator.neg, ast.UAdd: operator.pos}
+    _COMPARE_OPS = {
+        ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt,
+        ast.GtE: operator.ge,
+    }
+
+    def __init__(self, expression: str):
+        if _preparse is None:
+            raise _UnsupportedExpression("pandas expression preprocessing functions not available")
+        preparsed = _preparse(
+            expression, f=_compose(_replace_locals, _replace_booleans, clean_backtick_quoted_toks)
+        )
+        tree = ast.parse(preparsed, mode="eval").body
+        self._evaluate = self._compile(tree)
+
+    def __call__(self, resolvers: Dict[str, pd.Series], index: pd.Index) -> pd.Series:
+        with np.errstate(all="ignore"):
+            result = self._evaluate(resolvers)
+        if isinstance(result, pd.Series):
+            result = result.to_numpy()
+        if not isinstance(result, np.ndarray) or result.ndim != 1 or result.dtype.kind not in "biuf":
+            raise _UnsupportedExpression("Expression does not evaluate to a numeric array")
+        return pd.Series(result, index=index)
+
+    @staticmethod
+    def _as_array(value):
+        """Numeric values as NumPy arrays (for arithmetic and boolean operations)."""
+        if isinstance(value, pd.Series):
+            if value.dtype.kind not in "biuf":
+                raise _UnsupportedExpression(f"Unsupported dtype {value.dtype} in arithmetic or boolean operation")
+            return value.to_numpy()
+        return value
+
+    def _compile(self, node, as_series: bool = False):  # noqa: C901
+        """Return a function of `resolvers` evaluating the expression node. If `as_series`, the value of a name is
+        returned as a pandas Series (as needed for attribute access), otherwise as a NumPy array if numeric."""
+        if isinstance(node, ast.Constant):
+            value = node.value
+            return lambda resolvers: value
+        if isinstance(node, (ast.List, ast.Tuple)):
+            values = [ast.literal_eval(element) for element in node.elts]
+            return lambda resolvers: values
+        if isinstance(node, ast.Name):
+            name = node.id
+
+            def resolve(resolvers):
+                if name not in resolvers:
+                    raise _UnsupportedExpression(f"Unknown name {name}")
+                column = resolvers[name]
+                kind = column.dtype.kind
+                if not (kind in "biuf" or kind == "O" or isinstance(column.dtype, pd.CategoricalDtype)) or (
+                    column.dtype == np.float32
+                ):
+                    # datetime, float32 and extension types are subject to conversions in pandas.eval
+                    raise _UnsupportedExpression(f"Unsupported dtype {column.dtype} for {name}")
+                return column if (as_series or kind not in "biuf") else column.to_numpy()
+            return resolve
+        if isinstance(node, ast.UnaryOp) and type(node.op) in self._UNARY_OPS:
+            func, operand = self._UNARY_OPS[type(node.op)], self._compile(node.operand)
+            return lambda resolvers: func(self._as_array(operand(resolvers)))
+        if isinstance(node, ast.BinOp) and type(node.op) in self._BINARY_OPS:
+            func, left, right = self._BINARY_OPS[type(node.op)], self._compile(node.left), self._compile(node.right)
+            return lambda resolvers: func(self._as_array(left(resolvers)), self._as_array(right(resolvers)))
+        if isinstance(node, ast.BoolOp) and type(node.op) in self._BOOL_OPS:
+            func, operands = self._BOOL_OPS[type(node.op)], [self._compile(value) for value in node.values]
+            return lambda resolvers: reduce(func, (self._as_array(operand(resolvers)) for operand in operands))
+        if isinstance(node, ast.Compare):
+            if len(node.ops) > 1:
+                # chained comparisons are evaluated as conjunction of pairwise comparisons
+                operands = [node.left] + node.comparators
+                pairs = [
+                    self._compile_comparison(op, left, right)
+                    for op, left, right in zip(node.ops, operands[:-1], operands[1:])
+                ]
+                return lambda resolvers: reduce(operator.and_, (pair(resolvers) for pair in pairs))
+            return self._compile_comparison(node.ops[0], node.left, node.comparators[0])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            method_name, value = node.func.attr, self._compile(node.func.value, as_series=True)
+            args = [ast.literal_eval(arg) for arg in node.args]
+            kwargs = {keyword.arg: ast.literal_eval(keyword.value) for keyword in node.keywords}
+
+            def call(resolvers):
+                obj = value(resolvers)
+                if not isinstance(obj, pd.Series):
+                    raise _UnsupportedExpression("Method call on non-Series")
+                return getattr(obj, method_name)(*args, **kwargs)
+            return call
+        raise _UnsupportedExpression(f"Unsupported syntax: {ast.dump(node)}")
+
+    def _compile_comparison(self, op, left_node, right_node):
+        is_list = (ast.List, ast.Tuple)
+        if isinstance(op, (ast.In, ast.NotIn)) or (
+            isinstance(op, (ast.Eq, ast.NotEq)) and (isinstance(left_node, is_list) or isinstance(right_node, is_list))
+        ):
+            # membership test (pandas.eval also treats equality with a list as a membership test)
+            negate = isinstance(op, (ast.NotIn, ast.NotEq))
+            if isinstance(left_node, is_list):
+                left_node, right_node = right_node, left_node
+            if not isinstance(right_node, is_list):
+                raise _UnsupportedExpression("Unsupported membership test")
+            left, values = self._compile(left_node, as_series=True), ast.literal_eval(right_node)
+
+            def membership(resolvers):
+                series = left(resolvers)
+                if not isinstance(series, pd.Series):
+                    raise _UnsupportedExpression("Membership test on non-Series")
+                result = series.isin(values).to_numpy()
+                return ~result if negate else result
+            return membership
+        if type(op) not in self._COMPARE_OPS:
+            raise _UnsupportedExpression(f"Unsupported comparison {op}")
+        func, left, right = self._COMPARE_OPS[type(op)], self._compile(left_node), self._compile(right_node)
+
+        def compare(resolvers):
+            lhs, rhs = left(resolvers), right(resolvers)
+            if isinstance(lhs, pd.Series) or isinstance(rhs, pd.Series):
+                # categorical or object values: use pandas comparison
+                result = func(lhs, rhs)
+                return result.to_numpy() if isinstance(result, pd.Series) else result
+            if isinstance(lhs, str) or isinstance(rhs, str):
+                raise _UnsupportedExpression("Comparison of numeric array with string")
+            return func(lhs, rhs)
+        return compare
+
+
+def _names_of_columns_used_by_function(function: Callable) -> Optional[set]:
+    """The names of the columns used by a custom predict function of the form `f(self, df, ...)`, if the dataframe
+    argument is only used to access columns by name (as `df.name`, `df["name"]`) or the index (`df.index`); otherwise
+    (or if the source of the function is not available) ``None``."""
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+        function_def = tree.body[0]
+        df_name = function_def.args.args[1].arg
+    except (OSError, TypeError, SyntaxError, IndexError, AttributeError):
+        return None
+    names, allowed_uses = {'index'}, set()
+    for node in ast.walk(function_def):
+        if (
+            isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == df_name
+            and (node.attr == 'index' or not hasattr(pd.DataFrame, node.attr))  # e.g. `df.loc` is not a column
+        ):
+            names.add(node.attr)
+            allowed_uses.add(id(node.value))
+        elif (
+            isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == df_name
+            and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)
+        ):
+            names.add(node.slice.value)
+            allowed_uses.add(id(node.value))
+    other_uses = [
+        node for node in ast.walk(function_def)
+        if isinstance(node, ast.Name) and node.id == df_name and id(node) not in allowed_uses
+    ]
+    return None if other_uses else names
+
+
 class LinearModelType(Enum):
     """
     The type of model specifies how the results from the predictor are combined:
@@ -235,6 +427,7 @@ class LinearModel(object):
         # replace this instance's predict method
         # see https://stackoverflow.com/a/28127947
         custom_model.predict = predict_function.__get__(custom_model, LinearModel)
+        custom_model._predictor_names = _names_of_columns_used_by_function(predict_function)
         # save value to any keyword arguments inside of this linear model
         for k, v in kwargs.items():
             # check the name doesn't already exist
@@ -339,6 +532,11 @@ class LinearModel(object):
         else:
             self._model_string = " * ".join(predictor_strings)
 
+        try:
+            self._compiled_model = _CompiledExpression(self._model_string) if self._model_string else None
+        except (_UnsupportedExpression, SyntaxError, ValueError):
+            self._compiled_model = None
+
     def _get_column_resolvers(
         self,
         df: pd.DataFrame,
@@ -419,11 +617,18 @@ class LinearModel(object):
         column_resolvers = self._get_column_resolvers(df, **kwargs)
 
         if self._model_string != "":
-            result = pd.eval(
-                self._model_string,
-                resolvers=(column_resolvers,),
-                engine="python"
-            )
+            result = None
+            if getattr(self, "_compiled_model", None) is not None:
+                try:
+                    result = self._compiled_model(column_resolvers, df.index)
+                except _UnsupportedExpression:
+                    pass
+            if result is None:
+                result = pd.eval(
+                    self._model_string,
+                    resolvers=(column_resolvers,),
+                    engine="python"
+                )
         else:
             result = pd.Series(data=self.intercept, index=df.index)
 
@@ -462,6 +667,15 @@ class LinearModel(object):
                 return outcome
         else:
             return result
+
+    def columns_used(self, df: pd.DataFrame) -> Union[List[str], slice]:
+        """The columns of `df` that are needed to make a prediction with this model, for use in selecting only these
+        columns before calling `predict` (taking all columns of the population dataframe is slow). This is all columns
+        (i.e. ``slice(None)``) if they cannot be determined (for a custom model with a predict function using its
+        dataframe argument in any way other than to access columns by name)."""
+        if self._predictor_names is None:
+            return slice(None)
+        return [column for column in df.columns if column in self._predictor_names]
 
     def __str__(self):
         out = "LinearModel(\n"\

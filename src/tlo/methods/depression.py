@@ -526,7 +526,7 @@ class Depression(Module, GenericFirstAppointmentsMixin):
         # to occur monthly).
         df = sim.population.props
         if df['de_on_antidepr'].sum():
-            for person_id in df.loc[df['de_on_antidepr']].index:
+            for person_id in df.index[df['de_on_antidepr']]:
                 date_of_next_appt_scheduled = self.sim.date + DateOffset(
                     days=self.rng.randint(0, self.parameters['antidepr_refill_interval_months']*30)
                 )
@@ -591,7 +591,7 @@ class Depression(Module, GenericFirstAppointmentsMixin):
         fraction_of_month_depr = dur_depr_in_days / days_in_last_month
 
         # Apply the daly_wt to give a an average daly_wt for the previous month
-        av_daly_wt_last_month = pd.Series(index=df.loc[df.is_alive].index, name='SevereDepression', data=0.0).add(
+        av_daly_wt_last_month = pd.Series(index=df.index[df.is_alive], name='SevereDepression', data=0.0).add(
             fraction_of_month_depr * self.daly_wts['average_per_day_during_any_episode'], fill_value=0.0)
 
         return av_daly_wt_last_month

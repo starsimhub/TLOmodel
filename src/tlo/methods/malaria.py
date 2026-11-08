@@ -535,9 +535,9 @@ class Malaria(Module, GenericFirstAppointmentsMixin):
 
         # index now_clinical does not always include now_severe
         # new severe infections may have been drawn from those assigned clinical in previous poll
-        new_clinical = df.loc[now_clinical].index
-        new_severe = df.loc[now_severe].index
-        new_infections = df.loc[now_infected].index
+        new_clinical = df.index[now_clinical]
+        new_severe = df.index[now_severe]
+        new_infections = df.index[now_infected]
 
         # create list of all new infections
         all_new_infections = list(new_infections)
@@ -614,7 +614,7 @@ class Malaria(Module, GenericFirstAppointmentsMixin):
         # testing trends independent of any demographic characteristics
         # no rdt offered if currently on anti-malarials
         random_draw = rng.random_sample(size=len(df))
-        will_test_idx = df.loc[df.is_alive & (df.ma_tx == 'none') & (random_draw < rdt_rate)].index
+        will_test_idx = df.index[df.is_alive & (df.ma_tx == 'none') & (random_draw < rdt_rate)]
 
         for person_id in will_test_idx:
             date_test = self.sim.date + pd.DateOffset(
@@ -1541,21 +1541,21 @@ class MalariaUpdateEvent(RegularEvent, PopulationScopeEventMixin):
 
         # assign symptoms
         # find those with schedule date of symptoms = today
-        new_symptomatic_clinical = df.loc[
+        new_symptomatic_clinical = df.index[
             df.is_alive
             & (df.ma_inf_type == 'clinical')
-            & (df.ma_date_symptoms == now)].index
+            & (df.ma_date_symptoms == now)]
 
-        new_symptomatic_severe = df.loc[
+        new_symptomatic_severe = df.index[
             df.is_alive
             & (df.ma_inf_type == 'severe')
-            & (df.ma_date_symptoms == now)].index
+            & (df.ma_date_symptoms == now)]
 
-        new_symptomatic_pregnant = df.loc[
+        new_symptomatic_pregnant = df.index[
             df.is_alive
             & ((df.ma_inf_type == 'clinical') | (df.ma_inf_type == 'severe'))
             & df.is_pregnant
-            & (df.ma_date_symptoms == now)].index
+            & (df.ma_date_symptoms == now)]
 
         # assign clinical symptoms
         self.sim.modules['SymptomManager'].change_symptom(
@@ -1595,7 +1595,7 @@ class MalariaUpdateEvent(RegularEvent, PopulationScopeEventMixin):
         df.loc[all_new_infections, 'ma_is_infected'] = True
 
         # sample those scheduled for rdt
-        eligible_for_rdt = df.loc[df.is_alive & (df.ma_date_symptoms == now)].index
+        eligible_for_rdt = df.index[df.is_alive & (df.ma_date_symptoms == now)]
         selected_for_rdt = self.module.rng.random_sample(size=len(eligible_for_rdt)) < p['prob_malaria_case_tests']
 
         for idx in eligible_for_rdt[selected_for_rdt]:

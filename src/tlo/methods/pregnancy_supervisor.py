@@ -1034,18 +1034,18 @@ class PregnancySupervisor(Module, GenericFirstAppointmentsMixin):
         df.loc[id_or_index, 'ps_chorioamnionitis'] = False
         df.loc[id_or_index, 'ps_emergency_event'] = False
 
-    def apply_linear_model(self, lm, df_slice):
+    def apply_linear_model(self, lm, where):
         """
-        Helper function will apply the linear model (lm) on the dataframe (df) to get a probability of some event
-        happening to each individual. It then returns a series with same index with bools indicating the outcome based
-        on the toss of the biased coin.
+        Helper function will apply the linear model (lm) on the rows of the population dataframe selected by `where`
+        to get a probability of some event happening to each individual. It then returns a series with same index with
+        bools indicating the outcome based on the toss of the biased coin.
         :param lm: The linear model
-        :param df_slice: The dataframe
+        :param where: Boolean mask selecting the rows of the population dataframe
         :return: Series with same index containing outcomes (bool)
         """
-
-        return self.rng.random_sample(len(df_slice)) < lm.predict(df_slice,
-                                                                  year=self.sim.date.year)
+        df = self.sim.population.props
+        df_slice = df.loc[where, lm.columns_used(df)]
+        return self.rng.random_sample(len(df_slice)) < lm.predict(df_slice, year=self.sim.date.year)
 
     def schedule_anc_one(self, individual_id, anc_month):
         """
@@ -1125,8 +1125,8 @@ class PregnancySupervisor(Module, GenericFirstAppointmentsMixin):
         # We use the apply_linear_model to determine if any women will experience spontaneous miscarriage
         spont_abortion = self.apply_linear_model(
             self.ps_linear_models['spontaneous_abortion'],
-            df.loc[df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
-                   (df['ps_ectopic_pregnancy'] == 'none')])
+            df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
+                   (df['ps_ectopic_pregnancy'] == 'none'))
 
         # The do_after_abortion function is called for women who lose their pregnancy. It resets properties, set
         # potential complications and care seeking
@@ -1253,8 +1253,8 @@ class PregnancySupervisor(Module, GenericFirstAppointmentsMixin):
         # preceding deficiencies act as predictors
         anaemia = self.apply_linear_model(
             self.ps_linear_models['maternal_anaemia'],
-            df.loc[df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
-                   (df['ps_ectopic_pregnancy'] == 'none') & (df['ps_anaemia_in_pregnancy'] == 'none')])
+            df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
+                   (df['ps_ectopic_pregnancy'] == 'none') & (df['ps_anaemia_in_pregnancy'] == 'none'))
 
         # We use a weight random draw to determine the severity of the anaemia
         random_choice_severity = pd.Series(self.rng.choice(['mild', 'moderate', 'severe'],
@@ -1278,10 +1278,10 @@ class PregnancySupervisor(Module, GenericFirstAppointmentsMixin):
         df = self.sim.population.props
 
         gest_diab = self.apply_linear_model(
-            self.ps_linear_models['gest_diab'], df.loc[df['is_alive'] & df['is_pregnant'] &
+            self.ps_linear_models['gest_diab'], df['is_alive'] & df['is_pregnant'] &
                                                        (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
                                                        (df['ps_gest_diab'] == 'none') &
-                                                       (df['ps_ectopic_pregnancy'] == 'none')])
+                                                       (df['ps_ectopic_pregnancy'] == 'none'))
 
         # Gestational diabetes, at onset, is defined as uncontrolled prior to treatment
         df.loc[gest_diab.loc[gest_diab].index, 'ps_gest_diab'] = 'uncontrolled'
@@ -1303,8 +1303,8 @@ class PregnancySupervisor(Module, GenericFirstAppointmentsMixin):
         # severe disease
         pre_eclampsia = self.apply_linear_model(
             self.ps_linear_models['pre_eclampsia'],
-            df.loc[df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
-                   (df['ps_htn_disorders'] == 'none') & (df['ps_ectopic_pregnancy'] == 'none')])
+            df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
+                   (df['ps_htn_disorders'] == 'none') & (df['ps_ectopic_pregnancy'] == 'none'))
 
         df.loc[pre_eclampsia.loc[pre_eclampsia].index, 'ps_prev_pre_eclamp'] = True
         df.loc[pre_eclampsia.loc[pre_eclampsia].index, 'ps_htn_disorders'] = 'mild_pre_eclamp'
@@ -1315,8 +1315,8 @@ class PregnancySupervisor(Module, GenericFirstAppointmentsMixin):
         # For women who dont develop pre-eclampsia during this month, we apply a risk of gestational hypertension
         gest_hypertension = self.apply_linear_model(
             self.ps_linear_models['gest_htn'],
-            df.loc[df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest)
-                   & (df['ps_htn_disorders'] == 'none') & (df['ps_ectopic_pregnancy'] == 'none')])
+            df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest)
+                   & (df['ps_htn_disorders'] == 'none') & (df['ps_ectopic_pregnancy'] == 'none'))
 
         df.loc[gest_hypertension.loc[gest_hypertension].index, 'ps_htn_disorders'] = 'gest_htn'
 
@@ -1446,9 +1446,9 @@ class PregnancySupervisor(Module, GenericFirstAppointmentsMixin):
 
         placenta_abruption = self.apply_linear_model(
             self.ps_linear_models['placental_abruption'],
-            df.loc[df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
+            df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
                    ~df['ps_placental_abruption'] & (df['ps_ectopic_pregnancy'] == 'none') &
-                   ~df['la_currently_in_labour']])
+                   ~df['la_currently_in_labour'])
 
         df.loc[placenta_abruption.loc[placenta_abruption].index, 'ps_placental_abruption'] = True
         self.mnh_outcome_counter['placental_abruption'] += len(placenta_abruption.loc[placenta_abruption].index)
@@ -1465,9 +1465,9 @@ class PregnancySupervisor(Module, GenericFirstAppointmentsMixin):
 
         antepartum_haemorrhage = self.apply_linear_model(
             self.ps_linear_models['antepartum_haem'],
-            df.loc[df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
+            df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
                    (df['ps_ectopic_pregnancy'] == 'none') & ~df['la_currently_in_labour'] &
-                   (df['ps_antepartum_haemorrhage'] == 'none')])
+                   (df['ps_antepartum_haemorrhage'] == 'none'))
 
         # Weighted random draw is used to determine severity (for DALY weight mapping)
         random_choice_severity = pd.Series(self.rng.choice(
@@ -1547,9 +1547,9 @@ class PregnancySupervisor(Module, GenericFirstAppointmentsMixin):
 
         preterm_labour = self.apply_linear_model(
             self.ps_linear_models['early_onset_labour'],
-            df.loc[df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest)
+            df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest)
                    & (df['ps_ectopic_pregnancy'] == 'none') & (df['ac_admitted_for_immediate_delivery'] == 'none')
-                   & ~df['la_currently_in_labour']])
+                   & ~df['la_currently_in_labour'])
 
         # To prevent clustering of labour onset we scatter women to go into labour on a random day before their
         # next month gestation
@@ -1654,9 +1654,9 @@ class PregnancySupervisor(Module, GenericFirstAppointmentsMixin):
 
         still_birth = self.apply_linear_model(
             self.ps_linear_models['antenatal_stillbirth'],
-            df.loc[df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
+            df['is_alive'] & df['is_pregnant'] & (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
                    (df['ps_ectopic_pregnancy'] == 'none') & (df['ac_admitted_for_immediate_delivery'] == 'none')
-                   & ~df['la_currently_in_labour'] & ~df['ps_emergency_event']])
+                   & ~df['la_currently_in_labour'] & ~df['ps_emergency_event'])
 
         self.update_variables_post_still_birth_for_data_frame(still_birth.loc[still_birth])
 
@@ -1805,9 +1805,9 @@ class PregnancySupervisor(Module, GenericFirstAppointmentsMixin):
             # First we identify all the women predicted to attend ANC, with the first visit occurring before 4 months
             early_initiation_anc4 = self.apply_linear_model(
                 self.ps_linear_models['early_initiation_anc4'],
-                df.loc[df['is_alive'] & df['is_pregnant'] &
+                df['is_alive'] & df['is_pregnant'] &
                        (df['ps_gestational_age_in_weeks'] == gestation_of_interest) &
-                       (df['ps_ectopic_pregnancy'] == 'none')])
+                       (df['ps_ectopic_pregnancy'] == 'none'))
 
             # Of the women who will not attend ANC4 early, we determine who will attend ANC4 later in pregnancy
             late_initiation_anc4 = pd.Series(self.rng.random_sample(
@@ -1990,7 +1990,7 @@ class PregnancySupervisorEvent(RegularEvent, PopulationScopeEventMixin):
         # completely) which will increase likelihood of bleeding later in pregnancy
         placenta_praevia = self.module.apply_linear_model(
             self.module.ps_linear_models['placenta_praevia'],
-            df.loc[new_pregnancy & (df['ps_ectopic_pregnancy'] == 'none')])
+            new_pregnancy & (df['ps_ectopic_pregnancy'] == 'none'))
 
         df.loc[placenta_praevia.loc[placenta_praevia].index, 'ps_placenta_praevia'] = True
         self.module.mnh_outcome_counter['placenta_praevia'] += len(placenta_praevia.loc[placenta_praevia].index)

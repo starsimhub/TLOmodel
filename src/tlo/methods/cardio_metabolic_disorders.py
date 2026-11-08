@@ -1182,7 +1182,8 @@ class CardioMetabolicDisordersEvent(Event, IndividualScopeEventMixin):
         )
 
         # ------------------------------------ DETERMINE OUTCOME OF THIS EVENT ----------------------------------------
-        prob_death = self.module.lms_event_death[self.event].predict(df.loc[[person_id]])
+        death_lm = self.module.lms_event_death[self.event]
+        prob_death = death_lm.predict(df.loc[[person_id], death_lm.columns_used(df)])
         # Schedule a future death event for 7 days' time
         date_of_outcome = self.sim.date + DateOffset(days=p['death_outcome_delay_days'])
         if self.module.rng.random_sample() < prob_death[person_id]:

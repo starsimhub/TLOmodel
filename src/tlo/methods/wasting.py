@@ -635,8 +635,9 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
             else:
                 df.at[person_id, 'un_sam_with_complications'] = False
             # Determine whether the SAM leads to death
-            death_due_to_sam = self.wasting_models.death_due_to_sam_lm.predict(
-                df.loc[[person_id]], rng=rng
+            death_due_to_sam_lm = self.wasting_models.death_due_to_sam_lm
+            death_due_to_sam = death_due_to_sam_lm.predict(
+                df.loc[[person_id], death_due_to_sam_lm.columns_used(df)], rng=rng
             )
             if death_due_to_sam:
                 outcome_date = self.date_of_death_for_untreated_sam()

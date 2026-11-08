@@ -655,7 +655,7 @@ class Diarrhoea(Module, GenericFirstAppointmentsMixin):
         df = self.sim.population.props
 
         if len(self.unreported_dalys) == 0:
-            return pd.Series(index=df.loc[df.is_alive].index, data=0.0)
+            return pd.Series(index=df.index[df.is_alive], data=0.0)
 
         # Count number of days last month (knowing that this function is called on the first day of the month).
         days_last_month = (
@@ -668,7 +668,7 @@ class Diarrhoea(Module, GenericFirstAppointmentsMixin):
         self.unreported_dalys = list()  # <-- clear list
 
         average_daly_weight_in_last_month = pd.Series(values, idx) / days_last_month
-        return average_daly_weight_in_last_month.reindex(index=df.loc[df.is_alive].index, fill_value=0.0)
+        return average_daly_weight_in_last_month.reindex(index=df.index[df.is_alive], fill_value=0.0)
 
     def report_summary_stats(self):
         # This reports age- and sex-specific prevalence of diarrhoea for all individuals
@@ -1319,7 +1319,7 @@ class DiarrhoeaPollingEvent(RegularEvent, PopulationScopeEventMixin):
         )
 
         # Compute the incidence rate for each person getting diarrhoea
-        inc_of_acquiring_pathogen = pd.DataFrame(index=df.loc[mask_could_get_new_diarrhoea_episode].index)
+        inc_of_acquiring_pathogen = pd.DataFrame(index=df.index[mask_could_get_new_diarrhoea_episode])
         for pathogen in m.pathogens:
             inc_of_acquiring_pathogen[pathogen] = models.linear_model_for_incidence_by_pathogen[pathogen] \
                 .predict(df.loc[mask_could_get_new_diarrhoea_episode])

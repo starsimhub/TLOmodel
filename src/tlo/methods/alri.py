@@ -1956,7 +1956,7 @@ class AlriPollingEvent(RegularEvent, PopulationScopeEventMixin):
         )
 
         # Compute the incidence rate for each person acquiring Alri
-        inc_of_acquiring_alri = pd.DataFrame(index=df.loc[mask_could_get_new_alri_event].index)
+        inc_of_acquiring_alri = pd.DataFrame(index=df.index[mask_could_get_new_alri_event])
         for pathogen in m.all_pathogens:
             inc_of_acquiring_alri[pathogen] = models.compute_risk_of_acquisition(
                 pathogen=pathogen,

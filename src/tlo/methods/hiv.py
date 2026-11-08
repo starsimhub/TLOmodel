@@ -1187,18 +1187,18 @@ class Hiv(Module, GenericFirstAppointmentsMixin):
             ]
 
         # 2) Determine adherence levels for those currently on ART, for each of adult men, adult women and children
-        adult_f_art_idx = df.loc[
+        adult_f_art_idx = df.index[
             (df.index.isin(art_idx) & (df.sex == "F") &
              (df.age_years >= params["age_threshold_child_adult_distinction"]))
-        ].index
-        adult_m_art_idx = df.loc[
+        ]
+        adult_m_art_idx = df.index[
             (df.index.isin(art_idx) & (df.sex == "M") &
              (df.age_years >= params["age_threshold_child_adult_distinction"]))
-        ].index
-        child_art_idx = df.loc[
+        ]
+        child_art_idx = df.index[
             (df.index.isin(art_idx) &
              (df.age_years < params["age_threshold_child_adult_distinction"]))
-        ].index
+        ]
 
         suppr = list()  # list of all indices for persons on ART and suppressed
         notsuppr = list()  # list of all indices for persons on ART and not suppressed
@@ -1284,10 +1284,10 @@ class Hiv(Module, GenericFirstAppointmentsMixin):
         adult_test_index = []
         if hiv_test_deficit > 0:
             # sample number_deficit from remaining undiagnosed pop
-            adult_undiagnosed = df.loc[df.is_alive
+            adult_undiagnosed = df.index[df.is_alive
                                        & df.hv_inf
                                        & ~df.hv_diagnosed
-                                       & (df.age_years >= p["age_threshold_child_adult_distinction"])].index
+                                       & (df.age_years >= p["age_threshold_child_adult_distinction"])]
 
             adult_test_index = self.rng.choice(adult_undiagnosed, size=number_deficit, replace=False)
 
@@ -1307,10 +1307,10 @@ class Hiv(Module, GenericFirstAppointmentsMixin):
 
         child_test_index = []
         if hiv_test_deficit > 0:
-            child_undiagnosed = df.loc[df.is_alive
+            child_undiagnosed = df.index[df.is_alive
                                        & df.hv_inf
                                        & ~df.hv_diagnosed
-                                       & (df.age_years < p["age_threshold_child_adult_distinction"])].index
+                                       & (df.age_years < p["age_threshold_child_adult_distinction"])]
 
             child_test_index = self.rng.choice(child_undiagnosed, size=number_deficit, replace=False)
 
@@ -1354,19 +1354,19 @@ class Hiv(Module, GenericFirstAppointmentsMixin):
         # 3) Determine who has AIDS and impose the Symptoms 'aids_symptoms'
 
         # Those on ART currently (will not get any further events scheduled):
-        on_art_idx = df.loc[df.is_alive & df.hv_inf & (df.hv_art == "on_VL_suppressed")].index
+        on_art_idx = df.index[df.is_alive & df.hv_inf & (df.hv_art == "on_VL_suppressed")]
 
         # Those that lived more than threshold years and not currently on ART are assumed to currently have AIDS
         #  (will have AIDS Death event scheduled)
-        has_aids_idx = df.loc[
+        has_aids_idx = df.index[
             df.is_alive
             & df.hv_inf
             & ((self.sim.date - df.hv_date_inf).dt.days > p["hiv_infection_to_aids_untreated_threshold_years"] * 365)
             & (df.hv_art != "on_VL_suppressed")
-            ].index
+            ]
 
         # Those that are in neither category are "before AIDS" (will have AIDS Onset Event scheduled)
-        before_aids_idx = df.loc[df.is_alive & df.hv_inf].index.difference(has_aids_idx).difference(on_art_idx)
+        before_aids_idx = df.index[df.is_alive & df.hv_inf].difference(has_aids_idx).difference(on_art_idx)
 
         # Impose the symptom to those that have AIDS (the symptom is the definition of having AIDS)
         self.sim.modules["SymptomManager"].change_symptom(
@@ -1750,7 +1750,7 @@ class Hiv(Module, GenericFirstAppointmentsMixin):
         """Report DALYS for HIV, based on current symptomatic state of persons."""
         df = self.sim.population.props
 
-        dalys = pd.Series(data=0, index=df.loc[df.is_alive].index, dtype=float)
+        dalys = pd.Series(data=0, index=df.index[df.is_alive], dtype=float)
 
         # All those infected get the 'infected but not AIDS' daly_wt:
         dalys.loc[df.hv_inf & (df.hv_art == "not")] = self.daly_wts["hiv_infection_but_not_aids"]
@@ -2282,12 +2282,12 @@ class HivRegularPollingEvent(RegularEvent, PopulationScopeEventMixin):
             if n_infectious > 0:
 
                 # Get Susceptible (non-infected alive 15-80 year-old) persons:
-                susc_idx = df.loc[
+                susc_idx = df.index[
                     df.is_alive
                     & ~df.hv_inf
                     & df.age_years.between(p['age_threshold_child_adult_distinction'], p['age_max_adult'])
                     & (df.sex == to_sex)
-                    ].index
+                    ]
                 n_susceptible = len(susc_idx)
 
                 # Compute chance that each susceptible person becomes infected:
@@ -2311,13 +2311,13 @@ class HivRegularPollingEvent(RegularEvent, PopulationScopeEventMixin):
 
                 # additional risk for fsw
                 if to_sex == "F":
-                    fsw_at_risk = df.loc[
+                    fsw_at_risk = df.index[
                         df.is_alive
                         & ~df.hv_inf
                         & df.li_is_sexworker
                         & ~(df.hv_is_on_prep_oral | df.hv_is_on_prep_inj)
                         & df.age_years.between(p['age_threshold_child_adult_distinction'], p['age_max_adult'])
-                        ].index
+                        ]
 
                     #  - probability of infection - relative risk applies only to fsw
                     p_infection_fsw = (
@@ -2360,8 +2360,8 @@ class HivRegularPollingEvent(RegularEvent, PopulationScopeEventMixin):
 
             random_draw = rng.random_sample(size=len(df[df.is_alive &
                                                         (df.age_years >= p['age_threshold_child_adult_distinction'])]))
-            adult_tests_idx = df.loc[df.is_alive & (df.age_years >= p['age_threshold_child_adult_distinction']) &
-                                     (random_draw < overall_prob_test)].index
+            adult_tests_idx = df.index[df.is_alive & (df.age_years >= p['age_threshold_child_adult_distinction']) &
+                                     (random_draw < overall_prob_test)]
 
             idx_will_test = adult_tests_idx
 
@@ -2397,8 +2397,8 @@ class HivRegularPollingEvent(RegularEvent, PopulationScopeEventMixin):
                 overall_prob_test = scaled_prob_test * test_rates
 
                 random_draw = rng.random_sample(size=len(df[df.is_alive & (df.age_years >= 15)]))
-                self_tests_idx = df.loc[
-                    df.is_alive & (df.age_years >= 15) & (random_draw < overall_prob_test)].index
+                self_tests_idx = df.index[
+                    df.is_alive & (df.age_years >= 15) & (random_draw < overall_prob_test)]
 
                 for person_id in self_tests_idx:
                     date_test = self.sim.date + pd.DateOffset(
@@ -2430,10 +2430,10 @@ class HivRegularPollingEvent(RegularEvent, PopulationScopeEventMixin):
                 )
 
                 # AGYW 15–25
-                agyw_idx = df.loc[common & df.age_years.between(p['age_min_agyw'], p['age_max_agyw'])].index
+                agyw_idx = df.index[common & df.age_years.between(p['age_min_agyw'], p['age_max_agyw'])]
 
                 # Pregnant women (any age)
-                pregnant_idx = df.loc[common & df.is_pregnant].index
+                pregnant_idx = df.index[common & df.is_pregnant]
 
                 # Combine and drop duplicates
                 eligible_idx = agyw_idx.union(pregnant_idx)
@@ -2511,11 +2511,11 @@ class HivRegularPollingEvent(RegularEvent, PopulationScopeEventMixin):
             if self.sim.date.year >= p["prep_start_year"]:
 
                 random_draw = self.module.rng.random_sample(size=len(df))
-                eligible_fsw_idx = df.loc[df.is_alive &
+                eligible_fsw_idx = df.index[df.is_alive &
                                           ~df.hv_diagnosed &
                                           df.li_is_sexworker &
                                           ~(df.hv_is_on_prep_oral | df.hv_is_on_prep_inj) &
-                                          (random_draw < p["prob_prep_for_fsw_after_hiv_test"])].index
+                                          (random_draw < p["prob_prep_for_fsw_after_hiv_test"])]
 
                 for person in eligible_fsw_idx:
                     if (self.module.parameters['injectable_prep_allowed'] &
@@ -2619,9 +2619,9 @@ class HivInfectionEvent(Event, IndividualScopeEventMixin):
         self.module.do_new_infection(person_id)
 
         # Consider mother-to-child-transmission (MTCT) from this person to their children:
-        children_of_this_person_being_breastfed = df.loc[
+        children_of_this_person_being_breastfed = df.index[
             (df.mother_id == person_id) & (df.nb_breastfeeding_status != "none")
-            ].index
+            ]
         # - Do the MTCT routine for each child:
         for child_id in children_of_this_person_being_breastfed:
             self.module.mtct_during_breastfeeding(person_id, child_id)

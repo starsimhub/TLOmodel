@@ -182,226 +182,104 @@ class BitsetHandler:
             )
         return self._column if columns is None else columns
 
+    # The methods below share the following arguments:
+    #   where: used verbatim as the first item in a `df.loc[x, y]` call, so can be index items, a boolean logical
+    #       condition, or list of row indices e.g. "[0]".
+    #   elements / element: one of more valid items from the list of elements for this bitset.
+    #   first: whether to return only the first item / row in the computed column / dataframe.
+    #   columns: optional column(s) containing bitsets to operate on. If ``None`` (the default) a ``column`` argument
+    #       must have been specified when constructing the ``BitsetHandler`` object.
+
+    def _update(self, where, columns, function):
+        """Update the bitset column(s) for the rows in `where` as `function(current_values)`. Multiple columns are
+        updated one-by-one, which is much faster than a multi-column `.loc` on a dataframe with many blocks."""
+        columns = self._get_columns(columns)
+        for column in [columns] if isinstance(columns, str) else columns:
+            self.df.loc[where, column] = function(self.df.loc[where, column])
+
     def set(self, where, *elements: str, columns: Optional[Union[str, List[str]]] = None):
-        """Set (i.e. set to True) the bits corersponding to the specified elements.
-
-        The where argument is used verbatim as the first item in a `df.loc[x, y]` call.
-        It can be index  items, a boolean logical condition, or list of row indices e.g. "[0]".
-
-        The elements are one of more valid items from the list of elements for this bitset.
-
-        :param where: Condition to filter rows that will be set.
-        :param elements: One or more elements to set to True.
-        :param columns: Optional argument specifying column(s) containing bitsets to
-            update. If set to ``None`` (the default) a ``column`` argument must have
-            been specified when constructing the ``BitsetHandler`` object.
-        """
-        self.df.loc[where, self._get_columns(columns)] |= self.element_repr(*elements)
+        """Set (i.e. set to True) the bits corresponding to the specified elements."""
+        int_repr = self.element_repr(*elements)
+        self._update(where, columns, lambda values: values | int_repr)
 
     def unset(self, where, *elements: str, columns: Optional[Union[str, List[str]]] = None):
-        """Unset (i.e. set to False) the bits corresponding the specified elements.
-
-        The where argument is used verbatim as the first item in a `df.loc[x, y]` call.
-        It can be index items, a boolean logical condition, or list of row indices e.g. "[0]".
-
-        The elements are one of more valid items from the list of elements for this bitset.
-
-        :param where: Condition to filter rows that will be unset.
-        :param elements: one or more elements to set to False.
-        :param columns: Optional argument specifying column(s) containing bitsets to
-            update. If set to ``None`` (the default) a ``column`` argument must have
-            been specified when constructing the ``BitsetHandler`` object.
-        """
-        self.df.loc[where, self._get_columns(columns)] &= ~self.element_repr(*elements)  # pylint: disable=E1130
+        """Unset (i.e. set to False) the bits corresponding the specified elements."""
+        int_repr = ~self.element_repr(*elements)  # pylint: disable=E1130
+        self._update(where, columns, lambda values: values & int_repr)
 
     def clear(self, where, columns: Optional[Union[str, List[str]]] = None):
-        """Clears all the bits for the specified rows.
-
-        :param where: Condition to filter rows that will cleared.
-        :param columns: Optional argument specifying column(s) containing bitsets to
-            clear. If set to ``None`` (the default) a ``column`` argument must have
-            been specified when constructing the ``BitsetHandler`` object.
-        """
+        """Clears all the bits for the specified rows."""
         self.df.loc[where, self._get_columns(columns)] = 0
 
-    def has(
-        self,
-        where,
-        element: str,
-        first: bool = False,
-        columns: Optional[Union[str, List[str]]] = None
-    ) -> Union[pd.DataFrame, pd.Series, bool]:
-        """Test whether bit(s) for a specified element are set.
-
-        :param where: Condition to filter rows that will checked.
-       :param element: Element string to test if bit is set for.
-        :param first: Boolean keyword argument specifying whether to return only the
-            first item / row in the computed column / dataframe.
-        :param columns: Optional argument specifying column(s) containing bitsets to
-            update. If set to ``None`` (the default) a ``column`` argument must have
-            been specified when constructing the ``BitsetHandler`` object.
-        :return: Boolean value(s) indicating whether element bit(s) are set.
-        """
-        int_repr = self._element_to_int_map[element]
-        matched = (self.df.loc[where, self._get_columns(columns)] & int_repr) != 0
+    def _test(self, where, first, columns, test):
+        """Apply `test` to the bitset value(s) for the rows in `where`."""
+        matched = test(self.df.loc[where, self._get_columns(columns)])
         return matched.iloc[0] if first else matched
+
+    def has(
+        self, where, element: str, first: bool = False, columns: Optional[Union[str, List[str]]] = None
+    ) -> Union[pd.DataFrame, pd.Series, bool]:
+        """Test whether bit(s) for a specified element are set."""
+        int_repr = self._element_to_int_map[element]
+        return self._test(where, first, columns, lambda values: (values & int_repr) != 0)
 
     def has_all(
-        self,
-        where,
-        *elements: str,
-        first: bool = False,
-        columns: Optional[Union[str, List[str]]] = None
+        self, where, *elements: str, first: bool = False, columns: Optional[Union[str, List[str]]] = None
     ) -> Union[pd.DataFrame, pd.Series, bool]:
-        """Check whether individual(s) have all the elements given set to True.
-
-        The where argument is used verbatim as the first item in a `df.loc[x, y]` call.
-        It can be index  items, a boolean logical condition, or list of row indices e.g. "[0]"
-
-        The elements are one of more valid items from the list of elements for this bitset.
-
-        :param where: Condition to filter rows that will checked.
-        :param elements: One or more elements to set to True.
-        :param first: Boolean keyword argument specifying whether to return only the
-            first item / row in the computed column / dataframe.
-        :param columns: Optional argument specifying column(s) containing bitsets to
-            update. If set to ``None`` (the default) a ``column`` argument must have
-            been specified when constructing the ``BitsetHandler`` object.
-        :return: Boolean value(s) indicating whether all element bit(s) are set.
-        """
+        """Check whether individual(s) have all the elements given set to True."""
         int_repr = self.element_repr(*elements)
-        matched = (self.df.loc[where, self._get_columns(columns)] & int_repr) == int_repr
-        return matched.iloc[0] if first else matched
+        return self._test(where, first, columns, lambda values: (values & int_repr) == int_repr)
 
     def has_any(
-        self,
-        where,
-        *elements: str,
-        first: bool = False,
-        columns: Optional[Union[str, List[str]]] = None
+        self, where, *elements: str, first: bool = False, columns: Optional[Union[str, List[str]]] = None
     ) -> Union[pd.DataFrame, pd.Series, bool]:
-        """Check whether individual(s) have any of the elements given set to True.
-
-        The where argument is used verbatim as the first item in a `df.loc[x, y]` call.
-        It can be index items, a boolean logical condition, or list of row indices e.g. "[0]"
-
-        The elements are one of more valid items from the list of elements for this bitset.
-
-        :param where: Condition to filter rows that will checked.
-        :param elements: One or more elements to set to True.
-        :param first: Boolean keyword argument specifying whether to return only the
-            first item / row in the computed column / dataframe.
-        :param columns: Optional argument specifying column(s) containing bitsets to
-            update. If set to ``None`` (the default) a ``column`` argument must have
-            been specified when constructing the ``BitsetHandler`` object.
-        :return: Boolean value(s) indicating whether any element bit(s) are set.
-        """
+        """Check whether individual(s) have any of the elements given set to True."""
         int_repr = self.element_repr(*elements)
-        matched = (self.df.loc[where, self._get_columns(columns)] & int_repr) != 0
-        return matched.iloc[0] if first else matched
+        return self._test(where, first, columns, lambda values: (values & int_repr) != 0)
 
     def get(
-        self,
-        where,
-        first: bool = False,
-        columns: Optional[Union[str, List[str]]] = None
+        self, where, first: bool = False, columns: Optional[Union[str, List[str]]] = None
     ) -> Union[pd.DataFrame, pd.Series, Set[str]]:
-        """Returns a series or dataframe with set of string elements where bit is True.
-
-        The where argument is used verbatim as the first item in a `df.loc[x, y]` call.
-        It can be index items, a boolean logical condition, or list of row indices e.g. "[0]"
-
-        The elements are one of more valid items from the list of elements for this bitset
-
-        :param where: Condition to filter rows that will returned.
-        :param first: Boolean keyword argument specifying whether to return only the
-            first item / row in the computed column / dataframe.
-        :param columns: Optional argument specifying column(s) containing bitsets to
-            update. If set to ``None`` (the default) a ``column`` argument must have
-            been specified when constructing the ``BitsetHandler`` object.
-        :return: Set(s) of strings corresponding to elements with bits set to True.
-        """
-        columns = self._get_columns(columns)
-        if isinstance(columns, str):
-            sets = self.df.loc[where, columns].apply(self.to_strings)
-        else:
-            sets = self.df.loc[where, columns].applymap(self.to_strings)
-        return sets.iloc[0] if first else sets
+        """Returns a series or dataframe with set of string elements where bit is True."""
+        return self._test(
+            where, first, columns,
+            lambda values: values.apply(self.to_strings) if isinstance(values, pd.Series)
+            else values.applymap(self.to_strings)
+        )
 
     def uncompress(
-        self,
-        where=None,
-        columns: Optional[Union[str, List[str]]] = None
+        self, where=None, columns: Optional[Union[str, List[str]]] = None
     ) -> Union[pd.DataFrame, Dict[str, pd.DataFrame]]:
         """Returns an exploded representation of the bitset(s).
 
-        Each element bit becomes a column and each column is a bool indicating whether
-        the bit is set for the element.
+        Each element bit becomes a column and each column is a bool indicating whether the bit is set for the element.
 
-        :param where: Condition to filter rows that an exploded representation will be
-            returned for.
-        :param columns: Optional argument specifying column(s) containing bitsets to
-            return exploded representation for. If set to ``None`` (the default) a
-            ``column`` argument must have been specified when constructing the
-            ``BitsetHandler`` object.
-        :return: If ``columns`` is not set or is set to a single string, then a
-            dataframe is returned with a column for each element in set and boolean
-            values indicating whether the corresponding bit is set; if ``columns`` is
-            specified as a list of multiple column names a dictionary keyed by column
-            name and with the corresponding value a dataframe corresponding to the
-            exploded representation of the column bitset is returned.
+        :param where: Condition to filter rows that an exploded representation will be returned for (all rows if
+            ``None``).
+        :return: If ``columns`` is not set or is set to a single string, then a dataframe is returned with a column for
+            each element in set and boolean values indicating whether the corresponding bit is set; if ``columns`` is
+            specified as a list of multiple column names a dictionary keyed by column name and with the corresponding
+            value a dataframe corresponding to the exploded representation of the column bitset is returned.
         """
-        if where is None:
-            where = self.df.index
+        where = self.df.index if where is None else where
         columns = self._get_columns(columns)
-        uncompressed = {}
-        for column in [columns] if isinstance(columns, str) else columns:
-            collect = dict()
-            for element in self._elements:
-                collect[element] = self.has(where, element, columns=column)
-            uncompressed[column] = pd.DataFrame(collect)
+        uncompressed = {
+            column: pd.DataFrame({element: self.has(where, element, columns=column) for element in self._elements})
+            for column in ([columns] if isinstance(columns, str) else columns)
+        }
         return uncompressed[columns] if isinstance(columns, str) else uncompressed
 
     def not_empty(
-        self,
-        where,
-        first=False,
-        columns: Optional[Union[str, List[str]]] = None
+        self, where, first=False, columns: Optional[Union[str, List[str]]] = None
     ) -> Union[pd.DataFrame, pd.Series, bool]:
-        """Returns Series of bool indicating whether the BitSet entry is not empty.
-
-        True is set is not empty, False otherwise.
-
-        :param where: Condition to filter rows that will checked.
-        :param first: Boolean keyword argument specifying whether to return only the
-            first item / row in the computed column / dataframe.
-        :param columns: Optional argument specifying column(s) containing bitsets to
-            update. If set to ``None`` (the default) a ``column`` argument must have
-            been specified when constructing the ``BitsetHandler`` object.
-        :return: Boolean value(s) indicating whether any elements bits are set.
-        """
+        """Returns Series of bool indicating whether the BitSet entry is not empty (True if not empty)."""
         return ~self.is_empty(where, first=first, columns=columns)
 
     def is_empty(
-        self,
-        where,
-        first=False,
-        columns: Optional[Union[str, List[str]]] = None
+        self, where, first=False, columns: Optional[Union[str, List[str]]] = None
     ) -> Union[pd.DataFrame, pd.Series, bool]:
-        """Returns Series of bool indicating whether the BitSet entry is empty.
-
-        True if the set is empty, False otherwise.
-
-        :param where: Condition to filter rows that will checked.
-        :param first: Boolean keyword argument specifying whether to return only the
-            first item / row in the computed column / dataframe.
-        :param columns: Optional argument specifying column(s) containing bitsets to
-            update. If set to ``None`` (the default) a ``column`` argument must have
-            been specified when constructing the ``BitsetHandler`` object.
-        :return: Boolean value(s) indicating whether all elements bits are not set.
-        """
-        empty = self.df.loc[where, self._get_columns(columns)] == 0
-        return empty.iloc[0] if first else empty
+        """Returns Series of bool indicating whether the BitSet entry is empty (True if empty)."""
+        return self._test(where, first, columns, lambda values: values == 0)
 
 
 def random_date(start, end, rng):

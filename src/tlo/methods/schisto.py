@@ -1850,49 +1850,22 @@ class SchistoPersonDaysLoggingEvent(RegularEvent, PopulationScopeEventMixin):
         sum these in SchistoLoggingEvent each year to get person-years infected
         """
 
-        # Precompute categories
         df = self.sim.population.props
+        age_groups = df['age_years'].map(self.module.age_group_mapper)
 
-        # get infection counts for both 'sh' and 'sm'
-        def count_infection_status(df, species_prefix, infection_status):
-            # Filter by infection status and alive status
-            mask = (df[f"ss_{species_prefix}_infection_status"] == infection_status) & df.is_alive
-
-            # Use 'map' if age_group_mapper is a dictionary (assuming it's defined as a dictionary)
-            age_groups = df.loc[mask, 'age_years'].map(self.module.age_group_mapper)
-
-            # Group by the mapped age groups and district directly, without creating a DataFrame
-            grouped = pd.Series(1, index=[age_groups, df.loc[mask, 'district_of_residence']]).groupby(
-                level=[0, 1]).sum()
-
-            return grouped
-
-        # Count people based on ss_sh_infection_status
-        sh_counts = {
-            'Low-infection': count_infection_status(df, 'sh', 'Low-infection'),
-            'Moderate-infection': count_infection_status(df, 'sh', 'Moderate-infection'),
-            'Heavy-infection': count_infection_status(df, 'sh', 'Heavy-infection')
-        }
-
-        # Count people based on ss_sm_infection_status
-        sm_counts = {
-            'Low-infection': count_infection_status(df, 'sm', 'Low-infection'),
-            'Moderate-infection': count_infection_status(df, 'sm', 'Moderate-infection'),
-            'Heavy-infection': count_infection_status(df, 'sm', 'Heavy-infection')
-        }
-
-        # Update the log_person_days DataFrame
-        for infection_status, counts in sh_counts.items():
-            for (age_group, district), count in counts.items():
-                self.module.log_person_days.loc[
-                    ('haematobium', age_group, infection_status, district), 'person_days'
-                ] += count
-
-        for infection_status, counts in sm_counts.items():
-            for (age_group, district), count in counts.items():
-                self.module.log_person_days.loc[
-                    ('mansoni', age_group, infection_status, district), 'person_days'
-                ] += count
+        # For each species, count the persons alive by infection status, age-group and district, and add these
+        # counts to the log_person_days DataFrame
+        for species, prefix in (('haematobium', 'sh'), ('mansoni', 'sm')):
+            status = df[f"ss_{prefix}_infection_status"]
+            mask = df.is_alive & status.isin(['Low-infection', 'Moderate-infection', 'Heavy-infection'])
+            counts = pd.Series(
+                1, index=pd.MultiIndex.from_arrays([
+                    np.full(mask.sum(), species), age_groups[mask], status[mask].astype(str),
+                    df.loc[mask, 'district_of_residence'].astype(str)
+                ])
+            ).groupby(level=[0, 1, 2, 3]).sum()
+            log = self.module.log_person_days
+            log['person_days'] += counts.reindex(log.index, fill_value=0).to_numpy()
 
 
 class SchistoLoggingEvent(RegularEvent, PopulationScopeEventMixin):

@@ -192,21 +192,28 @@ class HealthSeekingBehaviour(Module, GenericFirstAppointmentsMixin):
             if subgroup is None or care_seeking_odds_ratios is None:
                 raise ValueError("subgroup and care_seeking_odds_ratios must both be specified")
 
-            result = pd.Series(data=p[f'baseline_odds_of_healthcareseeking_{subgroup}'], index=df.index)
-            # Predict behaviour due to the 'average symptom'
-            if subgroup == 'children':
-                result[df.age_years >= 5] *= p['odds_ratio_children_age_5to14']
-            if subgroup == 'adults':
-                result[df.age_years.between(35, 59)] *= p['odds_ratio_adults_age_35to59']
-                result[df.age_years >= 60] *= p['odds_ratio_adults_age_60plus']
-            result[df.li_urban] *= p[f'odds_ratio_{subgroup}_setting_urban']
-            result[df.sex == 'F'] *= p[f'odds_ratio_{subgroup}_sex_Female']
-            result[df.region_of_residence == 'Central'] *= p[f'odds_ratio_{subgroup}_region_Central']
-            result[df.region_of_residence == 'Southern'] *= p[f'odds_ratio_{subgroup}_region_Southern']
-            result[(df.li_wealth == 4) | (df.li_wealth == 5)] *= p[f'odds_ratio_{subgroup}_wealth_higher']
-            # Predict for symptom-specific odd ratios
-            for symptom, odds in care_seeking_odds_ratios.items():
-                result[df[f'sy_{symptom}'] > 0] *= odds
+            age = df.age_years.to_numpy()
+            region = df.region_of_residence.to_numpy()
+            wealth = df.li_wealth.to_numpy()
+            # Each odds ratio applies (multiplicatively) to the persons for whom the corresponding condition holds
+            conditions_and_odds_ratios = (
+                [(age >= 5, p['odds_ratio_children_age_5to14'])] if subgroup == 'children' else []
+            ) + (
+                [((age >= 35) & (age <= 59), p['odds_ratio_adults_age_35to59']),
+                 (age >= 60, p['odds_ratio_adults_age_60plus'])] if subgroup == 'adults' else []
+            ) + [
+                (df.li_urban.to_numpy(dtype=bool), p[f'odds_ratio_{subgroup}_setting_urban']),
+                (df.sex.to_numpy() == 'F', p[f'odds_ratio_{subgroup}_sex_Female']),
+                (region == 'Central', p[f'odds_ratio_{subgroup}_region_Central']),
+                (region == 'Southern', p[f'odds_ratio_{subgroup}_region_Southern']),
+                ((wealth == 4) | (wealth == 5), p[f'odds_ratio_{subgroup}_wealth_higher']),
+            ] + [  # Predict for symptom-specific odd ratios
+                (df[f'sy_{symptom}'].to_numpy() > 0, odds) for symptom, odds in care_seeking_odds_ratios.items()
+            ]
+            result = np.full(len(df), p[f'baseline_odds_of_healthcareseeking_{subgroup}'], dtype=float)
+            for condition, odds_ratio in conditions_and_odds_ratios:
+                result[condition] *= odds_ratio
+            result = pd.Series(result, index=df.index)
             result = (1 / (1 + 1 / result))
             # If a random number generator is supplied provide boolean outcomes, not probabilities
             if rng:
@@ -311,7 +318,13 @@ class HealthSeekingBehaviourPoll(RegularEvent, PopulationScopeEventMixin):
         # Get IDs of alive persons with new symptoms
         person_ids_with_newly_onset_symptoms = sorted(
             symptom_manager.get_persons_with_newly_onset_symptoms())
-        newly_symptomatic_persons = population.props.loc[person_ids_with_newly_onset_symptoms]
+        # (Only the columns that are needed below are retrieved, as taking all columns is slow.)
+        df = population.props
+        newly_symptomatic_persons = df.loc[
+            person_ids_with_newly_onset_symptoms,
+            ['is_alive', 'age_years', 'hs_is_inpatient', 'li_urban', 'sex', 'region_of_residence', 'li_wealth']
+            + [c for c in df.columns if c.startswith('sy_')]
+        ]
         alive_newly_symptomatic_persons = newly_symptomatic_persons[newly_symptomatic_persons.is_alive]
 
         # Clear the list of persons with newly onset symptoms

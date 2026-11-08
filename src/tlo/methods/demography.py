@@ -517,7 +517,13 @@ class Demography(Module):
         # Register the death:
         df.loc[individual_id, ['is_alive', 'date_of_death', 'cause_of_death']] = (False, self.sim.date, cause)
 
-        person = df.loc[individual_id]
+        # Retrieve the properties needed below (much faster than retrieving the whole row with `df.loc`)
+        person = {
+            column: df.at[individual_id, column]
+            for column in ('age_years', 'sex', 'li_wealth', 'is_pregnant', 'date_of_birth', 'age_range', 'li_urban',
+                           'region_of_residence', 'hs_is_inpatient')
+            if column in df.columns
+        }
 
         # Log the death
         # - log the line-list of summary information about each death
@@ -539,9 +545,10 @@ class Demography(Module):
         logger.info(key='death', data=data_to_log_for_each_death)
 
         # - log all the properties for the deceased person
-        logger_detail.info(key='properties_of_deceased_persons',
-                           data=get_dataframe_row_as_dict_for_logging(df, individual_id),
-                           description='values of all properties at the time of death for deceased persons')
+        if logger_detail.isEnabledFor(logging.INFO):
+            logger_detail.info(key='properties_of_deceased_persons',
+                               data=get_dataframe_row_as_dict_for_logging(df, individual_id),
+                               description='values of all properties at the time of death for deceased persons')
 
         # - log the death in the Deviance module (if it is registered)
         if 'Deviance' in self.sim.modules:
@@ -563,7 +570,7 @@ class Demography(Module):
 
         # Release any beds-days that would be used by this person:
         if 'HealthSystem' in self.sim.modules:
-            if person.hs_is_inpatient:
+            if person['hs_is_inpatient']:
                 self.sim.modules['HealthSystem'].remove_beddays_footprint(person_id=individual_id)
 
         # Clear symptoms for the deceased person

@@ -397,10 +397,13 @@ class SymptomManager(Module):
 
         # Make the operation:
         if add_or_remove == '+':
-            # Add this disease module as a cause of this symptom
-
-            self.bsh.set(person_id, disease_module.name, columns=sy_columns)
-            self._persons_with_newly_onset_symptoms = self._persons_with_newly_onset_symptoms.union(person_id)
+            # Add this disease module as a cause of this symptom (column-by-column, which is much faster than a
+            # multi-column `.loc` on the population dataframe)
+            bit = self.bsh.element_repr(disease_module.name)
+            positions = df.index.get_indexer(person_id)
+            for col in sy_columns:
+                df.loc[person_id, col] = df[col].to_numpy()[positions] | bit
+            self._persons_with_newly_onset_symptoms.update(person_id)
 
             # Update symptom tracker
             for pid in person_id:
@@ -416,24 +419,30 @@ class SymptomManager(Module):
                                         date=self.sim.date + DateOffset(days=int(duration_in_days)))
 
         else:
-            # Remove this disease module as a cause of this symptom
-            # But, first, check that this symptom is being caused by this disease module.
-            the_disease_module_is_causing_the_symptom = \
-                self.bsh.has(person_id, disease_module.name, columns=sy_columns).all().all()
-            if not the_disease_module_is_causing_the_symptom:
+            # Remove this disease module as a cause of this symptom (first checking that it is causing it)
+            if not self._remove_cause_of_symptoms(person_id, disease_module, symptom_string):
                 logger.debug(key="message",
                              data=f"Request from disease module '{disease_module.name}' to remove the symptom(s) "
                                   f"'{symptom_string}', which it is not currently causing.")
 
-            # Do the remove:
-            self.bsh.unset(person_id, disease_module.name, columns=sy_columns)
-
-            # Update symptom tracker. Remove if no other module is causing this symptom.
-            for pid in person_id:
-                for sym in symptom_string:
-                    symptom_col = self.get_column_name_for_symptom(sym)
-                    if self.bsh.is_empty(pid, columns=symptom_col):
-                        self.symptom_tracker[pid].discard(sym)
+    def _remove_cause_of_symptoms(self, person_ids, disease_module, symptoms) -> bool:
+        """Remove `disease_module` as a cause of each of the `symptoms` for each of `person_ids`, and update the
+        symptom tracker (a symptom is removed from it if no other module is causing that symptom). Only the columns in
+        which the module's bit is actually set are written to. Returns True if the module was causing all of the
+        symptoms for all of the persons beforehand."""
+        df = self.sim.population.props
+        cols = [self.get_column_name_for_symptom(s) for s in symptoms]
+        bit = self.bsh.element_repr(disease_module.name)
+        positions = df.index.get_indexer(person_ids)
+        values = np.column_stack([df[c].to_numpy()[positions] for c in cols]) if len(cols) else \
+            np.zeros((len(positions), 0), dtype=np.uint32)
+        has_bit = (values & bit) != 0
+        values &= ~bit
+        for j in np.flatnonzero(has_bit.any(axis=0)):
+            df.loc[person_ids, cols[j]] = values[:, j]
+        for pid, is_empty in zip(person_ids, values == 0):
+            self.symptom_tracker[pid].difference_update(s for s, e in zip(symptoms, is_empty) if e)
+        return bool(has_bit.all())
 
     def who_has(self, list_of_symptoms):
         """
@@ -603,17 +612,10 @@ class SymptomManager(Module):
         assert disease_module.name in ([self.name] + self.recognised_module_names), (
             "Disease module name is not recognised"
         )
-        sy_columns = [self.get_column_name_for_symptom(sym) for sym in self.symptom_names]
-        self.bsh.unset(person_id, disease_module.name, columns=sy_columns)
+        self._remove_cause_of_symptoms(person_id, disease_module, list(self.symptom_names))
 
-        # Update bookkeeping
+        # Remove the persons' entries from the tracker if their symptom set is empty
         for pid in person_id:
-            for sym in self.symptom_names:
-                symptom_col = self.get_column_name_for_symptom(sym)
-                if self.bsh.is_empty(pid, columns=symptom_col):
-                    self.symptom_tracker[pid].discard(sym)
-
-            # Remove the person's entry from the tracker is the symptom set is empty
             if pid in self.symptom_tracker and not self.symptom_tracker[pid]:
                 del self.symptom_tracker[pid]
 

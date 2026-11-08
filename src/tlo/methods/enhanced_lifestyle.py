@@ -1111,17 +1111,17 @@ class LifestyleModels:
             f_sex_worker = df.li_is_sexworker.copy()
 
             # Select current sex workers to stop being a sex worker
-            sw_idx = df.loc[df.is_alive & df.li_is_sexworker].index
+            sw_idx = df.index[df.is_alive & df.li_is_sexworker]
             proportion_that_will_stop_being_sexworker = p['fsw_transition'] * externals['months_since_last_poll'] / 12
             will_stop = sw_idx[rng.rand(len(sw_idx)) < proportion_that_will_stop_being_sexworker]
             f_sex_worker.loc[will_stop] = False
 
             # Select women to start sex worker (irrespective of any characteristic)
             # eligible to become a sex worker: alive, unmarried, women aged 15-49 who are not currently sex worker
-            eligible_idx = df.loc[df.is_alive & (df.sex == 'F') & ~df.li_is_sexworker & df.age_years.between(15, 49)
-                                  & (df.li_mar_stat != 2)].index
+            eligible_idx = df.index[df.is_alive & (df.sex == 'F') & ~df.li_is_sexworker & df.age_years.between(15, 49)
+                                  & (df.li_mar_stat != 2)]
 
-            n_sw = len(df.loc[df.is_alive & df.li_is_sexworker].index)
+            n_sw = len(df.index[df.is_alive & df.li_is_sexworker])
             # need to cap this number around 39,000
             target_n_sw = int(p['number_female_sex_workers'] / externals['scaling_factor'])
             deficit = target_n_sw - n_sw

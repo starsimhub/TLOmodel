@@ -47,7 +47,7 @@ class BedDays:
         # A dictionary to create a footprint according to facility bed days capacity
         self.available_footprint = {}
 
-        # A dictionary to track inpatient bed days
+        # A dictionary to track inpatient bed days, and the names of the columns of internal dates
         self.bed_tracker = dict()
         self.list_of_cols_with_internal_dates = dict()
 
@@ -70,8 +70,7 @@ class BedDays:
 
     def pre_initialise_population(self):
         """Define the properties that will then be added to the sim.population.props dataframe by the healthsystem
-        module """
-
+        module, and create store for columns names"""
         self.bed_types = self.get_bed_types()
         for bed_type in self.bed_types:
             self.hs_module.PROPERTIES[f"hs_next_first_day_in_bed_{bed_type}"] = Property(
@@ -80,18 +79,14 @@ class BedDays:
                 Types.DATE,
                 f"Date of the last day in the next stay in bed_type {bed_type}. (pd.NaT) is nothing scheduled")
 
-        # Create store for columns names
-        self.list_of_cols_with_internal_dates['entries'] = [
-            f"hs_next_first_day_in_bed_{bed_type}" for bed_type in self.bed_types]
-        self.list_of_cols_with_internal_dates['exits'] = [
-            f"hs_next_last_day_in_bed_{bed_type}" for bed_type in self.bed_types]
-        self.list_of_cols_with_internal_dates['all'] = \
-            self.list_of_cols_with_internal_dates['entries'] + self.list_of_cols_with_internal_dates['exits']
+        cols = self.list_of_cols_with_internal_dates
+        cols['entries'] = [f"hs_next_first_day_in_bed_{bed_type}" for bed_type in self.bed_types]
+        cols['exits'] = [f"hs_next_last_day_in_bed_{bed_type}" for bed_type in self.bed_types]
+        cols['all'] = cols['entries'] + cols['exits']
 
     def initialise_population(self, df):
+        # Not an in-patient, and pd.NaT for all the properties concerned with entry/exit of different types of bed.
         df.loc[df.is_alive, 'hs_is_inpatient'] = False
-
-        # Put pd.NaT for all the properties concerned with entry/exit of different types of bed.
         df.loc[df.is_alive, self.list_of_cols_with_internal_dates['all']] = pd.NaT
 
     def on_birth(self, df, mother_id, child_id):
@@ -104,14 +99,7 @@ class BedDays:
     def set_scaled_capacity(self, model_to_data_popsize_ratio):
         """Set the internal `_scaled_capacity` variable to represent the number of beds available of each type in each
          facility, after scaling according to the model population relative to the real population size. """
-
-        if self.availability == 'all':
-            _scaling_factor = 1.0
-        elif self.availability == 'none':
-            _scaling_factor = 0.0
-        else:
-            _scaling_factor = model_to_data_popsize_ratio
-
+        _scaling_factor = {'all': 1.0, 'none': 0.0}.get(self.availability, model_to_data_popsize_ratio)
         self._scaled_capacity = (
             self.hs_module.parameters['BedCapacity'].set_index('Facility_ID') * _scaling_factor
         ).apply(np.ceil).astype(int)
@@ -124,23 +112,18 @@ class BedDays:
         The current implementation assumes that bed capacity is held constant throughout the simulation; but it could be
          changed through modifications here.
 
-         :param: `capabilities_coefficient` is the scaler needed to reduce the number of beds available according to the
-         size of the model population relative to the real population size.
+         :param: `model_to_data_popsize_ratio` is the scaler needed to reduce the number of beds available according to
+         the size of the model population relative to the real population size.
         """
-
-        # Set the internal `_scaled_capacity` variable to reflect the model population size.
         self.set_scaled_capacity(model_to_data_popsize_ratio)
 
-        max_number_of_bed_days = self.days_until_last_day_of_bed_tracker
-        end_date = self.hs_module.sim.start_date + pd.DateOffset(days=max_number_of_bed_days)
-        date_range = pd.date_range(self.hs_module.sim.start_date, end_date, freq='D')
+        start_date = self.hs_module.sim.start_date
+        date_range = pd.date_range(
+            start_date, start_date + pd.DateOffset(days=self.days_until_last_day_of_bed_tracker), freq='D')
 
         for bed_type in self.bed_types:
-            df = pd.DataFrame(
-                index=date_range,  # <- Days in the simulation
-                columns=self._scaled_capacity.index,  # <- Facility_ID
-                data=1
-            )
+            # Days in the simulation (rows) by Facility_ID (columns)
+            df = pd.DataFrame(index=date_range, columns=self._scaled_capacity.index, data=1)
             df = df.mul(self._scaled_capacity[bed_type], axis=1)
             assert not df.isna().any().any()
             self.bed_tracker[bed_type] = df
@@ -164,39 +147,26 @@ class BedDays:
         :param effective_on_and_from: First day from which the new capacities will be imposed.
         :param model_to_data_popsize_ratio: As in initialise_population.
         """
-        # Store new bed availability
         self.availability = new_availability
-        # Before we update the bed capacity, we need to store its old values
-        # This is because we will need to update the trackers to reflect the new#
-        # maximum capacities for each bed type.
+        # Store the old capacities, set the new capacities and, for each tracker, after the effective date, impose the
+        # difference between the new max capacities and the old max capacities
         old_max_capacities: pd.DataFrame = self._scaled_capacity.copy()
-        # Set the new capacity for beds
         self.set_scaled_capacity(model_to_data_popsize_ratio)
-        # Compute the difference between the new max capacities and the old max capacities
         difference_in_max = self._scaled_capacity - old_max_capacities
-        # For each tracker, after the effective date, impose the difference on the max
-        # number of beds
         for bed_type, tracker in self.bed_tracker.items():
             tracker.loc[effective_on_and_from:] += difference_in_max[bed_type]
 
     def on_start_of_day(self):
         """Things to do at the start of each new day:
         * Refresh inpatient status
-        * Log yesterday's usage of beds
-        * Move the tracker by one day
-        * Schedule an HSI for today that represents the care of in-patients
+        * Move the tracker by one day (skipped on the first day of the simulation as there is nothing to log from
+          yesterday and the tracker is already set).
         """
-        # Refresh the hs_in_patient status
         self.refresh_in_patient_status()
-
-        # Move tracker by one day
-        # NB. This is skipped on the first day of the simulation as there is nothing to log from yesterday and the
-        # tracker is already set.
         if self.hs_module.sim.date != self.hs_module.sim.start_date:
             self.move_each_tracker_by_one_day()
 
     def move_each_tracker_by_one_day(self):
-
         for bed_type, tracker in self.bed_tracker.items():
             start_date = min(tracker.index)
 
@@ -204,18 +174,12 @@ class BedDays:
             # the new day (at the end of the tracker)
             tracker.loc[start_date] = self._scaled_capacity[bed_type]
 
-            # make new index
-            end_date = max(tracker.index)  # get the latest day in the dataframe
-            new_day = end_date + pd.DateOffset(days=1)  # the new day is the next day after the last in the tracker
+            # make new index, in which the earliest day is replaced with the next day after the last in the tracker
             new_index = list(tracker.index)
-            new_index[0] = new_day  # the earliest day is replaced with the next day
-            new_index = pd.DatetimeIndex(new_index)
+            new_index[0] = max(tracker.index) + pd.DateOffset(days=1)
 
-            # update the index and sort the index (will put the 'new_day' at the end of the index).
-            tracker = tracker.set_index(new_index).sort_index()
-
-            # save the updated tracker
-            self.bed_tracker[bed_type] = tracker
+            # update the index and sort the index (will put the 'new_day' at the end of the index), and save.
+            self.bed_tracker[bed_type] = tracker.set_index(pd.DatetimeIndex(new_index)).sort_index()
 
     def on_end_of_day(self):
         """Do the actions required at the end of each day"""
@@ -227,22 +191,17 @@ class BedDays:
 
         # 1) Dump today's status of bed-day tracker to the debugging log
         for bed_type, tracker in self.bed_tracker.items():
-            occupancy_info = tracker.loc[today].to_dict()
-
             logger.info(
                 key=f'bed_tracker_{bed_type}',
-                data=occupancy_info,
+                data=tracker.loc[today].to_dict(),
                 description=f'Use of bed_type {bed_type}, by day and facility'
             )
 
-        # 2) Record the total usage of each bed type today (across all facilities)
-        self._summary_counter.record_usage_of_beds(
-            {
-                bed_type:
-                    (self._scaled_capacity[bed_type].sum(), tracker.iloc[0].sum())  # (Total, Number-available-now)
-                for bed_type, tracker in self.bed_tracker.items()
-             }
-        )
+        # 2) Record the total usage of each bed type today (across all facilities): (Total, Number-available-now)
+        self._summary_counter.record_usage_of_beds({
+            bed_type: (self._scaled_capacity[bed_type].sum(), tracker.iloc[0].sum())
+            for bed_type, tracker in self.bed_tracker.items()
+        })
 
     def get_blank_beddays_footprint(self):
         """
@@ -279,15 +238,13 @@ class BedDays:
         dates_for_bed_use = self.compute_dates_of_bed_use(footprint)
         dates_for_bed_use_not_null = [_date for _date in dates_for_bed_use.values() if pd.notnull(_date)]
         dates_for_bed_use_date_range = pd.date_range(min(dates_for_bed_use_not_null), max(dates_for_bed_use_not_null))
-        footprint_as_date_ranges = dict()
-        for _bed_type in self.bed_types:
-            if pd.notnull(dates_for_bed_use[f'hs_next_first_day_in_bed_{_bed_type}']):
-                footprint_as_date_ranges[_bed_type] = list(pd.date_range(
-                    dates_for_bed_use[f'hs_next_first_day_in_bed_{_bed_type}'],
-                    dates_for_bed_use[f'hs_next_last_day_in_bed_{_bed_type}'])
-                )
-            else:
-                footprint_as_date_ranges[_bed_type] = list()
+        footprint_as_date_ranges = {
+            _bed_type: list(pd.date_range(
+                dates_for_bed_use[f'hs_next_first_day_in_bed_{_bed_type}'],
+                dates_for_bed_use[f'hs_next_last_day_in_bed_{_bed_type}'])
+            ) if pd.notnull(dates_for_bed_use[f'hs_next_first_day_in_bed_{_bed_type}']) else list()
+            for _bed_type in self.bed_types
+        }
 
         # Compute footprint that can be provided
         available_footprint = dict()
@@ -302,16 +259,13 @@ class BedDays:
             tracker = self.bed_tracker[_bed_type][facility_id].loc[dates_for_bed_use_date_range]
             available = tracker[footprint_as_date_ranges[_bed_type]] > 0
 
+            hold_over_dates_for_next_bed_type = None
             if not available.all():
-                # If the bed is not available on all days, assume it cannot be used after the first day
-                # that it is not available.
+                # If the bed is not available on all days, assume it cannot be used after the first day that it is not
+                # available; and add any days for which a bed of this type is not available to the footprint for
+                # next bed-type:
                 available.loc[available[~available].index[0]:] = False
-
-                # Add any days for which a bed of this type is not available to the footprint for next bed-type:
                 hold_over_dates_for_next_bed_type = list(available.loc[~available].index)
-
-            else:
-                hold_over_dates_for_next_bed_type = None
 
             # Record the days that are allocated:
             available_footprint[_bed_type] = int(available.sum())
@@ -340,34 +294,25 @@ class BedDays:
         :param fp1: Footprint, to be combined with the other argument.
         :param pf2: Footprint, to be combined with the other argument.
         """
-        fp1_length = sum(days for days in fp1.values())
-        fp2_length = sum(days for days in fp2.values())
-        max_length = max(fp1_length, fp2_length)
+        max_length = max(sum(days for days in fp1.values()), sum(days for days in fp2.values()))
 
-        # np arrays where each entry is the priority of bed allocated by the footprint
-        # on that day. fp_priority[i] = priority of the bed allocated by the footprint on
-        # day i (where the current day is day 0).
-        # By default, fill with priority equal to the lowest bed priority; though all
-        # the values will have been explicitly overwritten after the next loop completes.
-        fp1_priority = np.ones((max_length,), dtype=int) * (len(self.bed_types) - 1)
-        fp2_priority = fp1_priority.copy()
-
-        fp1_at = 0
-        fp2_at = 0
-        for priority, bed_type in enumerate(self.bed_types):
-            # Bed type priority is dictated by list order, so it is safe to loop here.
-            # We will start with the highest-priority bed type and work to the lowest
-            fp1_priority[fp1_at:fp1_at + fp1[bed_type]] = priority
-            fp1_at += fp1[bed_type]
-            fp2_priority[fp2_at:fp2_at + fp2[bed_type]] = priority
-            fp2_at += fp2[bed_type]
+        def priorities(fp):
+            """np array where each entry is the priority of bed allocated by the footprint on that day (where the
+            current day is day 0). By default, filled with priority equal to the lowest bed priority (though all the
+            values used will have been explicitly overwritten). Bed type priority is dictated by list order, so we
+            start with the highest-priority bed type and work to the lowest."""
+            fp_priority = np.ones((max_length,), dtype=int) * (len(self.bed_types) - 1)
+            fp_at = 0
+            for priority, bed_type in enumerate(self.bed_types):
+                fp_priority[fp_at:fp_at + fp[bed_type]] = priority
+                fp_at += fp[bed_type]
+            return fp_priority
 
         # Element-wise minimum of the two priority arrays is then the bed to assign
-        final_priorities = np.minimum(fp1_priority, fp2_priority)
-        # Final footprint is then formed by converting the priorities into blocks of days
+        final_priorities = np.minimum(priorities(fp1), priorities(fp2))
+        # Final footprint is then formed by converting the priorities into blocks of days (cast to int here since
+        # pd.datetime.timedelta doesn't know what to do with np.int64 types)
         return {
-            # Cast to int here since pd.datetime.timedelta doesn't know what to do with
-            # np.int64 types
             bed_type: int(sum(final_priorities == priority))
             for priority, bed_type in enumerate(self.bed_types)
         }
@@ -388,20 +333,15 @@ class BedDays:
         df = self.hs_module.sim.population.props
 
         if not df.at[person_id, 'hs_is_inpatient']:
-            # apply the new footprint if the person is not already an in-patient
+            # apply the new footprint if the person is not already an in-patient, and label person as an in-patient
             self.apply_footprint(person_id, footprint)
-            # label person as an in-patient
             df.at[person_id, 'hs_is_inpatient'] = True
 
         else:
-            # if person is already an in-patient:
-            # calculate how much time left in each bed remains for the person who is already an in-patient
-            remaining_footprint = self.get_remaining_footprint(person_id)
-
-            # combine the remaining footprint with the new footprint, with days in each bed-type running concurrently:
-            combo_footprint = self.combine_footprints_for_same_patient(footprint, remaining_footprint)
-
-            # remove the old footprint and apply the combined footprint
+            # if person is already an in-patient: combine the remaining footprint with the new footprint, with days in
+            # each bed-type running concurrently; then remove the old footprint and apply the combined footprint
+            combo_footprint = self.combine_footprints_for_same_patient(
+                footprint, self.get_remaining_footprint(person_id))
             self.remove_beddays_footprint(person_id)
             self.apply_footprint(person_id, combo_footprint)
 
@@ -419,18 +359,11 @@ class BedDays:
         # reset all internal properties about dates of transition between bed use states:
         df.loc[person_id, self.list_of_cols_with_internal_dates['all']] = pd.NaT
 
-        # compute the entry/exit dates of bed use states:
+        # compute the entry/exit dates of bed use states, record these dates in the internal properties and enter
+        # these to tracker
         dates_of_bed_use = self.compute_dates_of_bed_use(footprint)
-
-        # record these dates in the internal properties:
         df.loc[person_id, dates_of_bed_use.keys()] = dates_of_bed_use.values()
-
-        # enter these to tracker
-        self.edit_bed_tracker(
-            dates_of_bed_use=dates_of_bed_use,
-            person_id=person_id,
-            add_footprint=True
-        )
+        self.edit_bed_tracker(dates_of_bed_use=dates_of_bed_use, person_id=person_id, add_footprint=True)
 
     def edit_bed_tracker(self, dates_of_bed_use, person_id, add_footprint=True):
         """Helper function to record the usage (or freeing-up) of beds in the bed-tracker
@@ -449,32 +382,23 @@ class BedDays:
         for bed_type in self.bed_types:
             date_start_this_bed = dates_of_bed_use[f"hs_next_first_day_in_bed_{bed_type}"]
             date_end_this_bed = dates_of_bed_use[f"hs_next_last_day_in_bed_{bed_type}"]
-
-            if pd.isna(date_start_this_bed or date_end_this_bed):  # filter empty bed days
-                pass
-            else:
-                self.bed_tracker[bed_type].loc[date_start_this_bed: date_end_this_bed, the_facility_id] += \
-                    operation
+            if not pd.isna(date_start_this_bed or date_end_this_bed):  # filter empty bed days
+                self.bed_tracker[bed_type].loc[date_start_this_bed: date_end_this_bed, the_facility_id] += operation
 
     def compute_dates_of_bed_use(self, footprint):
         """Helper function to compute the dates of entry/exit from beds of each type according to a bed-days footprint
          (which provides information in terms of number of whole days).
         NB. It is always assumed that the footprint begins with today's date. """
         now = self.hs_module.sim.date
-        start_allbeds = now
         end_allbeds = now + pd.DateOffset(days=sum(footprint.values()) - 1)
 
         dates_of_bed_use = dict()
-
-        start_this_bed = start_allbeds
+        start_this_bed = now
         for bed_type in self.bed_types:
             if footprint[bed_type] > 0:
                 end_this_bed = start_this_bed + pd.DateOffset(days=footprint[bed_type] - 1)
-
-                # record these dates:
                 dates_of_bed_use[f"hs_next_first_day_in_bed_{bed_type}"] = start_this_bed
                 dates_of_bed_use[f"hs_next_last_day_in_bed_{bed_type}"] = end_this_bed
-
                 # get ready for next bed type:
                 start_this_bed = end_this_bed + pd.DateOffset(days=1)
             else:
@@ -495,43 +419,32 @@ class BedDays:
         remaining_footprint = self.get_blank_beddays_footprint()
 
         for bed_type in self.bed_types:
-            if d[f'hs_next_last_day_in_bed_{bed_type}'] >= now:
-                remaining_footprint[bed_type] = 1 + \
-                                                (
-                                                    d[f'hs_next_last_day_in_bed_{bed_type}']
-                                                    - max(now, d[f'hs_next_first_day_in_bed_{bed_type}'])
-                                                ).days
+            last_day = d[f'hs_next_last_day_in_bed_{bed_type}']
+            if last_day >= now:
                 # NB. The '+1' accounts for the fact that 'today' is included
+                remaining_footprint[bed_type] = 1 + (last_day - max(now, d[f'hs_next_first_day_in_bed_{bed_type}'])).days
         return remaining_footprint
 
     def get_facility_id_for_beds(self, persons_id):
-        """Helper function to find the facility at which an HSI event will take place.
-        We say that all the beds are pooled at the level 3."""
-
+        """Helper function to find the facility at which an HSI event will take place: we say that all the beds are
+        pooled at the level 3, so return the id of the (one) health_facility available to this person (based on their
+        district)."""
         the_district = self.hs_module.sim.population.props.at[persons_id, 'district_of_residence']
-        facility_level = '3'
-
-        # Return an id of the (one) health_facility available to this person (based on their district)
-        return self.hs_module._facilities_for_each_district[facility_level][the_district][0]
+        return self.hs_module._facilities_for_each_district['3'][the_district][0]
 
     def remove_beddays_footprint(self, person_id):
         """Helper function that will remove from the bed-days tracker the days of bed-days remaining for a person.
         This is called when the person dies or when a new footprint is imposed"""
-
-        remaining_footprint = self.get_remaining_footprint(person_id)
-        dates_of_bed_use = self.compute_dates_of_bed_use(remaining_footprint)
         self.edit_bed_tracker(
-            dates_of_bed_use=dates_of_bed_use,
+            dates_of_bed_use=self.compute_dates_of_bed_use(self.get_remaining_footprint(person_id)),
             person_id=person_id,
             add_footprint=False
         )
 
     def refresh_in_patient_status(self):
-        df = self.hs_module.sim.population.props
-        exit_cols = self.list_of_cols_with_internal_dates['exits']
-
         # if any "date of last day in bed" in not null and in the future, then the person is an in-patient:
-        exit_dates = df.loc[df.is_alive, exit_cols]
+        df = self.hs_module.sim.population.props
+        exit_dates = df[self.list_of_cols_with_internal_dates['exits']].loc[df.is_alive]
         df.loc[df.is_alive, "hs_is_inpatient"] = \
             (exit_dates.notnull() & (exit_dates >= self.hs_module.sim.date)).any(axis=1)
 
@@ -550,12 +463,10 @@ class BedDays:
             for _bed_type in self.bed_types
         ]).sum()
 
-        def multiply_footprint(_footprint, _num):
-            """Multiply the number of appointments of each type in a footprint by a number"""
-            return {appt_type: num_needed * _num for appt_type, num_needed in _footprint.items()}
-
+        # Multiply the number of appointments of each type in the footprint by the number of in-patients
         return {
-            fac_id: multiply_footprint(IN_PATIENT_DAY_SUBSEQUENT_DAYS, num_inpatients)
+            fac_id: {appt_type: num_needed * num_inpatients
+                     for appt_type, num_needed in IN_PATIENT_DAY_SUBSEQUENT_DAYS.items()}
             for fac_id, num_inpatients in total_inpatients[total_inpatients > 0].to_dict().items()
         }
         # NB. As we haven't got a record of which person is in which bed, we cannot associate a person with a particular
@@ -577,27 +488,23 @@ class BedDaysSummaryCounter:
     def _reset_internal_stores(self) -> None:
         """Create empty versions of the data structures used to store a running records. The structure is
         {<bed_type>: <number_of_beddays>}."""
-
         self._bed_days_used = defaultdict(int)
         self._bed_days_available = defaultdict(int)
 
     def record_usage_of_beds(self, bed_days_used: Dict[str, Tuple[int, int]]) -> None:
         """Add record of usage of beds. `bed_days_used` is a dict of the form
         {<bed_type>: tuple(total_numbers_of_bed_available, total_number_available_now)}."""
-
         for _bed_type, (_total, _num_available) in bed_days_used.items():
             self._bed_days_used[_bed_type] += (_total - _num_available)
             self._bed_days_available[_bed_type] += _total
 
     def write_to_log_and_reset_counters(self):
         """Log summary statistics and reset the data structures."""
-
         logger_summary.info(
             key="BedDays",
             description="Counts of the bed-days that have been used (by type).",
             data=self._bed_days_used,
         )
-
         logger_summary.info(
             key="FractionOfBedDaysUsed",
             description="Fraction of the bed-days available in the last year that were used (by type).",
@@ -606,5 +513,4 @@ class BedDaysSummaryCounter:
                 for _bed_type, _total in self._bed_days_available.items()
             }
         )
-
         self._reset_internal_stores()

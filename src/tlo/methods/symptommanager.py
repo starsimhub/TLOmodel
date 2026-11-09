@@ -612,7 +612,9 @@ class SymptomManager(Module):
         assert disease_module.name in ([self.name] + self.recognised_module_names), (
             "Disease module name is not recognised"
         )
-        self._remove_cause_of_symptoms(person_id, disease_module, list(self.symptom_names))
+        # (Only the symptoms in the tracker for these persons can be caused by the module, so only those are checked.)
+        tracked = set().union(*(self.symptom_tracker.get(pid, ()) for pid in person_id))
+        self._remove_cause_of_symptoms(person_id, disease_module, [s for s in self.symptom_names if s in tracked])
 
         # Remove the persons' entries from the tracker if their symptom set is empty
         for pid in person_id:
@@ -626,10 +628,12 @@ class SymptomManager(Module):
         df = self.sim.population.props
         symptom_columns = [self.get_column_name_for_symptom(s) for s in self.symptom_names]
         symptom_is_caused_by_disease = self.bsh.has(df.is_alive, disease_module.name, columns=symptom_columns)
-        symptoms_caused_by_disease = symptom_is_caused_by_disease.apply(lambda row: list(row[row].index), axis=1)
-        symptoms_for_each_person = {k: [s[3:] for s in v] for k, v in symptoms_caused_by_disease.items() if len(v) > 0}
-
-        return symptoms_for_each_person
+        values = symptom_is_caused_by_disease.to_numpy(dtype=bool)
+        has_any = values.any(axis=1)
+        return {
+            person_id: [column[3:] for column, has in zip(symptom_columns, row) if has]
+            for person_id, row in zip(symptom_is_caused_by_disease.index[has_any].tolist(), values[has_any])
+        }
 
     def get_persons_with_newly_onset_symptoms(self):
         return self._persons_with_newly_onset_symptoms

@@ -56,108 +56,51 @@ class Copd(Module, GenericFirstAppointmentsMixin):
 
     CAUSES_OF_DISABILITY = {
         # Chronic Obstructive Pulmonary Diseases
-        'COPD': Cause(gbd_causes=sorted(gbd_causes_of_copd_represented_in_this_module),
-                      label='COPD')
+        'COPD': Cause(gbd_causes=sorted(gbd_causes_of_copd_represented_in_this_module), label='COPD')
     }
 
     PARAMETERS = {
         'prob_mod_exacerb': Parameter(
-            Types.LIST, 'probability of moderate exacerbation given lung function, for each lung function category. '
-        ),
+            Types.LIST, 'probability of moderate exacerbation given lung function, for each lung function category. '),
         'prob_sev_exacerb': Parameter(
-            Types.LIST, 'probability of severe exacerbation given lung function, for each lung function category.'
-        ),
+            Types.LIST, 'probability of severe exacerbation given lung function, for each lung function category.'),
         'prob_progress_to_next_cat': Parameter(
-            Types.REAL, 'probability of changing from a lower lung function category to a higher lung function category'
-        ),
-
-        'prob_will_die_sev_exacerbation_ge80': Parameter(
-            Types.REAL, 'probability that a person equal to or greater than 80 years will die of severe exacerbation '
-        ),
-        'prob_will_die_sev_exacerbation_7079': Parameter(
-            Types.REAL, 'probability that a person between 70 to 79 years will die of severe exacerbation '
-        ),
-        'prob_will_die_sev_exacerbation_6069': Parameter(
-            Types.REAL, 'probability that a person between 60 to 99 years will die of severe exacerbation '
-        ),
-        'prob_will_die_sev_exacerbation_5059': Parameter(
-            Types.REAL, 'probability that a person between 50 to 59 years will die of severe exacerbation '
-        ),
-        'prob_will_die_sev_exacerbation_4049': Parameter(
-            Types.REAL, 'probability that a person between 40 to 49 years will die of severe exacerbation '
-        ),
-        'prob_will_die_sev_exacerbation_3039': Parameter(
-            Types.REAL, 'probability that a person between 30 to 39 years will die of severe exacerbation '
-        ),
-        'prob_will_die_sev_exacerbation_lt30': Parameter(
-            Types.REAL, 'probability that a person less than 30 years will die of severe exacerbation '
-        ),
-
-        'eff_oxygen': Parameter(
-            Types.REAL, 'the effect of oxygen on individuals with severe exacerbation '
-        ),
+            Types.REAL,
+            'probability of changing from a lower lung function category to a higher lung function category'),
+        **{f'prob_will_die_sev_exacerbation_{age}': Parameter(
+            Types.REAL, f'probability that a person {desc} will die of severe exacerbation ') for age, desc in (
+            ('ge80', 'equal to or greater than 80 years'), ('7079', 'between 70 to 79 years'),
+            ('6069', 'between 60 to 99 years'), ('5059', 'between 50 to 59 years'), ('4049', 'between 40 to 49 years'),
+            ('3039', 'between 30 to 39 years'), ('lt30', 'less than 30 years'))},
+        'eff_oxygen': Parameter(Types.REAL, 'the effect of oxygen on individuals with severe exacerbation '),
         'rel_risk_progress_per_higher_cat': Parameter(
-            Types.REAL, 'relative risk of progression to the next higher level of lung function for each higher level '
-        ),
-        'rel_risk_tob': Parameter(
-            Types.REAL, 'relative effect of tobacco on the rate of lung function progression'
-        ),
+            Types.REAL,
+            'relative risk of progression to the next higher level of lung function for each higher level '),
+        'rel_risk_tob': Parameter(Types.REAL, 'relative effect of tobacco on the rate of lung function progression'),
         'rel_risk_wood_burn_stove': Parameter(
-            Types.REAL, 'relative risk of wood burn stove on the rate of lung function progression'
-        ),
-        'prob_not_tob_lung_func_15_39': Parameter(
-            Types.LIST, 'probability of lung function categories in individuals aged 15-39 and do not smoke tobacco'
-        ),
-        'prob_not_tob_lung_func_40_59': Parameter(
-            Types.LIST, 'probability of lung function categories in individuals aged 40-59 and do not smoke tobacco'
-        ),
-        'prob_not_tob_lung_func_gr59': Parameter(
-            Types.LIST, 'probability of lung function categories in individuals aged 60+ and do not smoke tobacco'
-        ),
-
-        'prob_tob_lung_func_15_39': Parameter(
-            Types.LIST, 'probability of lung function categories in individuals aged 15-39 who smoke tobacco'
-        ),
-        'prob_tob_lung_func_40_59': Parameter(
-            Types.LIST, 'probability of lung function categories in individuals aged 40-59 who smoke tobacco'
-        ),
-        'prob_tob_lung_func_gr59': Parameter(
-            Types.LIST, 'probability of lung function categories in individuals aged 60+ who smoke tobacco'
-        ),
+            Types.REAL, 'relative risk of wood burn stove on the rate of lung function progression'),
+        **{f'prob_{tob}_lung_func_{age}': Parameter(
+            Types.LIST, f'probability of lung function categories in individuals aged {ages} {desc}')
+           for tob, desc in (('not_tob', 'and do not smoke tobacco'), ('tob', 'who smoke tobacco'))
+           for age, ages in (('15_39', '15-39'), ('40_59', '40-59'), ('gr59', '60+'))},
 
         # Age-related parameters
-        'min_age_first_appt': Parameter(
-            Types.INT, 'Minimum age for non-emergency COPD appointments'
-        ),
+        'min_age_first_appt': Parameter(Types.INT, 'Minimum age for non-emergency COPD appointments'),
         'min_age_lung_function_assessment': Parameter(
-            Types.INT, 'Minimum age for lung function assessment and progression'
-        ),
-        'age_group_1_max': Parameter(
-            Types.INT, 'Maximum age for age group 1 (young adults)'
-        ),
-        'age_group_2_max': Parameter(
-            Types.INT, 'Maximum age for age group 2 (middle-aged adults)'
-        ),
-        'age_group_3_min': Parameter(
-            Types.INT, 'Minimum age for age group 3 (older adults)'
-        ),
+            Types.INT, 'Minimum age for lung function assessment and progression'),
+        'age_group_1_max': Parameter(Types.INT, 'Maximum age for age group 1 (young adults)'),
+        'age_group_2_max': Parameter(Types.INT, 'Maximum age for age group 2 (middle-aged adults)'),
+        'age_group_3_min': Parameter(Types.INT, 'Minimum age for age group 3 (older adults)'),
 
         # Time-related parameters
-        'main_polling_frequency_months': Parameter(
-            Types.INT, 'Frequency of COPD polling events in months'
-        ),
+        'main_polling_frequency_months': Parameter(Types.INT, 'Frequency of COPD polling events in months'),
         'exacerbation_symptom_duration_days': Parameter(
-            Types.INT, 'Duration of breathlessness symptoms during exacerbation in days'
-        ),
-        'death_delay_days': Parameter(
-            Types.INT, 'Days between severe exacerbation and potential death'
-        ),
+            Types.INT, 'Duration of breathlessness symptoms during exacerbation in days'),
+        'death_delay_days': Parameter(Types.INT, 'Days between severe exacerbation and potential death'),
 
         # Healthcare system parameters
         'beddays_severe_exacerbation': Parameter(
-            Types.INT, 'Number of general bed days required for severe exacerbation'
-        ),
-
+            Types.INT, 'Number of general bed days required for severe exacerbation'),
     }
 
     PROPERTIES = {
@@ -167,11 +110,8 @@ class Copd(Module, GenericFirstAppointmentsMixin):
                                ' COPD).', categories=ch_lungfunction_cats, ordered=True,
         ),
         'ch_will_die_this_episode': Property(
-            Types.BOOL, 'Whether this person will die during a current severe exacerbation'
-        ),
-        'ch_has_inhaler': Property(
-            Types.BOOL, 'Whether the person is currently using an inhaler'
-        ),
+            Types.BOOL, 'Whether this person will die during a current severe exacerbation'),
+        'ch_has_inhaler': Property(Types.BOOL, 'Whether the person is currently using an inhaler'),
     }
 
     def __init__(self, name=None):
@@ -181,10 +121,8 @@ class Copd(Module, GenericFirstAppointmentsMixin):
 
     def read_parameters(self, resourcefilepath: Optional[Path]=None):
         """ Read all parameters and define symptoms (if any)"""
-        self.load_parameters_from_dataframe(
-            read_csv_files(resourcefilepath / "ResourceFile_COPD",
-                           files="parameter_values")
-        )
+        self.load_parameters_from_dataframe(read_csv_files(resourcefilepath / "ResourceFile_COPD",
+                                                           files="parameter_values"))
         self.define_symptoms()
 
     def pre_initialise_population(self):
@@ -238,7 +176,6 @@ class Copd(Module, GenericFirstAppointmentsMixin):
     def lookup_item_codes(self):
         """Look-up the item-codes for the consumables needed in the HSI Events for this module."""
         ic = self.sim.modules['HealthSystem'].get_item_code_from_item_name
-
         self.item_codes = {
             'bronchodilater_inhaler': ic('Salbutamol Inhaler 100mcg/dose - 200 doses '),
             'oxygen': ic('Oxygen, 1000 liters, primarily with oxygen cylinders'),
@@ -268,36 +205,21 @@ class Copd(Module, GenericFirstAppointmentsMixin):
     ):
         """What to do when a person presents at the generic first appt HSI
         with a symptom of `breathless_severe` or `breathless_moderate`.
-        * If severe --> give the inhaler and schedule the HSI for Treatment
-        * Otherwise --> just give inhaler.
+        * Give the inhaler (if the person does not already have one)
+        * Schedule the HSI for Treatment of the moderate and/or severe exacerbation.
         """
         if ('breathless_moderate' in symptoms) or ('breathless_severe' in symptoms):
             # Schedule an HSI event to give inhaler if patient does not already have one
             if not individual_properties["ch_has_inhaler"]:
-                event = HSI_Copd_InhalerDispensation(
-                    module=self, person_id=person_id,
-                    facility_level=facility_level
-                )
                 schedule_hsi_event(
-                    event, topen=self.sim.date, priority=0
-                )
+                    HSI_Copd_InhalerDispensation(module=self, person_id=person_id, facility_level=facility_level),
+                    topen=self.sim.date, priority=0)
 
-            # Schedule moderate COPD treatment for moderate cases (to handle equipment)
-            if "breathless_moderate" in symptoms:
-                event = HSI_Copd_TreatmentOnModerateExacerbation(
-                    module=self, person_id=person_id
-                )
-                schedule_hsi_event(
-                    event, topen=self.sim.date, priority=0
-                )
-
-            if "breathless_severe" in symptoms:
-                event = HSI_Copd_TreatmentOnSevereExacerbation(
-                    module=self, person_id=person_id
-                )
-                schedule_hsi_event(
-                    event, topen=self.sim.date, priority=0
-                )
+            # Schedule treatment for moderate (to handle equipment) and severe cases
+            for symptom, hsi_class in (('breathless_moderate', HSI_Copd_TreatmentOnModerateExacerbation),
+                                       ('breathless_severe', HSI_Copd_TreatmentOnSevereExacerbation)):
+                if symptom in symptoms:
+                    schedule_hsi_event(hsi_class(module=self, person_id=person_id), topen=self.sim.date, priority=0)
 
     def do_at_generic_first_appt(
         self,
@@ -309,18 +231,10 @@ class Copd(Module, GenericFirstAppointmentsMixin):
         facility_level: str,
         **kwargs,
     ) -> None:
-        # Non-emergency appointments are only forwarded if
-        # the patient is over the minimum age threshold
-        p = self.parameters
-        if individual_properties["age_years"] > p["min_age_first_appt"]:
-            self._common_first_appt(
-                person_id=person_id,
-                individual_properties=individual_properties,
-                symptoms=symptoms,
-                schedule_hsi_event=schedule_hsi_event,
-                consumables_checker=consumables_checker,
-                facility_level=facility_level,
-            )
+        # Non-emergency appointments are only forwarded if the patient is over the minimum age threshold
+        if individual_properties["age_years"] > self.parameters["min_age_first_appt"]:
+            self._common_first_appt(person_id, individual_properties, symptoms, schedule_hsi_event,
+                                    consumables_checker, facility_level)
 
     def do_at_generic_first_appt_emergency(
         self,
@@ -332,14 +246,8 @@ class Copd(Module, GenericFirstAppointmentsMixin):
         facility_level: str,
         **kwargs,
     ) -> None:
-        self._common_first_appt(
-            person_id=person_id,
-            individual_properties=individual_properties,
-            symptoms=symptoms,
-            schedule_hsi_event=schedule_hsi_event,
-            consumables_checker=consumables_checker,
-            facility_level=facility_level,
-        )
+        self._common_first_appt(person_id, individual_properties, symptoms, schedule_hsi_event,
+                                consumables_checker, facility_level)
 
 
 class CopdModels:
@@ -349,120 +257,62 @@ class CopdModels:
         self.params = params
         self.rng = rng
 
+        def lungfunction_predictor(values):
+            """Predictor for `ch_lungfunction` taking the given values for successive categories."""
+            predictor = Predictor('ch_lungfunction')
+            for cat, value in enumerate(values):
+                predictor.when(cat, value)
+            return predictor
+
+        def age_predictor():
+            """Predictor for `age_years` taking the probability of death given severe exacerbation for each age."""
+            predictor = Predictor('age_years')
+            for condition, age in (('>=80', 'ge80'), ('.between(70, 79)', '7079'), ('.between(60, 69)', '6069'),
+                                   ('.between(50, 59)', '5059'), ('.between(40, 49)', '4049'),
+                                   ('.between(30, 39)', '3039'), ('<30', 'lt30')):
+                predictor.when(condition, self.params[f'prob_will_die_sev_exacerbation_{age}'])
+            return predictor
+
         # The chance (in a 3-month period) of progressing to the next (greater) category of ch_lungfunction
         self.__Prob_Progress_LungFunction__ = LinearModel(
             LinearModelType.MULTIPLICATIVE,
             self.params['prob_progress_to_next_cat'],
-            Predictor(
-                'ch_lungfunction'
-            ).when(0, (self.params['rel_risk_progress_per_higher_cat'] ** 0))
-            .when(1, (self.params['rel_risk_progress_per_higher_cat'] ** 1))
-            .when(2, (self.params['rel_risk_progress_per_higher_cat'] ** 2))
-            .when(3, (self.params['rel_risk_progress_per_higher_cat'] ** 3))
-            .when(4, (self.params['rel_risk_progress_per_higher_cat'] ** 4))
-            .when(5, (self.params['rel_risk_progress_per_higher_cat'] ** 5)),
-            Predictor(
-                'li_tob'
-            ).when(True, self.params['rel_risk_tob']),
+            lungfunction_predictor([self.params['rel_risk_progress_per_higher_cat'] ** i for i in range(6)]),
+            Predictor('li_tob').when(True, self.params['rel_risk_tob']),
             Predictor('li_wood_burn_stove').when(True, self.params['rel_risk_wood_burn_stove'])
         )
-        # The probability (in a 3-month period) of having a Moderate Exacerbation
+        # The probability (in a 3-month period) of having a Moderate / Severe Exacerbation
         self.__Prob_ModerateExacerbation__ = LinearModel.multiplicative(
-            Predictor(
-                'ch_lungfunction'
-            ).when(0, self.params['prob_mod_exacerb'][0])
-            .when(1, self.params['prob_mod_exacerb'][1])
-            .when(2, self.params['prob_mod_exacerb'][2])
-            .when(3, self.params['prob_mod_exacerb'][3])
-            .when(4, self.params['prob_mod_exacerb'][4])
-            .when(5, self.params['prob_mod_exacerb'][5])
-            .when(6, self.params['prob_mod_exacerb'][6])
-        )
-
-        # The probability (in a 3-month period) of having a Severe Exacerbation
+            lungfunction_predictor(self.params['prob_mod_exacerb'][:7]))
         self.__Prob_SevereExacerbation__ = LinearModel.multiplicative(
-            Predictor(
-                'ch_lungfunction'
-            ).when(0, self.params['prob_sev_exacerb'][0])
-            .when(1, self.params['prob_sev_exacerb'][1])
-            .when(2, self.params['prob_sev_exacerb'][2])
-            .when(3, self.params['prob_sev_exacerb'][3])
-            .when(4, self.params['prob_sev_exacerb'][4])
-            .when(5, self.params['prob_sev_exacerb'][5])
-            .when(6, self.params['prob_sev_exacerb'][6])
-        )
+            lungfunction_predictor(self.params['prob_sev_exacerb'][:7]))
 
-        self.__Prob_Will_Die_SevereExacerbation__ = LinearModel.multiplicative(
-            Predictor(
-                'age_years'
-            ).when('>=80', self.params['prob_will_die_sev_exacerbation_ge80'])
-            .when('.between(70, 79)', self.params['prob_will_die_sev_exacerbation_7079'])
-            .when('.between(60, 69)', self.params['prob_will_die_sev_exacerbation_6069'])
-            .when('.between(50, 59)', self.params['prob_will_die_sev_exacerbation_5059'])
-            .when('.between(40, 49)', self.params['prob_will_die_sev_exacerbation_4049'])
-            .when('.between(30, 39)', self.params['prob_will_die_sev_exacerbation_3039'])
-            .when('<30', self.params['prob_will_die_sev_exacerbation_lt30'])
-        )
+        self.__Prob_Will_Die_SevereExacerbation__ = LinearModel.multiplicative(age_predictor())
         self.__Prob_OxygenEffect_On_Mortality__ = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            self.params['eff_oxygen'],
-            Predictor(
-                'age_years'
-            ).when('>=80', self.params['prob_will_die_sev_exacerbation_ge80'])
-            .when('.between(70, 79)', self.params['prob_will_die_sev_exacerbation_7079'])
-            .when('.between(60, 69)', self.params['prob_will_die_sev_exacerbation_6069'])
-            .when('.between(50, 59)', self.params['prob_will_die_sev_exacerbation_5059'])
-            .when('.between(40, 49)', self.params['prob_will_die_sev_exacerbation_4049'])
-            .when('.between(30, 39)', self.params['prob_will_die_sev_exacerbation_3039'])
-            .when('<30', self.params['prob_will_die_sev_exacerbation_lt30'])
-        )
+            LinearModelType.MULTIPLICATIVE, self.params['eff_oxygen'], age_predictor())
 
     def init_lung_function(self, df: pd.DataFrame) -> pd.Series:
         """Returns the values for ch_lungfunction for an initial population described in `df`
         """
-        # store lung function categories and parameters shorthand
-        cats = ch_lungfunction_cats
         p = self.params
-
-        # lung function categories for non-smokers
-        idx_15_39_not_tob = df.index[(df.age_years.between(p['min_age_lung_function_assessment'],
-                                                           p['age_group_1_max'])) & ~df.li_tob]
-        cats_15_39_not_tob = dict(
-            zip(idx_15_39_not_tob, self.rng.choice(cats, p=p['prob_not_tob_lung_func_15_39'],
-                                                   size=len(idx_15_39_not_tob))))
-
-        idx_40_59_not_tob = df.index[(df.age_years.between(p['age_group_1_max'] + 1,
-                                                           p['age_group_2_max'])) & ~df.li_tob]
-        cats_40_59_not_tob = dict(
-            zip(idx_40_59_not_tob, self.rng.choice(cats, p=p['prob_not_tob_lung_func_40_59'],
-                                                   size=len(idx_40_59_not_tob))))
-
-        idx_gr59_not_tob = df.index[(df.age_years >= p['age_group_3_min']) & ~df.li_tob]
-        cats_gr59_not_tob = dict(
-            zip(idx_gr59_not_tob, self.rng.choice(cats, p=p['prob_not_tob_lung_func_gr59'],
-                                                  size=len(idx_gr59_not_tob))))
-
-        # lung function categories for smokers
-        idx_15_39_tob = df.index[(df.age_years.between(p['min_age_lung_function_assessment'],
-                                                       p['age_group_1_max'])) & df.li_tob]
-        cats_15_39_tob = dict(zip(idx_15_39_tob, self.rng.choice(cats, p=p['prob_tob_lung_func_15_39'],
-                                                                 size=len(idx_15_39_tob))))
-
-        idx_40_59_tob = df.index[(df.age_years.between(p['age_group_1_max'] + 1, p['age_group_2_max'])) & df.li_tob]
-        cats_40_59_tob = dict(zip(idx_40_59_tob, self.rng.choice(cats, p=p['prob_tob_lung_func_40_59'],
-                                                                 size=len(idx_40_59_tob))))
-
-        idx_gr59_tob = df.index[(df.age_years >= p['age_group_3_min']) & df.li_tob]
-        cats_gr59_tob = dict(zip(idx_gr59_tob, self.rng.choice(cats, p=p['prob_tob_lung_func_gr59'],
-                                                               size=len(idx_gr59_tob))))
+        age_groups = (
+            ('15_39', df.age_years.between(p['min_age_lung_function_assessment'], p['age_group_1_max'])),
+            ('40_59', df.age_years.between(p['age_group_1_max'] + 1, p['age_group_2_max'])),
+            ('gr59', df.age_years >= p['age_group_3_min']),
+        )
 
         # For those under the minimum assessment age, assign the category that would be given at birth
-        idx_notover15 = df.index[df.age_years < p['min_age_lung_function_assessment']]
-        cats_for_under15s = {idx: self.at_birth_lungfunction(idx) for idx in idx_notover15}
+        cats = {idx: self.at_birth_lungfunction(idx)
+                for idx in df.index[df.age_years < p['min_age_lung_function_assessment']]}
 
-        return pd.Series(index=df.index, data={**cats_for_under15s, **cats_15_39_not_tob, **cats_40_59_not_tob,
-                                               **cats_gr59_not_tob, **cats_15_39_tob, **cats_40_59_tob, **cats_gr59_tob
-                                               })
+        # lung function categories for non-smokers and then smokers, in each age group
+        for tob, is_tob in (('not_tob', ~df.li_tob), ('tob', df.li_tob)):
+            for age, in_age_group in age_groups:
+                idx = df.index[in_age_group & is_tob]
+                cats.update(zip(idx, self.rng.choice(ch_lungfunction_cats, p=p[f'prob_{tob}_lung_func_{age}'],
+                                                     size=len(idx))))
+
+        return pd.Series(index=df.index, data=cats)
 
     def at_birth_lungfunction(self, person_id: int) -> int:
         """ Returns value for ch_lungfunction for the person at birth."""
@@ -471,42 +321,32 @@ class CopdModels:
     def prob_livesaved_given_treatment(self, df: pd.DataFrame, oxygen: bool, aminophylline: bool):
         """ Returns the probability that a treatment prevents death during an exacerbation, according to the treatment
         provided (we're considering oxygen only as there is no evidence of a mortality benefits on aminophylline) """
-        if oxygen:
-            return self.__Prob_OxygenEffect_On_Mortality__.predict(df, self.rng)
-        else:
-            return False
+        return self.__Prob_OxygenEffect_On_Mortality__.predict(df, self.rng) if oxygen else False
 
     @property
     def disability_weight_given_lungfunction(self) -> Dict:
         """ Returns `dict` with the mapping between a lung_function and a disability weight """
-        return {
-            0: 0.0,
-            1: 0.0,
-            2: 0.0,
-            3: 0.0,
-            4: 0.02,
-            5: 0.2,
-            6: 0.4,
-        }
+        return {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.02, 5: 0.2, 6: 0.4}
+
+    def _who_will(self, model: LinearModel, df: pd.DataFrame) -> List:
+        """Returns the indices (corresponding to the person_id) for whom the outcome of `model` occurs."""
+        will = model.predict(df, self.rng, squeeze_single_row_output=False)
+        return will[will].index.to_list()
 
     def will_progres_to_next_cat_of_lungfunction(self, df: pd.DataFrame) -> List:
         """Returns the indices (corresponding to the person_id) that will progress to the next category up of
          `ch_lungfunction`, based on the probability of progression in a 3-month period."""
-        will_progress_to_next_category = self.__Prob_Progress_LungFunction__.predict(df, self.rng,
-                                                                                     squeeze_single_row_output=False)
-        return will_progress_to_next_category[will_progress_to_next_category].index.to_list()
+        return self._who_will(self.__Prob_Progress_LungFunction__, df)
 
     def will_get_moderate_exacerbation(self, df: pd.DataFrame) -> List:
         """Returns the indices (corresponding to the person_id) that will have a Moderate Exacerbation, based on the
         probability of having a Severe Exacerbation in a 3-month period"""
-        will_get_ex = self.__Prob_ModerateExacerbation__.predict(df, self.rng, squeeze_single_row_output=False)
-        return will_get_ex[will_get_ex].index.to_list()
+        return self._who_will(self.__Prob_ModerateExacerbation__, df)
 
     def will_get_severe_exacerbation(self, df: pd.DataFrame) -> List:
         """Returns the indices (corresponding to the person_id) that will have a Severe Exacerbation, based on the
         probability of having a Severe Exacerbation in a 3-month period"""
-        will_get_ex = self.__Prob_SevereExacerbation__.predict(df, self.rng, squeeze_single_row_output=False)
-        return will_get_ex[will_get_ex].index.to_list()
+        return self._who_will(self.__Prob_SevereExacerbation__, df)
 
     def will_die_given_severe_exacerbation(self, df: pd.DataFrame) -> bool:
         """Return bool indicating if a person will die due to a severe exacerbation.
@@ -538,19 +378,18 @@ class CopdPollEvent(RegularEvent, PopulationScopeEventMixin):
          * Log current states.
         """
         df = population.props
+        models = self.module.models
 
         # call a function to make individuals progress to a next higher lung function
         self.progress_to_next_lung_function(df)
 
-        # Schedule Moderate Exacerbation
-        for idx in self.module.models.will_get_moderate_exacerbation(df.loc[df.is_alive]):
-            self.sim.schedule_event(CopdExacerbationEvent(self.module, idx, severe=False),
-                                    self.gen_random_date_in_next_three_months())
-
-        # Schedule Severe Exacerbation (persons can have a moderate and severe exacerbation in the same 3-month period)
-        for idx in self.module.models.will_get_severe_exacerbation(df.loc[df.is_alive]):
-            self.sim.schedule_event(CopdExacerbationEvent(self.module, idx, severe=True),
-                                    self.gen_random_date_in_next_three_months())
+        # Schedule Moderate and then Severe Exacerbations (persons can have a moderate and severe exacerbation in the
+        # same 3-month period)
+        for severe, will_get_exacerbation in ((False, models.will_get_moderate_exacerbation),
+                                              (True, models.will_get_severe_exacerbation)):
+            for idx in will_get_exacerbation(df.loc[df.is_alive]):
+                self.sim.schedule_event(CopdExacerbationEvent(self.module, idx, severe=severe),
+                                        self.gen_random_date_in_next_three_months())
 
         # Logging
         self.module.do_logging()
@@ -599,12 +438,12 @@ class CopdExacerbationEvent(Event, IndividualScopeEventMixin):
             duration_in_days=self.module.parameters['exacerbation_symptom_duration_days'],
         )
 
-        if self.severe:
-            # Work out if the person will die of this exacerbation (if not treated). If they die, they die the next day.
-            if self.module.models.will_die_given_severe_exacerbation(df.iloc[[person_id]]):
-                df.at[person_id, "ch_will_die_this_episode"] = True
-                self.sim.schedule_event(CopdDeath(self.module, person_id), self.sim.date +
-                                        pd.DateOffset(days=self.module.parameters['death_delay_days']))
+        # Work out if the person will die of this severe exacerbation (if not treated). If they die, they die the next
+        # day.
+        if self.severe and self.module.models.will_die_given_severe_exacerbation(df.iloc[[person_id]]):
+            df.at[person_id, "ch_will_die_this_episode"] = True
+            self.sim.schedule_event(CopdDeath(self.module, person_id), self.sim.date +
+                                    pd.DateOffset(days=self.module.parameters['death_delay_days']))
 
 
 class CopdDeath(Event, IndividualScopeEventMixin):
@@ -627,6 +466,7 @@ class CopdDeath(Event, IndividualScopeEventMixin):
                 originating_module=self.module,
             )
 
+
 class HSI_Copd_InhalerDispensation(HSI_Event, IndividualScopeEventMixin):
     """HSI event for dispensing inhalers to indivduals without one
     first checking if inhlaer is available."""
@@ -642,14 +482,9 @@ class HSI_Copd_InhalerDispensation(HSI_Event, IndividualScopeEventMixin):
         df = self.sim.population.props
         if not df.at[person_id, 'is_alive']:
             return self.make_appt_footprint({})
-        else:
-            needs_inhaler = not df.at[person_id, "ch_has_inhaler"]
-            inhaler_available = self.get_consumables(
-                {self.module.item_codes["bronchodilater_inhaler"]: 1}
-            )
-            if needs_inhaler and inhaler_available:
-                df.at[person_id, "ch_has_inhaler"] = True
-
+        needs_inhaler = not df.at[person_id, "ch_has_inhaler"]
+        if self.get_consumables({self.module.item_codes["bronchodilater_inhaler"]: 1}) and needs_inhaler:
+            df.at[person_id, "ch_has_inhaler"] = True
 
 
 class HSI_Copd_TreatmentOnModerateExacerbation(HSI_Event, IndividualScopeEventMixin):
@@ -658,21 +493,14 @@ class HSI_Copd_TreatmentOnModerateExacerbation(HSI_Event, IndividualScopeEventMi
 
     def __init__(self, module, person_id):
         super().__init__(module, person_id=person_id)
-
         self.TREATMENT_ID = "Copd_Treatment"
         self.ACCEPTED_FACILITY_LEVEL = "1a"
         self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
 
     def apply(self, person_id, squeeze_factor):
-        """Treatment for moderate COPD exacerbation - community-based care."""
-
-        # Equipment for moderate COPD cases
-        self.add_equipment({
-            'Incentive spirometers',
-            'Analyser, Blood Gas'
-        })
-
-        # Give bronchodilator treatment if available
+        """Treatment for moderate COPD exacerbation - community-based care: give bronchodilator treatment if
+        available."""
+        self.add_equipment({'Incentive spirometers', 'Analyser, Blood Gas'})
         self.get_consumables({self.module.item_codes['bronchodilater_inhaler']: 1})
 
 
@@ -718,14 +546,8 @@ class HSI_Copd_TreatmentOnSevereExacerbation(HSI_Event, IndividualScopeEventMixi
 
             # Equipment for severe COPD exacerbations
             self.add_equipment({
-                'Oxygen cylinder, with regulator',
-                'Nasal Prongs',
-                'Drip stand',
-                'Infusion pump',
-                'Incentive spirometers',
-                'Analyser, Blood Gas',
-                'Ambu bag, adult with mask',
-                'Postural Drainage Couch',
+                'Oxygen cylinder, with regulator', 'Nasal Prongs', 'Drip stand', 'Infusion pump',
+                'Incentive spirometers', 'Analyser, Blood Gas', 'Ambu bag, adult with mask', 'Postural Drainage Couch',
                 'Resuscitator'
             })
 

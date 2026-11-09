@@ -9,7 +9,7 @@ from tlo import Date, DateOffset, Module, Parameter, Property, Types, logging
 from tlo.analysis.utils import flatten_multi_index_series_into_dict_for_logging
 from tlo.events import Event, IndividualScopeEventMixin, PopulationScopeEventMixin, RegularEvent
 from tlo.methods.hsi_event import HSI_Event
-from tlo.util import random_date, read_csv_files, sample_outcome, transition_states
+from tlo.util import random_date, read_csv_files, sample_outcome, transition_states, get_person_properties
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -33,52 +33,46 @@ class Contraception(Module):
     METADATA = {}
 
     PARAMETERS = {
-        'Method_Use_In_2010': Parameter(Types.DATA_FRAME,
-                                        'Proportion of women using each method in 2010, by age.'),
-        'Pregnancy_NotUsing_In_2010': Parameter(Types.DATA_FRAME,
-                                                'Probability per year of a women not on contraceptive becoming '
-                                                'pregnant, by age.'),
-        'Pregnancy_NotUsing_HIVeffect': Parameter(Types.DATA_FRAME,
-                                                  'Relative probability of becoming pregnant whilst not using a '
-                                                  'a contraceptive for HIV-positive women compared to HIV-negative '
-                                                  'women.'),
-        'Failure_ByMethod': Parameter(Types.DATA_FRAME,
-                                      'Probability per month of a women on a contraceptive becoming pregnant, by '
-                                      'method.'),
-        'rr_fail_under25': Parameter(Types.REAL,
-                                     'The relative risk of becoming pregnant whilst using a contraceptive for woman '
-                                     'younger than 25 years compared to older women.'),
-        'Initiation_ByMethod': Parameter(Types.DATA_FRAME,
-                                         'Probability per month of a women who is not using any contraceptive method of'
-                                         ' starting use of a method, by method.'),
-        'Interventions_Pop': Parameter(Types.DATA_FRAME,
-                                       'Pop (population scale contraception intervention) intervention multiplier.'),
-        'Interventions_PPFP': Parameter(Types.DATA_FRAME,
-                                        'PPFP (post-partum family planning) intervention multiplier.'),
-        'Initiation_ByAge': Parameter(Types.DATA_FRAME,
-                                      'The effect of age on the probability of starting use of contraceptive (add one '
-                                      'for multiplicative effect).'),
-        'Initiation_AfterBirth': Parameter(Types.DATA_FRAME,
-                                           'The probability of a woman starting a contraceptive immidiately after birth'
-                                           ', by method.'),
-        'Discontinuation_ByMethod': Parameter(Types.DATA_FRAME,
-                                              'The probability per month of discontinuing use of a method, by method.'),
-        'Discontinuation_ByAge': Parameter(Types.DATA_FRAME,
-                                           'The effect of age on the probability of discontinuing use of contraceptive '
-                                           '(add one for multiplicative effect).'),
+        'Method_Use_In_2010': Parameter(Types.DATA_FRAME, 'Proportion of women using each method in 2010, by age.'),
+        'Pregnancy_NotUsing_In_2010': Parameter(
+            Types.DATA_FRAME, 'Probability per year of a women not on contraceptive becoming pregnant, by age.'),
+        'Pregnancy_NotUsing_HIVeffect': Parameter(
+            Types.DATA_FRAME, 'Relative probability of becoming pregnant whilst not using a a contraceptive for '
+                              'HIV-positive women compared to HIV-negative women.'),
+        'Failure_ByMethod': Parameter(
+            Types.DATA_FRAME, 'Probability per month of a women on a contraceptive becoming pregnant, by method.'),
+        'rr_fail_under25': Parameter(
+            Types.REAL, 'The relative risk of becoming pregnant whilst using a contraceptive for woman younger than 25 '
+                        'years compared to older women.'),
+        'Initiation_ByMethod': Parameter(
+            Types.DATA_FRAME, 'Probability per month of a women who is not using any contraceptive method of starting '
+                              'use of a method, by method.'),
+        'Interventions_Pop': Parameter(
+            Types.DATA_FRAME, 'Pop (population scale contraception intervention) intervention multiplier.'),
+        'Interventions_PPFP': Parameter(
+            Types.DATA_FRAME, 'PPFP (post-partum family planning) intervention multiplier.'),
+        'Initiation_ByAge': Parameter(
+            Types.DATA_FRAME, 'The effect of age on the probability of starting use of contraceptive (add one for '
+                              'multiplicative effect).'),
+        'Initiation_AfterBirth': Parameter(
+            Types.DATA_FRAME, 'The probability of a woman starting a contraceptive immidiately after birth, by method.'),
+        'Discontinuation_ByMethod': Parameter(
+            Types.DATA_FRAME, 'The probability per month of discontinuing use of a method, by method.'),
+        'Discontinuation_ByAge': Parameter(
+            Types.DATA_FRAME, 'The effect of age on the probability of discontinuing use of contraceptive (add one for '
+                              'multiplicative effect).'),
 
-        'Prob_Switch_From': Parameter(Types.DATA_FRAME,
-                                      'The probability per month that a women switches from one form of contraceptive '
-                                      'to another, conditional that she will not discontinue use of the method.'),
-        'Prob_Switch_From_And_To': Parameter(Types.DATA_FRAME,
-                                             'The probability of switching to a new method, by method, conditional that'
-                                             ' the woman will switch to a new method.'),
-        'days_between_appts_for_maintenance': Parameter(Types.LIST,
-                                                        'The number of days between successive family planning '
-                                                        'appointments for women that are maintaining the use of a '
-                                                        'method (for each method in'
-                                                        'sorted(self.states_that_may_require_HSI_to_maintain_on), i.e.'
-                                                        '[IUD, implant, injections, other_modern, pill]).'),
+        'Prob_Switch_From': Parameter(
+            Types.DATA_FRAME, 'The probability per month that a women switches from one form of contraceptive to '
+                              'another, conditional that she will not discontinue use of the method.'),
+        'Prob_Switch_From_And_To': Parameter(
+            Types.DATA_FRAME, 'The probability of switching to a new method, by method, conditional that the woman '
+                              'will switch to a new method.'),
+        'days_between_appts_for_maintenance': Parameter(
+            Types.LIST, 'The number of days between successive family planning appointments for women that are '
+                        'maintaining the use of a method (for each method insorted('
+                        'self.states_that_may_require_HSI_to_maintain_on), i.e.[IUD, implant, injections, '
+                        'other_modern, pill]).'),
         'age_specific_fertility_rates': Parameter(
             Types.DATA_FRAME, 'Data table from official source (WPP) for age-specific fertility rates and calendar '
                               'period.'),
@@ -104,21 +98,14 @@ class Contraception(Module):
             Types.DATE, "The date since which the FP interventions (pop & ppfp) are implemented, if at all (ie, if "
                         "use_interventions==True"),
 
-        'min_age_contraception': Parameter(
-            Types.INT, "Minimum age for contraception use."),
-        'max_age_contraception': Parameter(
-            Types.INT, "Maximum age for contraception use."),
-        'sterilization_age_limit': Parameter(
-            Types.INT, "Minimum age for sterilization procedures."),
+        'min_age_contraception': Parameter(Types.INT, "Minimum age for contraception use."),
+        'max_age_contraception': Parameter(Types.INT, "Maximum age for contraception use."),
+        'sterilization_age_limit': Parameter(Types.INT, "Minimum age for sterilization procedures."),
 
-        'polling_frequency_months': Parameter(
-            Types.INT, "Frequency in months for contraception main polling event."),
-        'min_simulation_year': Parameter(
-            Types.INT, "Minimum year for simulation time trends."),
-        'max_simulation_year': Parameter(
-            Types.INT, "Maximum year for simulation time trends."),
-        'transition_year': Parameter(
-            Types.INT, "Transition year for time trend calculations."),
+        'polling_frequency_months': Parameter(Types.INT, "Frequency in months for contraception main polling event."),
+        'min_simulation_year': Parameter(Types.INT, "Minimum year for simulation time trends."),
+        'max_simulation_year': Parameter(Types.INT, "Maximum year for simulation time trends."),
+        'transition_year': Parameter(Types.INT, "Transition year for time trend calculations."),
         'initiation_trend_rate_pre_transition': Parameter(
             Types.REAL, "Annual rate of increase in contraception initiation before transition year."),
         'initiation_trend_rate_post_transition': Parameter(
@@ -128,10 +115,9 @@ class Contraception(Module):
         'discontinuation_trend_rate_post_transition': Parameter(
             Types.REAL, "Annual rate of decrease in contraception discontinuation after transition year."),
         'age_modification_factors': Parameter(
-            Types.LIST, "Age-specific modification factors for time trends by age groups defined "
-                        "in parameter age_ranges."),
-        'reference_year': Parameter(
-            Types.INT, "Reference year for time trend calculations."),
+            Types.LIST, "Age-specific modification factors for time trends by age groups defined in parameter "
+                        "age_ranges."),
+        'reference_year': Parameter(Types.INT, "Reference year for time trend calculations."),
         'age_ranges': Parameter(
             Types.LIST, "Age range labels for demographic analysis (e.g., ['15-19', '20-24', ...]).")
     }
@@ -145,9 +131,7 @@ class Contraception(Module):
     # 'other modern' includes Male sterilization, Female Condom, Emergency contraception;
     # 'other traditional' includes lactational amenohroea (LAM),  standard days method (SDM), 'other traditional
     #  method').
-    contraceptives_initiated_with_additional_items = {
-        'pill', 'IUD', 'injections', 'implant', 'female_sterilization'
-    }
+    contraceptives_initiated_with_additional_items = {'pill', 'IUD', 'injections', 'implant', 'female_sterilization'}
     # These are methods for which additional items ('co_initiation') are used to initiate the method after not using any
     # contraceptive or after using a method which is not in this category.
 
@@ -157,20 +141,22 @@ class Contraception(Module):
         'is_pregnant': Property(Types.BOOL, 'Whether this individual is currently pregnant'),
         'date_of_last_pregnancy': Property(Types.DATE, 'Date that the most recent or current pregnancy began.'),
         'co_unintended_preg': Property(Types.BOOL, 'Whether the most recent or current pregnancy was unintended.'),
-        'co_date_of_last_fp_appt': Property(Types.DATE,
-                                            'The date of the most recent Family Planning appointment. This is used to '
-                                            'determine if a Family Planning appointment is needed to maintain the '
-                                            'person on their current contraceptive. If the person is to maintain use of'
-                                            ' the current contraceptive, they will have an HSI only if the days elapsed'
-                                            ' since this value exceeds the method-specific parameter '
-                                            '`days_between_appts_for_maintenance`.'
-                                            )
+        'co_date_of_last_fp_appt': Property(
+            Types.DATE, 'The date of the most recent Family Planning appointment. This is used to determine if a '
+                        'Family Planning appointment is needed to maintain the person on their current contraceptive. '
+                        'If the person is to maintain use of the current contraceptive, they will have an HSI only if '
+                        'the days elapsed since this value exceeds the method-specific parameter '
+                        '`days_between_appts_for_maintenance`.')
     }
+
+    # Default values of the properties (for the initial population and for newborns)
+    _default_properties = {'co_contraception': 'not_using', 'is_pregnant': False, 'date_of_last_pregnancy': pd.NaT,
+                           'co_unintended_preg': False, 'co_date_of_last_fp_appt': pd.NaT}
 
     def __init__(self, name=None, use_healthsystem=True, run_update_contraceptive=True):
         super().__init__(name)
 
-        self.use_healthsystem = use_healthsystem  # if True: initiation and switches to contraception require an HSI;
+        self.use_healthsystem = use_healthsystem  # if True: initiation and switching to contraception require an HSI;
         # if False: initiation and switching do not occur through an HSI
 
         self.run_update_contraceptive = run_update_contraceptive  # If 'False' prevents any logic occurring for
@@ -195,27 +181,13 @@ class Contraception(Module):
         """Import the relevant sheets from the ResourceFile (excel workbook) and declare values for other parameters
         (CSV ResourceFile).
         """
-        workbook = read_csv_files(resourcefilepath / 'contraception' / 'ResourceFile_Contraception',
-                                  files=None)
+        workbook = read_csv_files(resourcefilepath / 'contraception' / 'ResourceFile_Contraception', files=None)
 
         # Import selected sheets from the workbook as the parameters
-        sheet_names = [
-            'Method_Use_In_2010',
-            'Pregnancy_NotUsing_In_2010',
-            'Pregnancy_NotUsing_HIVeffect',
-            'Failure_ByMethod',
-            'Initiation_ByAge',
-            'Initiation_ByMethod',
-            'Interventions_Pop',
-            'Interventions_PPFP',
-            'Initiation_AfterBirth',
-            'Discontinuation_ByMethod',
-            'Discontinuation_ByAge',
-            'Prob_Switch_From',
-            'Prob_Switch_From_And_To',
-        ]
-
-        for sheet in sheet_names:
+        for sheet in ['Method_Use_In_2010', 'Pregnancy_NotUsing_In_2010', 'Pregnancy_NotUsing_HIVeffect',
+                      'Failure_ByMethod', 'Initiation_ByAge', 'Initiation_ByMethod', 'Interventions_Pop',
+                      'Interventions_PPFP', 'Initiation_AfterBirth', 'Discontinuation_ByMethod',
+                      'Discontinuation_ByAge', 'Prob_Switch_From', 'Prob_Switch_From_And_To']:
             self.parameters[sheet] = workbook[sheet]
 
         # Declare values for other parameters
@@ -229,15 +201,11 @@ class Contraception(Module):
 
         # Import 2010 pop and count numbs of women 15-49 & 30-49
         pop_2010 = self.sim.modules["Demography"].parameters["pop_2010"]
-        n_females_aged_15_to_49_in_2010 = pop_2010[
-            (pop_2010.Sex == "F") & (pop_2010.Age >= 15) & (pop_2010.Age <= 49)
-        ].Count.sum()
-        n_females_aged_30_to_49_in_2010 = pop_2010[
-            (pop_2010.Sex == "F") & (pop_2010.Age >= 30) & (pop_2010.Age <= 49)
-        ].Count.sum()
-        self.ratio_n_females_30_49_to_15_49_in_2010 = (
-            n_females_aged_30_to_49_in_2010 / n_females_aged_15_to_49_in_2010
-        )
+
+        def n_females_aged(age_from):
+            return pop_2010[(pop_2010.Sex == "F") & (pop_2010.Age >= age_from) & (pop_2010.Age <= 49)].Count.sum()
+
+        self.ratio_n_females_30_49_to_15_49_in_2010 = n_females_aged(30) / n_females_aged(15)
 
     def pre_initialise_population(self):
         """Process parameters before initialising population and simulation"""
@@ -248,11 +216,8 @@ class Contraception(Module):
 
         # 1) Set default values for properties
         df = population.props
-        df.loc[df.is_alive, 'co_contraception'] = 'not_using'
-        df.loc[df.is_alive, 'is_pregnant'] = False
-        df.loc[df.is_alive, 'date_of_last_pregnancy'] = pd.NaT
-        df.loc[df.is_alive, 'co_unintended_preg'] = False
-        df.loc[df.is_alive, 'co_date_of_last_fp_appt'] = pd.NaT
+        for _property, _value in self._default_properties.items():
+            df.loc[df.is_alive, _property] = _value
 
         # 2) Assign contraception method
         # Select females aged 15-49 from population, for current year
@@ -306,59 +271,47 @@ class Contraception(Module):
 
             # Log initiation date of interventions and implementation costs
             logger.info(key='interventions_start_date',
-                        data={
-                            'date_co_interv_implemented': self.parameters['interventions_start_date']
-                        },
-                        description='The date when parameters are updated to enable the FP interventions.'
-                        )
+                        data={'date_co_interv_implemented': self.parameters['interventions_start_date']},
+                        description='The date when parameters are updated to enable the FP interventions.')
 
     def on_birth(self, mother_id, child_id):
         """
         * 1) Formally end the pregnancy
         * 2) Initialise properties for the newborn
         """
-        df = self.sim.population.props
-
         if mother_id >= 0:  # check if direct birth look for positive mother ids
             self.end_pregnancy(person_id=mother_id)
 
         # Initialise child's properties:
-        new_properties = {
-            'co_contraception': 'not_using',
-            'is_pregnant': False,
-            'date_of_last_pregnancy': pd.NaT,
-            'co_unintended_preg': False,
-            'co_date_of_last_fp_appt': pd.NaT,
-        }
-        df.loc[child_id, new_properties.keys()] = new_properties.values()
+        self.sim.population.props.loc[child_id, self._default_properties.keys()] = self._default_properties.values()
 
     def end_pregnancy(self, person_id):
         """End the pregnancy. Reset pregnancy status and may initiate a contraceptive method.
         This is called by `on_birth` in this module and by Labour/Pregnancy modules for births that do result in live
         birth."""
-
-        assert self.sim.population.props.at[person_id, 'co_contraception'] \
-               not in self.contraceptives_initiated_with_additional_items
+        df = self.sim.population.props
+        assert df.at[person_id, 'co_contraception'] not in self.contraceptives_initiated_with_additional_items
         # TODO: Shouldn't it be even == "not_using"?
         #  It is not always the case when used along with Joe's rmnch modules, why?
-        self.sim.population.props.at[person_id, 'is_pregnant'] = False
-        person_age = self.sim.population.props.at[person_id, 'age_years']
-        self.select_contraceptive_following_birth(person_id, person_age)
+        df.at[person_id, 'is_pregnant'] = False
+        self.select_contraceptive_following_birth(person_id, df.at[person_id, 'age_years'])
 
     def process_params(self):
         """Process parameters that have been read-in."""
 
-        processed_params = dict()
+        p = self.parameters
+        states_except_not_using = self.all_contraception_states - {'not_using'}
+        _ages = np.arange(p['min_age_contraception'], p['max_age_contraception'])
 
         def expand_to_age_years(values_by_age_groups, ages_by_year):
-            _d = dict(zip(self.parameters['age_ranges'], values_by_age_groups))
+            _d = dict(zip(p['age_ranges'], values_by_age_groups))
             return np.array(
                 [_d[self.sim.modules['Demography'].AGE_RANGE_LOOKUP[_age_year]] for _age_year in ages_by_year]
             )
 
         def initial_method_use():
             """Generate the distribution of method use by age for the start of the simulation."""
-            p_method = self.parameters['Method_Use_In_2010'].set_index('age').rename_axis('age_years')
+            p_method = p['Method_Use_In_2010'].set_index('age').rename_axis('age_years')
 
             # Normalise so that the sum within each age is 1.0
             p_method = p_method.div(p_method.sum(axis=1), axis=0)
@@ -366,8 +319,7 @@ class Contraception(Module):
 
             # Check correct format
             assert set(p_method.columns) == set(self.all_contraception_states)
-            assert (p_method.index == range(
-                self.parameters['min_age_contraception'], self.parameters['max_age_contraception'])).all()
+            assert (p_method.index == range(p['min_age_contraception'], p['max_age_contraception'])).all()
 
             return p_method
 
@@ -378,235 +330,140 @@ class Contraception(Module):
             # Input 'probs' must include probs for all methods including 'not_using'
             assert set(probs.index) == set(self.all_contraception_states)
 
-            # Prevent women below sterilization age limit from having 'female_sterilization'
-            probs_below_limit = probs.copy()
-            probs_below_limit['female_sterilization'] = 0.0
-            # Scale so that the probability of all outcomes sum to 1.0
-            probs_below_limit = probs_below_limit / probs_below_limit.sum()
-            assert np.isclose(1.0, probs_below_limit.sum())
+            # Prevent women below sterilization age limit from having 'female_sterilization'; and increase prob of
+            # 'female_sterilization' in older women accordingly
+            result = []
+            for new_fs_prob in (0.0, probs.loc['female_sterilization'] / self.ratio_n_females_30_49_to_15_49_in_2010):
+                _probs = probs.copy()
+                _probs['female_sterilization'] = new_fs_prob
+                # Scale so that the probability of all outcomes sum to 1.0
+                _probs = _probs / _probs.sum()
+                assert np.isclose(1.0, _probs.sum())
+                result.append(_probs)
 
-            # Increase prob of 'female_sterilization' in older women accordingly
-            probs_limit_plus = probs.copy()
-            probs_limit_plus['female_sterilization'] = (
-                probs.loc['female_sterilization'] /
-                self.ratio_n_females_30_49_to_15_49_in_2010
-            )
-            # Scale so that the probability of all outcomes sum to 1.0
-            probs_limit_plus = probs_limit_plus / probs_limit_plus.sum()
-            assert np.isclose(1.0, probs_limit_plus.sum())
+            return tuple(result)
 
-            return probs_below_limit, probs_limit_plus
+        def age_effect(sheet, column):
+            """The effect of age (multiplicative)"""
+            return 1.0 + p[sheet].set_index('age')[column].rename_axis("age_years")
+
+        def by_year_and_age(probs_below_limit, probs_limit_plus, _age_effect, year_effect):
+            """Assemble the probabilities (by method) into age-specific data-frames, for each year."""
+            ages, methods = pd.Index(_age_effect.index.tolist()), pd.Index(probs_below_limit.index.tolist())
+            by_age = np.array([
+                (probs_below_limit if a < p['sterilization_age_limit'] else probs_limit_plus)[methods].to_numpy()
+                for a in ages
+            ]) * _age_effect.to_numpy()[:, None]
+            result = dict()
+            for year in year_effect.index:
+                this_year = pd.DataFrame(by_age * year_effect.loc[year, ages].to_numpy()[:, None], index=ages,
+                                         columns=methods)
+
+                # Check correct format of age/method data-frame
+                assert set(this_year.columns) == set(states_except_not_using)
+                assert (this_year.index == range(p['min_age_contraception'], p['max_age_contraception'])).all()
+                assert (this_year >= 0.0).all().all()
+
+                result[year] = this_year
+            return result
 
         def contraception_initiation():
             """Generate the probability per month of a woman initiating onto each contraceptive, by the age (in whole
              years)."""
-
-            # Probability of initiation by method per month (average over all ages)
-            p_init_by_method = self.parameters['Initiation_ByMethod'].loc[0]
-
-            # Prevent women below sterilization_age_limit years having 'female_sterilization' while preserving
-            # the overall probability of 'female_sterilization' initiation
-            p_init_by_method_below_limit, p_init_by_method_limit_plus = avoid_sterilization_below30(p_init_by_method)
-
-            # Effect of age
-            age_effect = 1.0 + self.parameters['Initiation_ByAge'].set_index('age')['r_init1_age'].rename_axis(
-                "age_years")
-
-            # Year effect
-            year_effect = time_age_trend_in_initiation()
-
-            def apply_age_year_effects(probs_below_limit, probs_limit_plus):
-                # Assemble into age-specific data-frame:
-                probs_by_method_below_limit = probs_below_limit.copy().drop('not_using')
-                probs_by_method_limit_plus = probs_limit_plus.copy().drop('not_using')
-                p_init = dict()
-                p = self.parameters
-                for year in year_effect.index:
-
-                    p_init_this_year = dict()
-                    for a in age_effect.index:
-                        if a < p['sterilization_age_limit']:
-                            p_init_this_year[a] = (probs_by_method_below_limit * age_effect.at[a] *
-                                                   year_effect.at[year, a])
-                        else:
-                            p_init_this_year[a] = (probs_by_method_limit_plus * age_effect.at[a] *
-                                                   year_effect.at[year, a])
-                    p_init_this_year_df = pd.DataFrame.from_dict(p_init_this_year, orient='index')
-
-                    # Check correct format of age/method data-frame
-                    assert set(p_init_this_year_df.columns) == set(self.all_contraception_states - {'not_using'})
-                    assert (p_init_this_year_df.index == range(
-                        self.parameters['min_age_contraception'], p['max_age_contraception'])).all()
-                    assert (p_init_this_year_df >= 0.0).all().all()
-
-                    p_init[year] = p_init_this_year_df
-
-                return p_init
-
-            return apply_age_year_effects(p_init_by_method_below_limit, p_init_by_method_limit_plus)
+            # Probability of initiation by method per month (average over all ages); preventing women below
+            # sterilization_age_limit years having 'female_sterilization' while preserving the overall probability of
+            # 'female_sterilization' initiation
+            below_limit, limit_plus = avoid_sterilization_below30(p['Initiation_ByMethod'].loc[0])
+            return by_year_and_age(below_limit.copy().drop('not_using'), limit_plus.copy().drop('not_using'),
+                                   age_effect('Initiation_ByAge', 'r_init1_age'), time_age_trend_in_initiation())
 
         def contraception_switch():
             """Get the probability per month of a woman switching to contraceptive method, given that she is currently
             using a different one."""
 
             # Get the probability per month of the woman making a switch (to anything)
-            p_switch_from = self.parameters['Prob_Switch_From'].loc[0]
+            p_switch_from = p['Prob_Switch_From'].loc[0]
 
             # Get the probability that the woman switches to a new contraceptive (given that she will switch to
             # something different).
             # Columns = "current method"; Row = "new method"
-            switching_matrix = self.parameters['Prob_Switch_From_And_To'].set_index('switchfrom').transpose()
+            switching_matrix = p['Prob_Switch_From_And_To'].set_index('switchfrom').transpose()
 
             # Prevent women below sterilization age limit from having 'female_sterilization'
             switching_matrix_below_limit = switching_matrix.copy()
             switching_matrix_below_limit.loc['female_sterilization', :] = 0.0
             switching_matrix_below_limit = switching_matrix_below_limit.apply(lambda col: col / col.sum())
 
-            assert set(switching_matrix_below_limit.columns) == (
-                self.all_contraception_states - {"not_using", "female_sterilization"})
-            assert set(switching_matrix_below_limit.index) == (self.all_contraception_states - {"not_using"})
-            assert np.isclose(1.0, switching_matrix_below_limit.sum(axis=0)).all()
-
             # Increase prob of 'female_sterilization' in older women accordingly
             new_fs_probs_30plus = (
-                switching_matrix.loc['female_sterilization', :] /
-                self.ratio_n_females_30_49_to_15_49_in_2010
+                switching_matrix.loc['female_sterilization', :] / self.ratio_n_females_30_49_to_15_49_in_2010
             )
             switching_matrix_except_fs = switching_matrix.loc[switching_matrix.index != 'female_sterilization']
             switching_matrix_30plus = switching_matrix_except_fs.apply(lambda col: col / col.sum())
             switching_matrix_30plus = switching_matrix_30plus * (1 - new_fs_probs_30plus)
             switching_matrix_30plus.loc[new_fs_probs_30plus.name] = new_fs_probs_30plus
 
-            assert set(switching_matrix_30plus.columns) == (
-                self.all_contraception_states - {"not_using", "female_sterilization"})
-            assert set(switching_matrix_30plus.index) == (self.all_contraception_states - {"not_using"})
-            assert np.isclose(1.0, switching_matrix_30plus.sum(axis=0)).all()
+            for _matrix in (switching_matrix_below_limit, switching_matrix_30plus):
+                assert set(_matrix.columns) == (self.all_contraception_states - {"not_using", "female_sterilization"})
+                assert set(_matrix.index) == states_except_not_using
+                assert np.isclose(1.0, _matrix.sum(axis=0)).all()
 
             return p_switch_from, switching_matrix_below_limit, switching_matrix_30plus
 
         def contraception_stop():
             """Get the probability per month of a woman stopping use of contraceptive method."""
+            p_stop_by_method = p['Discontinuation_ByMethod'].loc[0]
+            return by_year_and_age(p_stop_by_method, p_stop_by_method,
+                                   age_effect('Discontinuation_ByAge', 'r_discont_age'), time_age_trend_in_stopping())
 
-            # Get data from read-in Excel sheets
-            p_stop_by_method = self.parameters['Discontinuation_ByMethod'].loc[0]
-            age_effect = 1.0 + self.parameters['Discontinuation_ByAge'].set_index('age')['r_discont_age'].rename_axis(
-                "age_years")
-            year_effect = time_age_trend_in_stopping()
-
-            # Probability of initiation by age for each method
-            p_stop = dict()
-            for year in year_effect.index:
-                p_stop_this_year = dict()
-                for a in age_effect.index:
-                    p_stop_this_year[a] = p_stop_by_method * age_effect.at[a] * year_effect.at[year, a]
-                p_stop_this_year_df = pd.DataFrame.from_dict(p_stop_this_year, orient='index')
-
-                # Check correct format of age/method data-frame
-                assert set(p_stop_this_year_df.columns) == set(self.all_contraception_states - {'not_using'})
-                assert (p_stop_this_year_df.index == range(15, 50)).all()
-                assert (p_stop_this_year_df >= 0.0).all().all()
-
-                p_stop[year] = p_stop_this_year_df
-
-            return p_stop
+        def time_age_trend(rate_pre_transition, rate_post_transition, bound, modification_by_age):
+            """The age-specific effect of calendar year (multiplicative effect)."""
+            _years = np.arange(p['min_simulation_year'], p['max_simulation_year'])
+            pre_transition_years = np.minimum(p['transition_year'] - p['reference_year'], (_years - p['reference_year']))
+            post_transition_years = _years - p['transition_year']
+            _over_time = (np.exp(p[rate_pre_transition] * pre_transition_years) *
+                          bound(1.0, np.exp(p[rate_post_transition] * post_transition_years)))
+            return pd.DataFrame(index=_years, columns=_ages, data=np.outer(_over_time, modification_by_age))
 
         def time_age_trend_in_initiation():
             """The age-specific effect of calendar year on the probability of starting use of contraceptive
             (multiplicative effect). Values are chosen to induce a trend in age-specific fertility consistent with
              the WPP estimates."""
-
-            _years = np.arange(self.parameters['min_simulation_year'], self.parameters['max_simulation_year'])
-            _ages = np.arange(self.parameters['min_age_contraception'], self.parameters['max_age_contraception'])
-
-            pre_transition_years = np.minimum(
-                self.parameters['transition_year'] - self.parameters['reference_year'],
-                (_years - self.parameters['reference_year'])
-            )
-            post_transition_years = _years - self.parameters['transition_year']
-
-            _init_over_time = (np.exp(self.parameters['initiation_trend_rate_pre_transition'] *
-                                     pre_transition_years) *
-                              np.maximum(1.0, np.exp(self.parameters['initiation_trend_rate_post_transition'] *
-                                                      post_transition_years)))
-            _init_over_time_modification_by_age = 1.0 / expand_to_age_years(
-                self.parameters['age_modification_factors'], _ages)
-            _init = np.outer(_init_over_time, _init_over_time_modification_by_age)
-
-            return pd.DataFrame(index=_years, columns=_ages, data=_init)
+            return time_age_trend('initiation_trend_rate_pre_transition', 'initiation_trend_rate_post_transition',
+                                  np.maximum, 1.0 / expand_to_age_years(p['age_modification_factors'], _ages))
 
         def time_age_trend_in_stopping():
             """The age-specific effect of calendar year on the probability of discontinuing use of contraceptive
             (multiplicative effect). Values are chosen to induce a trend in age-specific fertility consistent with
             the WPP estimates."""
-
-            _years = np.arange(self.parameters['min_simulation_year'], self.parameters['max_simulation_year'])
-            _ages = np.arange(self.parameters['min_age_contraception'], self.parameters['max_age_contraception'])
-
-            pre_transition_years = np.minimum(
-                self.parameters['transition_year'] - self.parameters['reference_year'],
-                (_years - self.parameters['reference_year'])
-            )
-            post_transition_years = _years - self.parameters['transition_year']
-
-            _discont_over_time = (np.exp(self.parameters['discontinuation_trend_rate_pre_transition'] *
-                                         pre_transition_years) *
-                                  np.minimum(1.0, np.exp(self.parameters['discontinuation_trend_rate_post_transition'] *
-                                                          post_transition_years)))
-            _discont_over_time_modification_by_age = expand_to_age_years(
-                self.parameters['age_modification_factors'], _ages)
-            _discont = np.outer(_discont_over_time, _discont_over_time_modification_by_age)
-
-            return pd.DataFrame(index=_years, columns=_ages, data=_discont)
-
-        def contraception_initiation_after_birth():
-            """Get the probability of a woman starting a contraceptive following giving birth. Avoid sterilization in
-            women below 30 years old."""
-
-            # Get data from read-in Excel sheets
-            p_start_after_birth = self.parameters['Initiation_AfterBirth'].loc[0]
-
-            return avoid_sterilization_below30(p_start_after_birth)
+            return time_age_trend('discontinuation_trend_rate_pre_transition',
+                                  'discontinuation_trend_rate_post_transition',
+                                  np.minimum, expand_to_age_years(p['age_modification_factors'], _ages))
 
         def scaling_factor_on_monthly_risk_of_pregnancy():
             """A scaling factor on the monthly risk of pregnancy, chosen to give the correct number of live-births
-            initially, given the initial pattern of contraceptive use."""
-
-            # first scaling factor is that worked out from the calibration script
-            scaling_factor_as_dict = dict(zip(
-                self.parameters['age_ranges'],
-                self.parameters['scaling_factor_on_monthly_risk_of_pregnancy']
-            ))
-
-            AGE_RANGE_LOOKUP = self.sim.modules['Demography'].AGE_RANGE_LOOKUP
-            _ages = range(15, 50)
-            return pd.Series(
-                index=_ages,
-                data=[scaling_factor_as_dict[AGE_RANGE_LOOKUP[_age_year]] for _age_year in _ages]
-            )
+            initially, given the initial pattern of contraceptive use (worked out from the calibration script)."""
+            _ages_15_49 = range(15, 50)
+            return pd.Series(index=_ages_15_49, data=expand_to_age_years(
+                p['scaling_factor_on_monthly_risk_of_pregnancy'], _ages_15_49))
 
         def pregnancy_no_contraception():
             """Get the probability per month of a woman becoming pregnant if she is not using any contraceptive method.
             """
 
             # Get the probability of being pregnant if not HIV-positive
-            p_pregnancy_no_contraception_per_month_nohiv = self.parameters['Pregnancy_NotUsing_In_2010'] \
-                .set_index('age')['AnnualProb'].rename_axis('age_years').apply(convert_annual_prob_to_monthly_prob)
+            p_nohiv = p['Pregnancy_NotUsing_In_2010'].set_index('age')['AnnualProb'].rename_axis('age_years').apply(
+                convert_annual_prob_to_monthly_prob)
 
-            # Compute the probability of being pregnant if HIV-positive
-            p_pregnancy_no_contraception_per_month_hiv = (
-                p_pregnancy_no_contraception_per_month_nohiv *
-                self.parameters['Pregnancy_NotUsing_HIVeffect'].set_index('age_')['RR_pregnancy']
-            )
-
-            # Create combined dataframe
+            # Create combined dataframe (computing the probability of being pregnant if HIV-positive)
             p_pregnancy_no_contraception_per_month = pd.concat({
-                'hv_inf_False': p_pregnancy_no_contraception_per_month_nohiv,
-                'hv_inf_True': p_pregnancy_no_contraception_per_month_hiv}, axis=1)
+                'hv_inf_False': p_nohiv,
+                'hv_inf_True': p_nohiv * p['Pregnancy_NotUsing_HIVeffect'].set_index('age_')['RR_pregnancy']}, axis=1)
 
             assert (p_pregnancy_no_contraception_per_month.index == range(15, 50)).all()
             assert set(p_pregnancy_no_contraception_per_month.columns) == {'hv_inf_True', 'hv_inf_False'}
             assert np.isclose(
-                self.parameters['Pregnancy_NotUsing_In_2010']['AnnualProb'].values,
+                p['Pregnancy_NotUsing_In_2010']['AnnualProb'].values,
                 1.0 - np.power(1.0 - p_pregnancy_no_contraception_per_month['hv_inf_False'], 12)
             ).all()
 
@@ -614,34 +471,29 @@ class Contraception(Module):
 
         def pregnancy_with_contraception():
             """Get the probability per month of a woman becoming pregnant if she is using a contraceptive method."""
-            p_pregnancy_by_method_per_month = self.parameters['Failure_ByMethod'].loc[0]
-
             # Create rates that are age-specific (using self.parameters['rr_fail_under25'])
-            p_pregnancy_with_contraception_per_month = pd.DataFrame(
-                index=range(15, 50),
-                columns=sorted(self.all_contraception_states - {"not_using"})
-            )
-            p_pregnancy_with_contraception_per_month.loc[15, :] = p_pregnancy_by_method_per_month
-            p_pregnancy_with_contraception_per_month.ffill(inplace=True)
-            p_pregnancy_with_contraception_per_month.loc[
-                p_pregnancy_with_contraception_per_month.index < 25
-                ] *= self.parameters['rr_fail_under25']
+            p_with = pd.DataFrame(index=range(15, 50), columns=sorted(states_except_not_using))
+            p_with.loc[15, :] = p['Failure_ByMethod'].loc[0]
+            p_with.ffill(inplace=True)
+            p_with.loc[p_with.index < 25] *= p['rr_fail_under25']
 
-            assert (p_pregnancy_with_contraception_per_month.index == range(15, 50)).all()
-            assert set(p_pregnancy_with_contraception_per_month.columns) == set(
-                self.all_contraception_states - {"not_using"})
-            assert (0.0 == p_pregnancy_with_contraception_per_month['female_sterilization']).all()
+            assert (p_with.index == range(15, 50)).all()
+            assert set(p_with.columns) == set(states_except_not_using)
+            assert (0.0 == p_with['female_sterilization']).all()
 
-            return p_pregnancy_with_contraception_per_month.mul(scaling_factor_on_monthly_risk_of_pregnancy(), axis=0)
+            return p_with.mul(scaling_factor_on_monthly_risk_of_pregnancy(), axis=0)
 
+        processed_params = dict()
         processed_params['initial_method_use'] = initial_method_use()
         processed_params['p_start_per_month'] = contraception_initiation()
         processed_params['p_switch_from_per_month'], \
             processed_params['p_switching_to_below30'], processed_params['p_switching_to_30plus'] =\
             contraception_switch()
         processed_params['p_stop_per_month'] = contraception_stop()
+        # Probability of a woman starting a contraceptive following giving birth (avoiding sterilization in women below
+        # 30 years old)
         processed_params['p_start_after_birth_below30'], processed_params['p_start_after_birth_30plus'] =\
-            contraception_initiation_after_birth()
+            avoid_sterilization_below30(p['Initiation_AfterBirth'].loc[0])
 
         processed_params['p_pregnancy_no_contraception_per_month'] = pregnancy_no_contraception()
         processed_params['p_pregnancy_with_contraception_per_month'] = pregnancy_with_contraception()
@@ -653,37 +505,23 @@ class Contraception(Module):
 
         processed_params = self.processed_params
 
-        def contraception_initiation_with_interv(p_start_per_month_without_interv):
-            """Increase the probabilities of a woman starting modern contraceptives due to Pop intervention being
-            applied."""
-            p_start_per_month_with_interv = {}
-            for year, age_method_df in p_start_per_month_without_interv.items():
-                if year >= self.sim.date.year:
-                    p_start_per_month_with_interv[year] = age_method_df * self.parameters['Interventions_Pop'].loc[0]
-            return p_start_per_month_with_interv
-
         def contraception_initiation_after_birth_with_interv(p_start_after_birth_without_interv):
             """Increase the probabilities of a woman starting modern contraceptives following giving birth due to PPFP
             intervention being applied."""
-            # Exclude prob of 'not_using'
-            p_start_after_birth_with_interv = p_start_after_birth_without_interv.copy().drop('not_using')
-
-            # Apply PPFP intervention multipliers (ie increase probs of modern methods)
-            p_start_after_birth_with_interv = \
-                p_start_after_birth_with_interv.mul(self.parameters['Interventions_PPFP'].loc[0])
+            # Exclude prob of 'not_using' and apply PPFP intervention multipliers (ie increase probs of modern methods)
+            p_with_interv = p_start_after_birth_without_interv.copy().drop('not_using').mul(
+                self.parameters['Interventions_PPFP'].loc[0])
 
             # Return reduced prob of 'not_using'
-            p_start_after_birth_with_interv = pd.Series((1.0 - p_start_after_birth_with_interv.sum()),
-                                                        index=['not_using']).append(p_start_after_birth_with_interv)
+            return pd.Series((1.0 - p_with_interv.sum()), index=['not_using']).append(p_with_interv)
 
-            return p_start_after_birth_with_interv
-
-        processed_params['p_start_per_month'] = \
-            contraception_initiation_with_interv(processed_params['p_start_per_month'])
-        processed_params['p_start_after_birth_below30'] = \
-            contraception_initiation_after_birth_with_interv(processed_params['p_start_after_birth_below30'])
-        processed_params['p_start_after_birth_30plus'] = \
-            contraception_initiation_after_birth_with_interv(processed_params['p_start_after_birth_30plus'])
+        # Increase the probabilities of a woman starting modern contraceptives due to Pop intervention being applied.
+        processed_params['p_start_per_month'] = {
+            year: age_method_df * self.parameters['Interventions_Pop'].loc[0]
+            for year, age_method_df in processed_params['p_start_per_month'].items() if year >= self.sim.date.year
+        }
+        for key in ('p_start_after_birth_below30', 'p_start_after_birth_30plus'):
+            processed_params[key] = contraception_initiation_after_birth_with_interv(processed_params[key])
 
         return processed_params
 
@@ -691,12 +529,8 @@ class Contraception(Module):
         """Initiation of mother's contraception after birth."""
 
         # Allocate the woman to a contraceptive status
-        if mother_age < 30:
-            probs_below30 = self.processed_params['p_start_after_birth_below30']
-            new_contraceptive = self.rng.choice(probs_below30.index, p=probs_below30.values)
-        else:
-            probs_30plus = self.processed_params['p_start_after_birth_30plus']
-            new_contraceptive = self.rng.choice(probs_30plus.index, p=probs_30plus.values)
+        probs = self.processed_params['p_start_after_birth_below30' if mother_age < 30 else 'p_start_after_birth_30plus']
+        new_contraceptive = self.rng.choice(probs.index, p=probs.values)
 
         # Do the change in contraceptive
         self.schedule_batch_of_contraceptive_changes(ids=[mother_id], old=['not_using'], new=[new_contraceptive])
@@ -707,58 +541,50 @@ class Contraception(Module):
         # ### Get item codes from item names and define number of units per case here
         get_item_code = self.sim.modules['HealthSystem'].get_item_code_from_item_name
 
-        _cons_codes = dict()
-        # # items for each method that requires an HSI to switch to
-        # in 80% cases combined pills administrated
-        # in other 20% cases same amount of progesterone-only pills ("Levonorgestrel 0.0375 mg, cycle") administrated
-        # (omitted in here)
-        _cons_codes['pill'] = \
-            {get_item_code("Levonorgestrel 0.15 mg + Ethinyl estradiol 30 mcg (Microgynon), cycle"): 21 * 3.75}
-        _cons_codes['male_condom'] =\
-            {get_item_code("Condom, male"): 30}
-        _cons_codes['other_modern'] =\
-            {get_item_code("Female Condom_Each_CMST"): 30}
-        _cons_codes['IUD'] =\
-            {get_item_code("Glove disposable powdered latex medium_100_CMST"): 2,
-             get_item_code("IUD, Copper T-380A"): 1}
-        _cons_codes['injections'] = \
-            {get_item_code("Depot-Medroxyprogesterone Acetate 150 mg - 3 monthly"): 1,
-             get_item_code("Glove disposable powdered latex medium_100_CMST"): 1,
-             get_item_code("Water for injection, 10ml_Each_CMST"): 1,
-             get_item_code("Povidone iodine, solution, 10 %, 5 ml per injection"): 5,
-             get_item_code("Gauze, swabs 8-ply 10cm x 10cm_100_CMST"): 1}
-        _cons_codes['implant'] =\
-            {get_item_code("Glove disposable powdered latex medium_100_CMST"): 3,
-             get_item_code("Lidocaine HCl (in dextrose 7.5%), ampoule 2 ml"): 2,
-             get_item_code("Povidone iodine, solution, 10 %, 5 ml per injection"): 1*5,  # unit: 1 ml
-             get_item_code("Syringe, needle + swab"): 2,
-             get_item_code("Trocar"): 1,
-             get_item_code("Needle suture intestinal round bodied ½ circle trocar_6_CMST"): 1,
-             # in 50% cases Jadelle administrated
-             # in other 50% cases other type of implant ("Implanon (Etonogestrel 68 mg)") administrated
-             # (omitted in here)
-             get_item_code("Jadelle (implant), box of 2_CMST"): 1,
-             get_item_code("Gauze, swabs 8-ply 10cm x 10cm_100_CMST"): 1}
-        _cons_codes['female_sterilization'] =\
-            {get_item_code("Lidocaine HCl (in dextrose 7.5%), ampoule 2 ml"): 1,
-             get_item_code("Atropine sulphate  600 micrograms/ml, 1ml_each_CMST"): 0.5,  # 1 unit used only in 50% cases
-             # approximated by 0.5 unit each time
-             get_item_code("Diazepam, injection, 5 mg/ml, in 2 ml ampoule"): 1,
-             get_item_code("Syringe, autodestruct, 5ml, disposable, hypoluer with 21g needle_each_CMST"): 3,
-             get_item_code("Gauze, swabs 8-ply 10cm x 10cm_100_CMST"): 2,
-             get_item_code("Needle, suture, assorted sizes, round body"): 3,
-             get_item_code("Suture, catgut, chromic, 0, 150 cm"): 3,
-             get_item_code("Tape, adhesive, 2.5 cm wide, zinc oxide, 5 m roll"): 125,  # unit: 1 cm long (2.5 cm wide)
-             get_item_code("Glove surgeon's size 7 sterile_2_CMST"): 2,
-             get_item_code("Paracetamol, tablet, 500 mg"): 8*500,  # unit: 1 mg
-             get_item_code("Povidone iodine, solution, 10 %, 5 ml per injection"): 2*5,  # unit: 1 ml
-             get_item_code("Cotton wool, 500g_1_CMST"): 100}  # unit: 1 g
-
-        assert set(_cons_codes.keys()) == set(self.states_that_may_require_HSI_to_switch_to)
+        glove = "Glove disposable powdered latex medium_100_CMST"
+        povidone = "Povidone iodine, solution, 10 %, 5 ml per injection"
+        gauze = "Gauze, swabs 8-ply 10cm x 10cm_100_CMST"
+        lidocaine = "Lidocaine HCl (in dextrose 7.5%), ampoule 2 ml"
+        items_by_method = {
+            # # items for each method that requires an HSI to switch to
+            # in 80% cases combined pills administrated
+            # in other 20% cases same amount of progesterone-only pills ("Levonorgestrel 0.0375 mg, cycle") administrated
+            # (omitted in here)
+            'pill': {"Levonorgestrel 0.15 mg + Ethinyl estradiol 30 mcg (Microgynon), cycle": 21 * 3.75},
+            'male_condom': {"Condom, male": 30},
+            'other_modern': {"Female Condom_Each_CMST": 30},
+            'IUD': {glove: 2, "IUD, Copper T-380A": 1},
+            'injections': {"Depot-Medroxyprogesterone Acetate 150 mg - 3 monthly": 1, glove: 1,
+                           "Water for injection, 10ml_Each_CMST": 1, povidone: 5, gauze: 1},
+            'implant': {glove: 3, lidocaine: 2,
+                        povidone: 1*5,  # unit: 1 ml
+                        "Syringe, needle + swab": 2, "Trocar": 1,
+                        "Needle suture intestinal round bodied ½ circle trocar_6_CMST": 1,
+                        # in 50% cases Jadelle administrated
+                        # in other 50% cases other type of implant ("Implanon (Etonogestrel 68 mg)") administrated
+                        # (omitted in here)
+                        "Jadelle (implant), box of 2_CMST": 1, gauze: 1},
+            'female_sterilization': {
+                lidocaine: 1,
+                "Atropine sulphate  600 micrograms/ml, 1ml_each_CMST": 0.5,  # 1 unit used only in 50% cases
+                # approximated by 0.5 unit each time
+                "Diazepam, injection, 5 mg/ml, in 2 ml ampoule": 1,
+                "Syringe, autodestruct, 5ml, disposable, hypoluer with 21g needle_each_CMST": 3,
+                gauze: 2,
+                "Needle, suture, assorted sizes, round body": 3,
+                "Suture, catgut, chromic, 0, 150 cm": 3,
+                "Tape, adhesive, 2.5 cm wide, zinc oxide, 5 m roll": 125,  # unit: 1 cm long (2.5 cm wide)
+                "Glove surgeon's size 7 sterile_2_CMST": 2,
+                "Paracetamol, tablet, 500 mg": 8*500,  # unit: 1 mg
+                povidone: 2*5,  # unit: 1 ml
+                "Cotton wool, 500g_1_CMST": 100},  # unit: 1 g
+        }
+        assert set(items_by_method.keys()) == set(self.states_that_may_require_HSI_to_switch_to)
         # items used when initiating a modern reliable method after not using or switching from non-reliable method
-        _cons_codes['co_initiation'] = {get_item_code('Pregnancy slide test kit_100_CMST'): 1}
+        items_by_method['co_initiation'] = {'Pregnancy slide test kit_100_CMST': 1}
 
-        return _cons_codes
+        return {_method: {get_item_code(_item): _n for _item, _n in _items.items()}
+                for _method, _items in items_by_method.items()}
 
     def schedule_batch_of_contraceptive_changes(self, ids, old, new):
         """Enact the change in contraception, either through editing properties instantaneously or by scheduling HSI.
@@ -780,26 +606,23 @@ class Contraception(Module):
             if (_new == 'female_sterilization') and (df.loc[_woman_id, 'age_years'] < 30):
                 self._women_ids_sterilized_below30.add(_woman_id)
 
-            # Does this change require an HSI?
+            # Does this change require an HSI? (A switch to a method that requires it; or maintenance of a method that
+            # requires it, if it is time for an appointment.)
             is_a_switch = _old != _new
-            reqs_appt = _new in self.states_that_may_require_HSI_to_switch_to if is_a_switch \
-                else _new in self.states_that_may_require_HSI_to_maintain_on
-            if (not is_a_switch) & reqs_appt:
-                due_appt = (pd.isnull(date_of_last_appt[_woman_id]) or
-                            (date_today - date_of_last_appt[_woman_id]).days >=
-                            days_between_appts[states_to_maintain_on.index(_old)]
-                            )
-            do_appt = self.use_healthsystem and reqs_appt and (is_a_switch or due_appt)
+            if is_a_switch:
+                do_appt = _new in self.states_that_may_require_HSI_to_switch_to
+            else:
+                do_appt = (_new in self.states_that_may_require_HSI_to_maintain_on) and (
+                    pd.isnull(date_of_last_appt[_woman_id]) or
+                    (date_today - date_of_last_appt[_woman_id]).days >=
+                    days_between_appts[states_to_maintain_on.index(_old)]
+                )
 
-            # If the new method requires an HSI to be implemented, schedule the HSI:
-            if do_appt:
-                # If this is a change, or its maintenance and time for an appointment, schedule an appointment
+            if self.use_healthsystem and do_appt:
+                # If the new method requires an HSI to be implemented, schedule the HSI:
                 self.sim.modules['HealthSystem'].schedule_hsi_event(
-                    hsi_event=HSI_Contraception_FamilyPlanningAppt(
-                        person_id=_woman_id,
-                        module=self,
-                        new_contraceptive=_new
-                    ),
+                    hsi_event=HSI_Contraception_FamilyPlanningAppt(person_id=_woman_id, module=self,
+                                                                   new_contraceptive=_new),
                     # select start_date for 0 max day delay; start_date or later for >=1 max day delay:
                     topen=random_date(
                         self.sim.date,
@@ -810,12 +633,10 @@ class Contraception(Module):
                     tclose=None,
                     priority=1
                 )
-            else:
-                # Otherwise, implement the change immediately:
-                if _old != _new:
-                    self.do_and_log_individual_contraception_change(woman_id=_woman_id, old=_old, new=_new)
-                else:
-                    pass  # No need to do anything if the old is the same as the new and no HSI needed.
+            elif is_a_switch:
+                # Otherwise, implement the change immediately (no need to do anything if the old is the same as the
+                # new and no HSI needed):
+                self.do_and_log_individual_contraception_change(woman_id=_woman_id, old=_old, new=_new)
 
     def do_and_log_individual_contraception_change(self, woman_id: int, old, new):
         """Implement and then log a start / stop / switch of contraception. """
@@ -829,14 +650,9 @@ class Contraception(Module):
 
         # Log the change
         logger.info(key='contraception_change',
-                    data={
-                        'woman_id': woman_id,
-                        'age_years': df.at[woman_id, 'age_years'],
-                        'switch_from': old,
-                        'switch_to': new,
-                    },
-                    description='All changes in contraception use'
-                    )
+                    data={'woman_id': woman_id, 'age_years': df.at[woman_id, 'age_years'], 'switch_from': old,
+                          'switch_to': new},
+                    description='All changes in contraception use')
 
     def schedule_births_for_first_9_months(self):
         """Schedule births to occur during the first 9 months of the simulation. This is necessary because at initiation
@@ -857,15 +673,12 @@ class Contraception(Module):
             risk_of_birth[self.sim.date.year]).fillna(0)
 
         # determine which women will get pregnant
-        give_birth_women_ids = prob_birth.index[
-            (self.rng.random_sample(size=len(prob_birth)) < prob_birth)
-        ]
+        give_birth_women_ids = prob_birth.index[(self.rng.random_sample(size=len(prob_birth)) < prob_birth)]
 
         # schedule births, passing negative of mother's id:
         for _id in give_birth_women_ids:
             self.sim.schedule_event(DirectBirth(person_id=_id * (-1), module=self),
-                                    random_date(self.sim.date, self.sim.date + pd.DateOffset(months=9), self.rng)
-                                    )
+                                    random_date(self.sim.date, self.sim.date + pd.DateOffset(months=9), self.rng))
 
     def on_simulation_end(self):
         """Do tasks at the end of the simulation: Raise warning and enter to log about women_ids who are sterilized
@@ -873,10 +686,7 @@ class Contraception(Module):
         if self._women_ids_sterilized_below30:
             warnings.warn(UserWarning(f"IDs of women for whom sterilization was initiated when they were under 30:/n"
                                       f"{self._women_ids_sterilized_below30}"))
-            logger.info(
-                key="women_ids_sterilized_below30",
-                data={"ids": self._women_ids_sterilized_below30}
-            )
+            logger.info(key="women_ids_sterilized_below30", data={"ids": self._women_ids_sterilized_below30})
 
 
 class DirectBirth(Event, IndividualScopeEventMixin):
@@ -920,10 +730,8 @@ class ContraceptionPoll(RegularEvent, PopulationScopeEventMixin):
 
         df = self.sim.population.props
 
-        possible_co_users = ((df.sex == 'F') &
-                             df.is_alive &
-                             df.age_years.between(self.age_low, self.age_high) &
-                             ~df.is_pregnant)
+        possible_co_users = (
+            (df.sex == 'F') & df.is_alive & df.age_years.between(self.age_low, self.age_high) & ~df.is_pregnant)
 
         currently_using_co = df.index[possible_co_users &
                                       ~df.co_contraception.isin(['not_using', 'female_sterilization'])]
@@ -937,10 +745,7 @@ class ContraceptionPoll(RegularEvent, PopulationScopeEventMixin):
 
         # put everyone older than `age_high` onto not_using:
         df.loc[
-            (df.sex == 'F') &
-            df.is_alive &
-            (df.age_years > self.age_high) &
-            (df.co_contraception != 'not_using'),
+            (df.sex == 'F') & df.is_alive & (df.age_years > self.age_high) & (df.co_contraception != 'not_using'),
             'co_contraception'] = 'not_using'
 
     def initiate(self, individuals_not_using: pd.Index):
@@ -953,26 +758,20 @@ class ContraceptionPoll(RegularEvent, PopulationScopeEventMixin):
             return
 
         df = self.sim.population.props
-        pp = self.module.processed_params
-        rng = self.module.rng
 
         # Get probability of each individual starting on each contraceptive
-        probs = df.loc[individuals_not_using, ['age_years']].merge(
-            pp['p_start_per_month'][self.sim.date.year],
-            how='left',
-            left_on='age_years',
-            right_index=True
+        probs = df[['age_years']].loc[individuals_not_using].merge(
+            self.module.processed_params['p_start_per_month'][self.sim.date.year],
+            how='left', left_on='age_years', right_index=True
         ).drop(columns=['age_years'])
 
         # Determine if individual will start contraceptive
-        will_initiate = sample_outcome(probs=probs, rng=rng)
+        will_initiate = sample_outcome(probs=probs, rng=self.module.rng)
 
         # Do the contraceptive change
         if len(will_initiate) > 0:
             self.module.schedule_batch_of_contraceptive_changes(
-                ids=list(will_initiate),
-                old=['not_using'] * len(will_initiate),
-                new=list(will_initiate.values())
+                ids=list(will_initiate), old=['not_using'] * len(will_initiate), new=list(will_initiate.values())
             )
 
     def discontinue_switch_or_continue(self, individuals_using: pd.Index):
@@ -986,11 +785,12 @@ class ContraceptionPoll(RegularEvent, PopulationScopeEventMixin):
         df = self.sim.population.props
         pp = self.module.processed_params
         rng = self.module.rng
+        schedule_changes = self.module.schedule_batch_of_contraceptive_changes
 
         # Get the probability of discontinuation for each individual (depends on age and current method)
-        prob = df.loc[individuals_using, ['age_years', 'co_contraception']].apply(
-            lambda row: pp['p_stop_per_month'][self.sim.date.year].at[row.age_years, row.co_contraception],
-            axis=1
+        p_stop = pp['p_stop_per_month'][self.sim.date.year]
+        prob = df[['age_years', 'co_contraception']].loc[individuals_using].apply(
+            lambda row: p_stop.at[row.age_years, row.co_contraception], axis=1
         )
 
         # Determine if each individual will discontinue
@@ -998,53 +798,37 @@ class ContraceptionPoll(RegularEvent, PopulationScopeEventMixin):
 
         # Do the contraceptive change
         if len(will_stop_idx) > 0:
-            self.module.schedule_batch_of_contraceptive_changes(
-                ids=will_stop_idx,
-                old=df.loc[will_stop_idx, 'co_contraception'].values,
-                new=['not_using'] * len(will_stop_idx)
-            )
+            schedule_changes(ids=will_stop_idx, old=df.loc[will_stop_idx, 'co_contraception'].values,
+                             new=['not_using'] * len(will_stop_idx))
 
         # 2) -- Switches and Continuations for those who do not Discontinue:
-        individuals_eligible_for_continue_or_switch = individuals_using.drop(will_stop_idx)
+        eligible = individuals_using.drop(will_stop_idx)
 
         # Get the probability of switching contraceptive for all those currently using
-        switch_prob = df.loc[individuals_eligible_for_continue_or_switch, 'co_contraception'].map(
-            pp['p_switch_from_per_month']
-        )
+        switch_prob = df.loc[eligible, 'co_contraception'].map(pp['p_switch_from_per_month'])
 
         # Randomly select who will switch contraceptive and who will remain on their current contraceptive
-        will_switch = switch_prob > rng.random_sample(size=len(individuals_eligible_for_continue_or_switch))
-        switch_idx = individuals_eligible_for_continue_or_switch[will_switch]
+        will_switch = switch_prob > rng.random_sample(size=len(eligible))
+        switch_idx = eligible[will_switch]
         switch_idx_below30 = switch_idx[df.loc[switch_idx, 'age_years'] < 30]
         switch_idx_30plus = switch_idx.drop(switch_idx_below30)
-        continue_idx = individuals_eligible_for_continue_or_switch[~will_switch]
+        continue_idx = eligible[~will_switch]
 
         # For that do switch, select the new contraceptive using switching matrix
-        new_co_below30 = transition_states(
-            df.loc[switch_idx_below30, 'co_contraception'], pp['p_switching_to_below30'], rng
-        )
-        new_co_30plus = transition_states(
-            df.loc[switch_idx_30plus, 'co_contraception'], pp['p_switching_to_30plus'], rng
-        )
-        new_co = pd.concat([new_co_below30, new_co_30plus])
+        new_co = pd.concat([
+            transition_states(df.loc[switch_idx_below30, 'co_contraception'], pp['p_switching_to_below30'], rng),
+            transition_states(df.loc[switch_idx_30plus, 'co_contraception'], pp['p_switching_to_30plus'], rng),
+        ])
 
         # Do the contraceptive change for those switching
         if len(new_co) > 0:
-            self.module.schedule_batch_of_contraceptive_changes(
-                ids=new_co.index,
-                old=df.loc[new_co.index, 'co_contraception'].values,
-                new=new_co.values
-            )
+            schedule_changes(ids=new_co.index, old=df.loc[new_co.index, 'co_contraception'].values, new=new_co.values)
 
         # Do the contraceptive "change" for those not switching (this is so that an HSI may be logged and if the HSI
         #  cannot occur the person discontinues use of the method).
         if len(continue_idx) > 0:
             current_contraception = df.loc[continue_idx, 'co_contraception'].values
-            self.module.schedule_batch_of_contraceptive_changes(
-                ids=continue_idx,
-                old=current_contraception,
-                new=current_contraception
-            )
+            schedule_changes(ids=continue_idx, old=current_contraception, new=current_contraception)
 
     def update_pregnancy(self):
         """Determine who will become pregnant"""
@@ -1055,58 +839,19 @@ class ContraceptionPoll(RegularEvent, PopulationScopeEventMixin):
         # Determine pregnancy for those not on contraceptive ("intentional pregnancy")
         self.pregnancy_for_those_not_on_contraceptive()
 
-    def pregnancy_for_those_on_contraceptive(self):
-        """Look across all women who are using a contraception method to determine if they become pregnant (i.e., the
-         method fails)."""
-
+    def _determine_pregnancies(self, contraception_condition, columns, get_prob):
+        """Look across women who may become pregnant (i.e., women who are not in labour, have been pregnant in the last
+        month, have previously had a hysterectomy, can get pregnant) and whose current contraception satisfies
+        `contraception_condition`, to determine who will become pregnant (with the probability given by `get_prob`
+        applied to the row of `columns` for each woman)."""
         df = self.module.sim.population.props
-        pp = self.module.processed_params
-        rng = self.module.rng
 
-        prob_failure_per_month = pp['p_pregnancy_with_contraception_per_month']
-
-        # Get the women who are using a contraceptive that may fail and who may become pregnant (i.e., women who
-        # are not in labour, have been pregnant in the last month, have previously had a hysterectomy, can get
-        # pregnant.)
-        possible_to_fail = (
-            df.is_alive
-            & (df.sex == 'F')
-            & ~df.is_pregnant
-            & df.age_years.between(self.age_low, self.age_high)
-            & ~df.co_contraception.isin(['not_using', 'female_sterilization'])
-            & ~df.la_currently_in_labour
-            & ~df.la_has_had_hysterectomy
-            & ~df.la_is_postpartum
-            & ~df.ps_ectopic_pregnancy.isin(['not_ruptured', 'ruptured'])
-        )
-
-        if possible_to_fail.sum():
-            # Get probability of method failure for each individual
-            prob_of_failure = df.loc[possible_to_fail, ['age_years', 'co_contraception']].apply(
-                lambda row: prob_failure_per_month.at[row.age_years, row.co_contraception],
-                axis=1
-            )
-
-            # Determine if there will be a contraceptive failure for each individual
-            idx_failure = prob_of_failure.index[prob_of_failure > rng.random_sample(size=len(prob_of_failure))]
-
-            # Effect these women to be pregnant
-            self.set_new_pregnancy(women_id=idx_failure)
-
-    def pregnancy_for_those_not_on_contraceptive(self):
-        """Look across all woman who are not using a contraceptive to determine who will become pregnant."""
-
-        df = self.module.sim.population.props
-        pp = self.module.processed_params
-        rng = self.module.rng
-
-        # Get the subset of women who are not using a contraceptive and who may become pregnant
         subset = (
             df.is_alive
             & (df.sex == 'F')
             & ~df.is_pregnant
             & df.age_years.between(self.age_low, self.age_high)
-            & (df.co_contraception == 'not_using')
+            & contraception_condition(df.co_contraception)
             & ~df.la_currently_in_labour
             & ~df.la_has_had_hysterectomy
             & ~df.la_is_postpartum
@@ -1115,17 +860,28 @@ class ContraceptionPoll(RegularEvent, PopulationScopeEventMixin):
 
         if subset.sum():
             # Get the probability of pregnancy for each individual
-            prob_pregnancy = df.loc[subset, ['age_years', 'hv_inf']].apply(
-                lambda row: pp['p_pregnancy_no_contraception_per_month'].at[
-                    row.age_years, 'hv_inf_True' if row.hv_inf else 'hv_inf_False'
-                ],
-                axis=1)
+            prob = df[columns].loc[subset].apply(get_prob, axis=1)
 
-            # Determine if there will be a pregnancy for each individual
-            idx_pregnant = prob_pregnancy.index[prob_pregnancy > rng.rand(len(prob_pregnancy))]
+            # Determine if there will be a pregnancy for each individual and effect these women to be pregnant
+            self.set_new_pregnancy(women_id=prob.index[prob > self.module.rng.random_sample(size=len(prob))])
 
-            # Effect these women to be pregnant
-            self.set_new_pregnancy(women_id=idx_pregnant)
+    def pregnancy_for_those_on_contraceptive(self):
+        """Look across all women who are using a contraception method to determine if they become pregnant (i.e., the
+         method fails)."""
+        prob_failure_per_month = self.module.processed_params['p_pregnancy_with_contraception_per_month']
+        self._determine_pregnancies(
+            lambda co: ~co.isin(['not_using', 'female_sterilization']), ['age_years', 'co_contraception'],
+            lambda row: prob_failure_per_month.at[row.age_years, row.co_contraception]
+        )
+
+    def pregnancy_for_those_not_on_contraceptive(self):
+        """Look across all woman who are not using a contraceptive to determine who will become pregnant."""
+        pp = self.module.processed_params
+        self._determine_pregnancies(
+            lambda co: co == 'not_using', ['age_years', 'hv_inf'],
+            lambda row: pp['p_pregnancy_no_contraception_per_month'].at[
+                row.age_years, 'hv_inf_True' if row.hv_inf else 'hv_inf_False']
+        )
 
     def set_new_pregnancy(self, women_id: list):
         """Effect that these women are now pregnancy and enter to the log"""
@@ -1154,12 +910,8 @@ class ContraceptionPoll(RegularEvent, PopulationScopeEventMixin):
 
             # Log that a pregnancy has occurred
             logger.info(key='pregnancy',
-                        data={
-                            'woman_id': w,
-                            'age_years': woman['age_years'],
-                            'contraception': method_before_pregnancy,
-                            'unintended': unintended
-                        },
+                        data={'woman_id': w, 'age_years': woman['age_years'], 'contraception': method_before_pregnancy,
+                              'unintended': unintended},
                         description='pregnancy following the failure of contraceptive method')
 
 
@@ -1170,21 +922,18 @@ class ContraceptionLoggingEvent(RegularEvent, PopulationScopeEventMixin):
 
     def apply(self, population):
         df = population.props
+        women1549 = df.is_alive & (df.sex == 'F') & df.age_years.between(15, 49)
 
         # Log summary of usage of contraceptives (without age-breakdown)
         # (NB. sort_index ensures the resulting dict has keys in the same order, which is requirement of the logging.)
         logger.info(key='contraception_use_summary',
-                    data=df.loc[
-                        df.is_alive & (df.sex == 'F') & df.age_years.between(15, 49), 'co_contraception'
-                    ].value_counts().sort_index().to_dict(),
+                    data=df.loc[women1549, 'co_contraception'].value_counts().sort_index().to_dict(),
                     description='Counts of women on each type of contraceptive at a point in time.')
 
         # Log summary of usage of contraceptives (with age-breakdown)
         logger.info(key='contraception_use_summary_by_age',
                     data=flatten_multi_index_series_into_dict_for_logging(
-                        df.loc[
-                            df.is_alive & (df.sex == 'F') & df.age_years.between(15, 49)
-                            ].groupby(by=['co_contraception', 'age_range']).size().sort_index()
+                        df.loc[women1549].groupby(by=['co_contraception', 'age_range']).size().sort_index()
                     ),
                     description='Counts of women, by age-range, on each type of contraceptive at a point in time.')
 
@@ -1196,16 +945,13 @@ class HSI_Contraception_FamilyPlanningAppt(HSI_Event, IndividualScopeEventMixin)
     def __init__(self, module, person_id, new_contraceptive):
         super().__init__(module, person_id=person_id)
 
-        _facility_level = '2' if new_contraceptive in ('implant', 'female_sterilization') else '1a'
-
         self.new_contraceptive = new_contraceptive
         self._number_of_times_run = 0
 
         self.TREATMENT_ID = "Contraception_Routine"
-        self.ACCEPTED_FACILITY_LEVEL = _facility_level
-        current_method = self.sim.population.props.loc[person_id].co_contraception
-        self.EXPECTED_APPT_FOOTPRINT = self._get_appt_footprint(current_method)
-
+        self.ACCEPTED_FACILITY_LEVEL = '2' if new_contraceptive in ('implant', 'female_sterilization') else '1a'
+        self.EXPECTED_APPT_FOOTPRINT = self._get_appt_footprint(
+            self.sim.population.props.at[person_id, 'co_contraception'])
 
     def _get_appt_footprint(self, current_method: str):
         """Return the appointment footprint based on contraception method and whether the HSI has been rescheduled."""
@@ -1221,14 +967,9 @@ class HSI_Contraception_FamilyPlanningAppt(HSI_Event, IndividualScopeEventMixin)
             return self.make_appt_footprint({'FamPlan': 1})
         elif self.new_contraceptive in ['male_condom', 'other_modern', 'pill']:
             return self.make_appt_footprint({'PharmDispensing': 1})
-        else:
-            warnings.warn(
-                "Assumed empty footprint for Contraception Routine appt because couldn't find actual case.",
-                stacklevel=3,
-            )
-            return self.make_appt_footprint({})
-            warnings.warn(UserWarning("Assumed empty footprint for Contraception Routine appt because couldn't find"
-                                      "actual case."))
+        warnings.warn("Assumed empty footprint for Contraception Routine appt because couldn't find actual case.",
+                      stacklevel=3)
+        return self.make_appt_footprint({})
 
     def apply(self, person_id, squeeze_factor):
         """If the relevant consumable is available, do change in contraception and log it"""
@@ -1243,33 +984,19 @@ class HSI_Contraception_FamilyPlanningAppt(HSI_Event, IndividualScopeEventMixin)
         df.at[person_id, "co_date_of_last_fp_appt"] = self.sim.date
 
         # Measure weight, height and BP even if contraception not administrated
-        self.add_equipment({
-            'Weighing scale', 'Height Pole (Stadiometer)', 'Blood pressure machine'
-        })
+        self.add_equipment({'Weighing scale', 'Height Pole (Stadiometer)', 'Blood pressure machine'})
 
         # Determine essential and optional items
         items_essential = self.module.cons_codes[self.new_contraceptive]
-        items_optional = {}
         # Record use of consumables and default the person to "not_using" if the consumable is not available.
         # If initiating use of a modern contraceptive method except condoms (after not using any or using non-modern
         # contraceptive or using condoms), "co_initiation" items are used along with the method consumables.
-        if (
+        items_optional = self.module.cons_codes["co_initiation"] if (
             (current_method not in self.module.contraceptives_initiated_with_additional_items)
             and (self.new_contraceptive in self.module.contraceptives_initiated_with_additional_items)
-        ):
-            items_optional = self.module.cons_codes["co_initiation"]
-            cons_available = self.get_consumables(
-                item_codes=items_essential,
-                optional_item_codes=items_optional,
-                return_individual_results=True
-            )
-        else:
-            cons_available = self.get_consumables(
-                item_codes=items_essential,
-                return_individual_results=True
-            )
-
-        items_all = {**items_essential, **items_optional}
+        ) else {}
+        cons_available = self.get_consumables(
+            item_codes=items_essential, optional_item_codes=items_optional, return_individual_results=True)
 
         # Determine whether the contraception is administrated (ie all essential items are available),
         # if so do log the availability of all items and update used equipment if any, if not set the contraception to
@@ -1283,13 +1010,12 @@ class HSI_Contraception_FamilyPlanningAppt(HSI_Event, IndividualScopeEventMixin)
                 # logging of consumables in the `HealthSystem` module, it is done here too as the file generated by the
                 # `HealthSystem` module is extremely large and not usable for the very long runs that are needed for the
                 # analyses using the `Contraception` module.
-                items_available = {k: v for k, v in items_all.items() if cons_available[k]}
-                items_not_available = {k: v for k, v in items_all.items() if not cons_available[k]}
+                items_all = {**items_essential, **items_optional}
                 logger.debug(key='Contraception_consumables',
                              data={
                                  'TREATMENT_ID': (self.TREATMENT_ID if self.TREATMENT_ID is not None else ""),
-                                 'Item_Available': str(items_available),
-                                 'Item_NotAvailable': str(items_not_available),
+                                 'Item_Available': str({k: v for k, v in items_all.items() if cons_available[k]}),
+                                 'Item_NotAvailable': str({k: v for k, v in items_all.items() if not cons_available[k]}),
                              },
                              # NB. Casting the data to strings because logger complains with dict of varying sizes/keys
                              description="Record of each contraception consumable item if the contraceptive is "
@@ -1300,26 +1026,18 @@ class HSI_Contraception_FamilyPlanningAppt(HSI_Event, IndividualScopeEventMixin)
 
             # Add used equipment
             if _new_contraceptive == 'female_sterilization':
-                self.add_equipment({
-                    'Cusco’s/ bivalved Speculum (small, medium, large)', 'Lamp, Anglepoise'
-                })
+                self.add_equipment({'Cusco’s/ bivalved Speculum (small, medium, large)', 'Lamp, Anglepoise'})
                 self.add_equipment(self.healthcare_system.equipment.from_pkg_names('Minor Surgery'))
             elif _new_contraceptive == 'IUD':
-                self.add_equipment({
-                    'Cusco’s/ bivalved Speculum (small, medium, large)', 'Sponge Holding Forceps'
-                })
+                self.add_equipment({'Cusco’s/ bivalved Speculum (small, medium, large)', 'Sponge Holding Forceps'})
 
         else:
             _new_contraceptive = "not_using"
 
         if current_method != _new_contraceptive:
-            # Do the change:
+            # Do the change (N.B. If the current method is the same as the new method, there is no logging.)
             self.module.do_and_log_individual_contraception_change(
-                woman_id=self.target,
-                old=current_method,
-                new=_new_contraceptive
-            )
-            # (N.B. If the current method is the same as the new method, there is no logging.)
+                woman_id=self.target, old=current_method, new=_new_contraceptive)
 
         # If the intended change was not possible due to non-available consumable, reschedule the appointment
         if (not co_administrated) and (
@@ -1334,23 +1052,18 @@ class HSI_Contraception_FamilyPlanningAppt(HSI_Event, IndividualScopeEventMixin)
 
     def reschedule(self):
         """Schedule for this same HSI_Event to occur tomorrow."""
-        self.module.sim.modules['HealthSystem'].schedule_hsi_event(hsi_event=self,
-                                                                   topen=self.sim.date + pd.DateOffset(days=1),
-                                                                   tclose=None,
-                                                                   priority=1)
+        self.module.sim.modules['HealthSystem'].schedule_hsi_event(
+            hsi_event=self, topen=self.sim.date + pd.DateOffset(days=1), tclose=None, priority=1)
 
     def never_ran(self):
         """If this HSI never ran, the person defaults to "not_using" a contraceptive."""
-        person = self.sim.population.props.loc[self.target]
+        person = get_person_properties(self.sim.population.props, self.target, ['co_contraception', 'is_alive'])
 
         if not person.is_alive:
             return
 
         self.module.do_and_log_individual_contraception_change(
-            woman_id=self.target,
-            old=person.co_contraception,  # Current Method
-            new="not_using"
-        )
+            woman_id=self.target, old=person.co_contraception, new="not_using")  # (old is the current method)
 
 
 class StartInterventions(Event, PopulationScopeEventMixin):
@@ -1405,32 +1118,28 @@ class SimplifiedPregnancyAndLabour(Module):
                                          )
     }
 
+    _default_properties = {'la_currently_in_labour': False, 'la_has_had_hysterectomy': False,
+                           'la_is_postpartum': False, 'ps_ectopic_pregnancy': np.nan}
+
     def __init__(self, *args):
         super().__init__(name='Labour')
 
     def read_parameters(self, resourcefilepath: Optional[Path] = None):
-        parameter_dataframe = read_csv_files(resourcefilepath /
-                                            'contraception' /
-                                            'ResourceFile_Contraception',
-                                            files='simplified_labour_parameters')
-        self.load_parameters_from_dataframe(parameter_dataframe)
+        self.load_parameters_from_dataframe(read_csv_files(
+            resourcefilepath / 'contraception' / 'ResourceFile_Contraception', files='simplified_labour_parameters'))
 
     def initialise_population(self, population):
         df = population.props
-        df.loc[df.is_alive, 'la_currently_in_labour'] = False
-        df.loc[df.is_alive, 'la_has_had_hysterectomy'] = False
-        df.loc[df.is_alive, 'la_is_postpartum'] = False
-        df.loc[df.is_alive, 'ps_ectopic_pregnancy'] = np.nan
+        for _property, _value in self._default_properties.items():
+            df.loc[df.is_alive, _property] = _value
 
     def initialise_simulation(self, *args):
         pass
 
     def on_birth(self, mother_id, child_id):
         df = self.sim.population.props
-        df.at[child_id, 'la_currently_in_labour'] = False
-        df.at[child_id, 'la_has_had_hysterectomy'] = False
-        df.at[child_id, 'la_is_postpartum'] = False
-        df.at[child_id, 'ps_ectopic_pregnancy'] = np.nan
+        for _property, _value in self._default_properties.items():
+            df.at[child_id, _property] = _value
 
     def set_date_of_labour(self, person_id):
         """This is a drop-in replacement for the method in Labour that triggers the processes that determine the outcome
@@ -1487,13 +1196,9 @@ def get_medium_variant_asfr_from_wpp_resourcefile(dat: pd.DataFrame, months_expo
     # Convert the rates for asfr (rate of live-birth per year) to a rate per the frequency of this event repeating
     dat['asfr_per_period'] = convert_annual_prob_to_monthly_prob(dat['asfr'], num_months=months_exposure)
 
-    asfr = dict()  # format is {year: {age-range: asfr}}
-    for year in years:
-        asfr[year] = dat.loc[
-            (year >= dat['Period-Start']) & (year <= dat['Period-End'])
-            ].set_index('Age_Grp')['asfr_per_period'].to_dict()
-
-    return asfr
+    # format is {year: {age-range: asfr}}
+    return {year: dat.loc[(year >= dat['Period-Start']) & (year <= dat['Period-End'])].set_index('Age_Grp')[
+        'asfr_per_period'].to_dict() for year in years}
 
 
 def convert_annual_prob_to_monthly_prob(p_annual, num_months=1):

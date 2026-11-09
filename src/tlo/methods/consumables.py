@@ -246,7 +246,8 @@ class Consumables:
 
         # Convert to dict-of-sets to enable checking of item_code availability.
         self._is_available = defaultdict(set)
-        for _fac_id, _item in items_available_this_month.to_list():
+        for _fac_id, _item in zip(items_available_this_month.get_level_values(0).to_numpy().tolist(),
+                                  items_available_this_month.get_level_values(1).to_numpy().tolist()):
             self._is_available[_fac_id].add(_item)
 
         # Update the default return value (based on the average probability of availability of items at the facility)

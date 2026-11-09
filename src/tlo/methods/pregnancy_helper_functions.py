@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from tlo import logging
+from tlo.util import get_person_properties
 
 
 def generate_mnh_outcome_counter():
@@ -65,6 +66,15 @@ def generate_mnh_outcome_counter():
 
     return {'counter': mnh_outcome_counter,
             'outcomes': outcome_list}
+
+def info_dict_to_dataframe(info: dict, keys) -> pd.DataFrame:
+    """Equivalent to the columns `keys` (those of them that exist) of ``pd.DataFrame.from_dict(info, orient='index')``
+    for a dict-of-dicts `info` (e.g. the mni), but much faster when the inner dicts have many other keys. Reindexing to
+    the keys of the (non-empty) inner dicts gives the same rows and dtypes as for a dataframe made from all of `info`."""
+    return pd.DataFrame.from_dict(
+        {k: {key: v[key] for key in keys if key in v} for k, v in info.items()}, orient='index'
+    ).reindex([k for k, v in info.items() if v])
+
 
 def get_list_of_items(self, item_list):
     """
@@ -358,7 +368,10 @@ def check_for_risk_of_death_from_cause_maternal(self, individual_id, timing):
 
     causes = list()
 
-    mother = df.loc[individual_id]
+    mother = get_person_properties(
+        df, individual_id, ['la_antepartum_haem', 'la_postpartum_haem', 'la_sepsis', 'la_sepsis_pp',
+            'la_uterine_rupture', 'pn_htn_disorders', 'pn_postpartum_haem_secondary', 'pn_sepsis_late_postpartum',
+            'ps_antepartum_haemorrhage', 'ps_chorioamnionitis', 'ps_htn_disorders'])
 
     # Cycle through mothers properties to ascertain what she is at risk of death from and store in a list
     if (mother.ps_htn_disorders == 'severe_pre_eclamp' and mni[individual_id]['new_onset_spe'] and
@@ -423,15 +436,17 @@ def check_for_risk_of_death_from_cause_maternal(self, individual_id, timing):
                     cause = 'intrapartum_sepsis'
 
                 if cause == 'secondary_postpartum_haemorrhage':
-                    risk = {cause: self.la_linear_models['postpartum_haemorrhage_death'].predict(
-                        df.loc[[individual_id]],
+                    lm = self.la_linear_models['postpartum_haemorrhage_death']
+                    risk = {cause: lm.predict(
+                        df[lm.columns_used(df)].loc[[individual_id]],
                         received_blood_transfusion=mni[individual_id]['received_blood_transfusion'],
                     )[individual_id]}
                     apply_effect_of_anaemia(cause)
 
                 else:
-                    risk = {cause: self.la_linear_models[f'{cause}_death'].predict(
-                        df.loc[[individual_id]],
+                    lm = self.la_linear_models[f'{cause}_death']
+                    risk = {cause: lm.predict(
+                        df[lm.columns_used(df)].loc[[individual_id]],
                         received_blood_transfusion=mni[individual_id]['received_blood_transfusion'],
                         mode_of_delivery=mni[individual_id]['mode_of_delivery'],
                         chorio_in_preg=mni[individual_id]['chorio_in_preg'])[individual_id]}
@@ -468,7 +483,10 @@ def check_for_risk_of_death_from_cause_neonatal(self, individual_id):
 
     causes = list()
 
-    child = df.loc[individual_id]
+    child = get_person_properties(
+        df, individual_id, ['nb_early_onset_neonatal_sepsis', 'nb_early_preterm', 'nb_encephalopathy',
+            'nb_late_preterm', 'nb_not_breathing_at_birth', 'nb_preterm_respiratory_distress',
+            'pn_sepsis_early_neonatal', 'pn_sepsis_late_neonatal'])
 
     # Cycle through Newborns properties to ascertain what she is at risk of death from and store in a list
     if child.nb_early_onset_neonatal_sepsis or child.pn_sepsis_early_neonatal:
@@ -511,8 +529,8 @@ def check_for_risk_of_death_from_cause_neonatal(self, individual_id):
         risks = dict()
         for cause in causes:
             if f'{cause}_death' in self.nb_linear_models.keys():
-                risk = {cause: self.nb_linear_models[f'{cause}_death'].predict(
-                    df.loc[[individual_id]])[individual_id]}
+                lm = self.nb_linear_models[f'{cause}_death']
+                risk = {cause: lm.predict(df[lm.columns_used(df)].loc[[individual_id]])[individual_id]}
             else:
                 risk = {cause: params[f'cfr_{cause}']}
 

@@ -741,9 +741,11 @@ def flatten_multi_index_series_into_dict_for_logging(ser: pd.Series) -> dict:
 
     names_of_multi_index = ser.index.names
     _df = ser.reset_index()
-    flat_index = list()
-    for _, row in _df.iterrows():
-        flat_index.append('|'.join([f"{col}={row[col]}" for col in names_of_multi_index]))
+    # (The rows of `_df.values` hold the same values as the rows given by `_df.iterrows()`, but are much faster to get)
+    values = _df.values
+    assert values.dtype.kind not in 'mM'  # (for which `iterrows` would give values of a different type)
+    positions = [_df.columns.get_loc(col) for col in names_of_multi_index]
+    flat_index = ['|'.join([f"{col}={row[j]}" for col, j in zip(names_of_multi_index, positions)]) for row in values]
     return dict(zip(flat_index, ser.values))
 
 

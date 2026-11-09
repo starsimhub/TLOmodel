@@ -10,7 +10,6 @@ if they have any stunting they are provided with an intervention - `HSI_Stunting
 """
 from __future__ import annotations
 
-from collections import namedtuple
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -24,7 +23,7 @@ from tlo.lm import LinearModel, LinearModelType, Predictor
 from tlo.methods import Metadata
 from tlo.methods.hsi_event import HSI_Event
 from tlo.methods.hsi_generic_first_appts import GenericFirstAppointmentsMixin
-from tlo.util import read_csv_files
+from tlo.util import read_csv_files, get_person_properties
 
 if TYPE_CHECKING:
     from tlo.methods.hsi_generic_first_appts import HSIEventScheduler
@@ -32,6 +31,32 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+# The age-groups (in months) used for the initial prevalence of stunting
+_AGEGPS_MONTHS = [(0, 5), (6, 11), (12, 23), (24, 35), (36, 47), (48, 59)]
+
+
+def _size_for_gestational_age_predictors(p, prefix):
+    """Predictors for being born small for gestational age and/or preterm, with the effects given by the parameters
+    `{prefix}_stunting_SGA_and_term`, `{prefix}_stunting_SGA_and_preterm` and `{prefix}_stunting_preterm_and_AGA`."""
+    sga = '(nb_size_for_gestational_age == "small_for_gestational_age")'
+    preterm = '((nb_late_preterm == True) | (nb_early_preterm == True))'
+    return (
+        Predictor().when(f'{sga} & (nb_late_preterm == False) & (nb_early_preterm == False)',
+                         p[f'{prefix}_stunting_SGA_and_term']),
+        Predictor().when(f'{sga} & {preterm}', p[f'{prefix}_stunting_SGA_and_preterm']),
+        Predictor().when(f'(nb_size_for_gestational_age == "average_for_gestational_age") & {preterm}',
+                         p[f'{prefix}_stunting_preterm_and_AGA']),
+    )
+
+
+def _age_group_predictor(rates, max_age, value_above_max_age):
+    """Predictor for the rate by age-group (<0.5, 0.5-1, 1-2, 2-3, 3-4, 4-5 years) given in `rates`."""
+    predictor = Predictor(conditions_are_exhaustive=True, conditions_are_mutually_exclusive=True).when(
+        "age_exact_years < 0.5", rates[0])
+    for i, (lo, hi) in enumerate([(0.5, 1), (1, 2), (2, 3), (3, 4), (4, 5)], start=1):
+        predictor.when(f"{lo} <= age_exact_years < {hi}", rates[i])
+    return predictor.when(f"age_exact_years >= {max_age}", value_above_max_age)
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -54,18 +79,10 @@ class Stunting(Module, GenericFirstAppointmentsMixin):
 
     PARAMETERS = {
         # Prevalence of stunting by age group at initiation
-        'prev_HAZ_distribution_age_0_5mo': Parameter(
-            Types.LIST, 'Distribution of HAZ among less than 6 months of age in 2015 (mean, standard deviation)'),
-        'prev_HAZ_distribution_age_6_11mo': Parameter(
-            Types.LIST, 'Distribution of HAZ among 6 months and 1 year of age in 2015 (mean, standard deviation)'),
-        'prev_HAZ_distribution_age_12_23mo': Parameter(
-            Types.LIST, 'Distribution of HAZ among 1 year olds in 2015 (mean, standard deviation)'),
-        'prev_HAZ_distribution_age_24_35mo': Parameter(
-            Types.LIST, 'Distribution of HAZ among 2 year olds in 2015 (mean, standard deviation)'),
-        'prev_HAZ_distribution_age_36_47mo': Parameter(
-            Types.LIST, 'Distribution of HAZ among 3 year olds in 2015 (mean, standard deviation)'),
-        'prev_HAZ_distribution_age_48_59mo': Parameter(
-            Types.LIST, 'Distribution of HAZ among 4 year olds  in 2015 (mean, standard deviation)'),
+        **{f'prev_HAZ_distribution_age_{lo}_{hi}mo': Parameter(
+            Types.LIST, f'Distribution of HAZ among {desc} in 2015 (mean, standard deviation)')
+           for (lo, hi), desc in zip(_AGEGPS_MONTHS, ['less than 6 months of age', '6 months and 1 year of age',
+                                                      '1 year olds', '2 year olds', '3 year olds', '4 year olds '])},
 
         # Risk factors for stunting prevalence at initiation
         'or_stunting_male': Parameter(
@@ -183,76 +200,39 @@ class Stunting(Module, GenericFirstAppointmentsMixin):
         # Set default for property
         df.loc[df.is_alive, 'un_HAZ_category'] = 'HAZ>=-2'
 
-        def get_probs_stunting(_agegp):
-            """For the a given HAZ distribution (specified in the parameters by age-group), find the odds of
-            a value <-2 (= 'stunted') and the odds of a value <-3 given a value <-2 (= 'severely stunted')."""
+        def make_linear_model_stunting(intercept=1.0):
+            return LinearModel(
+                LinearModelType.LOGISTIC,
+                intercept,
+                Predictor('sex').when('M', p['or_stunting_male']),
+                Predictor('li_wealth').when(2, p['or_stunting_hhwealth_Q2'])
+                                      .when(3, p['or_stunting_hhwealth_Q3'])
+                                      .when(4, p['or_stunting_hhwealth_Q4'])
+                                      .when(5, p['or_stunting_hhwealth_Q5']),
+                *_size_for_gestational_age_predictors(p, 'or'),
+            )
 
-            mean, stdev = p[f'prev_HAZ_distribution_age_{_agegp[0]}_{_agegp[1]}mo']
+        for lo, hi in _AGEGPS_MONTHS:
+            # For the HAZ distribution of this age-group, find the probability of a value < threshold (= 'stunted')
+            # and the probability of a value < severe threshold given a value < threshold (= 'severely stunted').
+            mean, stdev = p[f'prev_HAZ_distribution_age_{lo}_{hi}mo']
             haz_distribution = norm(loc=mean, scale=stdev)
+            prob_stunting = haz_distribution.cdf(p['haz_threshold_stunted'])
+            prob_severe_given_stunting = (haz_distribution.cdf(p['haz_threshold_severe_stunted']) /
+                                          haz_distribution.cdf(p['haz_threshold_stunted']))
 
-            # Compute proportion "stunted" (HAZ < threshold)
-            p_stunted = haz_distribution.cdf(p['haz_threshold_stunted'])
+            mask = df.is_alive & (df.age_exact_years >= lo / 12.0) & (df.age_exact_years < (1 + hi) / 12.0)
 
-            # Compute proportion "severely stunted" given "stunted"
-            # (HAZ < severe threshold given HAZ < stunted threshold)
-            p_severely_stunted_given_stunted = (haz_distribution.cdf(p['haz_threshold_severe_stunted']) /
-                                                haz_distribution.cdf(p['haz_threshold_stunted']))
-
-            # Return results needed as named tuple:
-            result = namedtuple('probs', ['prob_stunting', 'prob_severe_given_stunting'])
-            return result(
-                p_stunted,
-                p_severely_stunted_given_stunted
-            )
-
-        def make_scaled_linear_model_stunting(target_prob, mask):
-            def make_linear_model_stunting(intercept=1.0):
-                return LinearModel(
-                    LinearModelType.LOGISTIC,
-                    intercept,
-                    Predictor('sex').when('M', p['or_stunting_male']),
-                    Predictor('li_wealth').when(2, p['or_stunting_hhwealth_Q2'])
-                                          .when(3, p['or_stunting_hhwealth_Q3'])
-                                          .when(4, p['or_stunting_hhwealth_Q4'])
-                                          .when(5, p['or_stunting_hhwealth_Q5']),
-                    Predictor().when('(nb_size_for_gestational_age == "small_for_gestational_age") '
-                                     '& (nb_late_preterm == False) & (nb_early_preterm == False)',
-                                     p['or_stunting_SGA_and_term']),
-                    Predictor().when('(nb_size_for_gestational_age == "small_for_gestational_age") '
-                                     '& ((nb_late_preterm == True) | (nb_early_preterm == True))',
-                                     p['or_stunting_SGA_and_preterm']),
-                    Predictor().when('(nb_size_for_gestational_age == "average_for_gestational_age") '
-                                     '& ((nb_late_preterm == True) | (nb_early_preterm == True))',
-                                     p['or_stunting_preterm_and_AGA'])
-                )
-
-            unscaled_lm = make_linear_model_stunting()
-
-            actual_prob = unscaled_lm.predict(df.loc[mask]).mean()
+            # Scale the linear model so that the mean probability of stunting matches the target
+            actual_prob = make_linear_model_stunting().predict(df.loc[mask]).mean()
             actual_odds = actual_prob / (1.0 - actual_prob)
-            target_odds = target_prob / (1.0 - target_prob)
-
-            return make_linear_model_stunting(
+            target_odds = prob_stunting / (1.0 - prob_stunting)
+            stunted = make_linear_model_stunting(
                 intercept=target_odds / actual_odds if not np.isnan(actual_prob) else target_odds
-            )
-
-        for agegp in [(0, 5), (6, 11), (12, 23), (24, 35), (36, 47), (48, 59)]:  # in months
-            p_stunting = get_probs_stunting(agegp)
-
-            low_bound_age_in_years = agegp[0] / 12.0
-            high_bound_age_in_years = (1 + agegp[1]) / 12.0
-
-            mask = (
-                df.is_alive
-                & (df.age_exact_years >= low_bound_age_in_years)
-                & (df.age_exact_years < high_bound_age_in_years)
-            )
-
-            stunted = make_scaled_linear_model_stunting(target_prob=p_stunting.prob_stunting, mask=mask).predict(
-                df.loc[mask], self.rng, squeeze_single_row_output=False)
+            ).predict(df.loc[mask], self.rng, squeeze_single_row_output=False)
 
             severely_stunted_idx = stunted.loc[
-                stunted & (self.rng.random_sample(len(stunted)) < p_stunting.prob_severe_given_stunting)].index
+                stunted & (self.rng.random_sample(len(stunted)) < prob_severe_given_stunting)].index
             stunted_but_not_severe_idx = stunted[stunted].index.difference(severely_stunted_idx)
 
             df.loc[stunted_but_not_severe_idx, "un_HAZ_category"] = '-3<=HAZ<-2'
@@ -279,21 +259,18 @@ class Stunting(Module, GenericFirstAppointmentsMixin):
     def look_up_consumable_item_codes(self):
         """Look up the item codes that used in the HSI in the module"""
         get_item_codes = self.sim.modules['HealthSystem'].get_item_code_from_item_name
-
-        self.cons_item_codes = dict()
-        self.cons_item_codes['supplementary_feeding'] = get_item_codes('Supplementary spread, sachet 92g/CAR-150')
-        self.cons_item_codes['education_for_supplementary_feeding'] = get_item_codes(
-            'Complementary feeding--education only drugs/supplies to service a client')
+        self.cons_item_codes = {
+            'supplementary_feeding': get_item_codes('Supplementary spread, sachet 92g/CAR-150'),
+            'education_for_supplementary_feeding': get_item_codes(
+                'Complementary feeding--education only drugs/supplies to service a client')}
 
     def do_onset(self, idx: pd.Index):
         """Represent the onset of stunting for the person_id given in `idx`"""
-        df = self.sim.population.props
-        df.loc[idx, 'un_HAZ_category'] = '-3<=HAZ<-2'
+        self.sim.population.props.loc[idx, 'un_HAZ_category'] = '-3<=HAZ<-2'
 
     def do_progression(self, idx: pd.Index):
         """Represent the progression to severe stunting for the person_id given in `idx`"""
-        df = self.sim.population.props
-        df.loc[idx, 'un_HAZ_category'] = 'HAZ<-3'
+        self.sim.population.props.loc[idx, 'un_HAZ_category'] = 'HAZ<-3'
 
     def do_recovery(self, idx: Union[list, pd.Index]):
         """Represent the recovery from stunting for the person_id given in `idx`. Recovery causes the person to move
@@ -319,28 +296,18 @@ class Stunting(Module, GenericFirstAppointmentsMixin):
     ) -> None:
         # This is called by the a generic HSI event for every child aged less than 5
         # years. It assesses stunting and schedules an HSI as needed.
-        is_stunted = individual_properties["un_HAZ_category"] in (
-            "HAZ<-3",
-            "-3<=HAZ<-2",
-        )
-        p_stunting_diagnosed = self.parameters[
-            "prob_stunting_diagnosed_at_generic_appt"
-        ]
+        is_stunted = individual_properties["un_HAZ_category"] in ("HAZ<-3", "-3<=HAZ<-2")
 
         # Schedule the HSI for provision of treatment based on the probability of
         # stunting diagnosis, provided the necessary symptoms are there.
-        if individual_properties["age_years"] <= self.parameters["max_age_for_stunting_years"] and is_stunted:
-            # Schedule the HSI for provision of treatment based on the probability of
-            # stunting diagnosis
-            if p_stunting_diagnosed > self.rng.random_sample():
-                event = HSI_Stunting_ComplementaryFeeding(
-                    module=self, person_id=person_id
-                )
-                schedule_hsi_event(
-                    event,
-                    priority=2,  # <-- lower priority that for wasting and most other HSI
-                    topen=self.sim.date,
-                )
+        if (individual_properties["age_years"] <= self.parameters["max_age_for_stunting_years"] and is_stunted
+                and self.parameters["prob_stunting_diagnosed_at_generic_appt"] > self.rng.random_sample()):
+            schedule_hsi_event(
+                HSI_Stunting_ComplementaryFeeding(module=self, person_id=person_id),
+                priority=2,  # <-- lower priority that for wasting and most other HSI
+                topen=self.sim.date,
+            )
+
 
 class Models:
     def __init__(self, module):
@@ -356,23 +323,7 @@ class Models:
         p = self.p
 
         return LinearModel.multiplicative(
-            Predictor(
-                conditions_are_exhaustive=True, conditions_are_mutually_exclusive=True
-            ).when(
-                "age_exact_years < 0.5", p["base_inc_rate_stunting_by_agegp"][0]
-            ).when(
-                "0.5 <= age_exact_years < 1", p["base_inc_rate_stunting_by_agegp"][1]
-            ).when(
-                "1 <= age_exact_years < 2", p["base_inc_rate_stunting_by_agegp"][2]
-            ).when(
-                "2 <= age_exact_years < 3", p["base_inc_rate_stunting_by_agegp"][3]
-            ).when(
-                "3 <= age_exact_years < 4", p["base_inc_rate_stunting_by_agegp"][4]
-            ).when(
-                "4 <= age_exact_years < 5", p["base_inc_rate_stunting_by_agegp"][5]
-            ).when(
-                f"age_exact_years >= {p['max_age_for_stunting_years']}", 0.0
-            ),
+            _age_group_predictor(p["base_inc_rate_stunting_by_agegp"], p['max_age_for_stunting_years'], 0.0),
             Predictor('li_wealth',
                       conditions_are_mutually_exclusive=True).when(1, 1.0)
                                                              .otherwise(p['rr_stunting_wealth_level']),
@@ -381,15 +332,7 @@ class Models:
                       conditions_are_exhaustive=True,
                       conditions_are_mutually_exclusive=True).when(True, p['rr_stunting_prior_wasting'])
                                                              .when(False, 1.0),
-            Predictor().when('(nb_size_for_gestational_age == "small_for_gestational_age") '
-                             '& (nb_late_preterm == False) & (nb_early_preterm == False)',
-                             p['rr_stunting_SGA_and_term']),
-            Predictor().when('(nb_size_for_gestational_age == "small_for_gestational_age") '
-                             '& ((nb_late_preterm == True) | (nb_early_preterm == True))',
-                             p['rr_stunting_SGA_and_preterm']),
-            Predictor().when('(nb_size_for_gestational_age == "average_for_gestational_age") '
-                             '& ((nb_late_preterm == True) | (nb_early_preterm == True))',
-                             p['rr_stunting_preterm_and_AGA']),
+            *_size_for_gestational_age_predictors(p, 'rr'),
             Predictor().when('(hv_inf == True) & (hv_art == "not")', p['rr_stunting_untreated_HIV']),
             Predictor().when('((nb_breastfeeding_status == "non_exclusive") | '
                              '(nb_breastfeeding_status == "none")) & (age_exact_years < 0.5)',
@@ -406,34 +349,7 @@ class Models:
         p = self.p
 
         return LinearModel.multiplicative(
-            Predictor(
-                conditions_are_exhaustive=True, conditions_are_mutually_exclusive=True
-            ).when(
-                'age_exact_years < 0.5', p['r_progression_severe_stunting_by_agegp'][0]
-            )
-            .when(
-                '0.5 <= age_exact_years < 1.0',
-                p['r_progression_severe_stunting_by_agegp'][1]
-            )
-            .when(
-                '1.0 <= age_exact_years < 2.0',
-                p['r_progression_severe_stunting_by_agegp'][2]
-            )
-            .when(
-                '2.0 <= age_exact_years < 3.0',
-                p['r_progression_severe_stunting_by_agegp'][3]
-            )
-            .when(
-                '3.0 <= age_exact_years < 4.0',
-                p['r_progression_severe_stunting_by_agegp'][4]
-            )
-            .when(
-                '4.0 <= age_exact_years < 5.0',
-                p['r_progression_severe_stunting_by_agegp'][5]
-            )
-            .when(
-                f'age_exact_years >= {p["max_age_for_stunting_years"]}', 1.0
-            ),
+            _age_group_predictor(p['r_progression_severe_stunting_by_agegp'], p["max_age_for_stunting_years"], 1.0),
             Predictor('un_ever_wasted',
                       conditions_are_exhaustive=True,
                       conditions_are_mutually_exclusive=True
@@ -449,12 +365,7 @@ class Models:
         p = self.p
 
         mean_years = p['mean_years_to_1stdev_natural_improvement_in_stunting']
-        prob_recovery_per_year = 1.0 - np.exp(-1.0 / mean_years)
-
-        return LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            intercept=prob_recovery_per_year
-        )
+        return LinearModel(LinearModelType.MULTIPLICATIVE, intercept=1.0 - np.exp(-1.0 / mean_years))
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -478,39 +389,28 @@ class StuntingPollingEvent(RegularEvent, PopulationScopeEventMixin):
         models = self.module.models
         days_until_next_polling_event = (self.sim.date + self.frequency - self.sim.date) / np.timedelta64(1, 'D')
 
+        def under_max_age():
+            return df.is_alive & (df.age_exact_years < self.module.parameters['max_age_for_stunting_years'])
+
         # Onset of Stunting
-        eligible_for_stunting = (df.is_alive &
-                                 (df.age_exact_years < self.module.parameters['max_age_for_stunting_years']) &
-                                 (df.un_HAZ_category == 'HAZ>=-2'))
-        idx_will_be_stunted = self.apply_model(
-            model=models.lm_prob_becomes_stunted,
-            mask=eligible_for_stunting,
-            days_exposed_to_risk=days_until_next_polling_event
-        )
+        idx_will_be_stunted = self.apply_model(models.lm_prob_becomes_stunted,
+                                               under_max_age() & (df.un_HAZ_category == 'HAZ>=-2'),
+                                               days_until_next_polling_event)
         self.module.do_onset(idx_will_be_stunted)
 
         # Recovery from Stunting
-        eligible_for_recovery = (df.is_alive &
-                                 (df.age_exact_years < self.module.parameters['max_age_for_stunting_years']) &
-                                 (df.un_HAZ_category != 'HAZ>=-2') &
-                                 ~df.index.isin(idx_will_be_stunted))
         idx_will_recover = self.apply_model(
-            model=models.lm_prob_natural_recovery,
-            mask=eligible_for_recovery,
-            days_exposed_to_risk=days_until_next_polling_event
-        )
+            models.lm_prob_natural_recovery,
+            under_max_age() & (df.un_HAZ_category != 'HAZ>=-2') & ~df.index.isin(idx_will_be_stunted),
+            days_until_next_polling_event)
         self.module.do_recovery(idx_will_recover)
 
         # Progression to Severe Stunting
-        eligible_for_progression = (df.is_alive &
-                                    (df.age_exact_years < self.module.parameters['max_age_for_stunting_years']) &
-                                    (df.un_HAZ_category == '-3<=HAZ<-2') & ~df.index.isin(idx_will_be_stunted)
-                                    & ~df.index.isin(idx_will_recover))
         idx_will_progress = self.apply_model(
-            model=models.lm_prob_progression_to_severe_stunting,
-            mask=eligible_for_progression,
-            days_exposed_to_risk=days_until_next_polling_event
-        )
+            models.lm_prob_progression_to_severe_stunting,
+            under_max_age() & (df.un_HAZ_category == '-3<=HAZ<-2') & ~df.index.isin(idx_will_be_stunted)
+            & ~df.index.isin(idx_will_recover),
+            days_until_next_polling_event)
         self.module.do_progression(idx_will_progress)
 
     def apply_model(self, model, mask, days_exposed_to_risk):
@@ -525,7 +425,7 @@ class StuntingPollingEvent(RegularEvent, PopulationScopeEventMixin):
         df = self.sim.population.props
         rng = self.module.rng
 
-        annual_prob = model.predict(df.loc[mask]).clip(upper=1.0)
+        annual_prob = model.predict(df[model.columns_used(df)].loc[mask]).clip(upper=1.0)
         cum_prob_over_days_exposed = 1.0 - (1.0 - annual_prob) ** (days_exposed_to_risk / DAYS_IN_YEAR)
 
         assert pd.notnull(cum_prob_over_days_exposed).all()
@@ -551,15 +451,11 @@ class StuntingLoggingEvent(RegularEvent, PopulationScopeEventMixin):
         max_age = int(self.module.parameters['max_age_for_stunting_years'])
         subset = df.loc[df.is_alive & (df.age_years < max_age)].copy()
         subset["age_years"] = pd.Categorical(subset["age_years"], categories=range(max_age))
-        d_to_log = subset.groupby(
-            by=['age_years', 'un_HAZ_category']).size().sort_index().to_dict()
-
-        def convert_keys_to_string(d):
-            return {str(k): v for k, v in d.items()}
+        d_to_log = subset.groupby(by=['age_years', 'un_HAZ_category']).size().sort_index().to_dict()
 
         logger.info(
             key='prevalence',
-            data=convert_keys_to_string(d_to_log),
+            data={str(k): v for k, v in d_to_log.items()},
             description='Current number of children in each stunting category by single year of age.'
         )
 
@@ -581,7 +477,7 @@ class HSI_Stunting_ComplementaryFeeding(HSI_Event, IndividualScopeEventMixin):
     def apply(self, person_id, squeeze_factor):
 
         df = self.sim.population.props
-        person = df.loc[person_id]
+        person = get_person_properties(df, person_id, ['age_years', 'is_alive', 'un_HAZ_category'])
 
         if not person.is_alive:
             return
@@ -593,16 +489,13 @@ class HSI_Stunting_ComplementaryFeeding(HSI_Event, IndividualScopeEventMixin):
             # Provide supplementary feeding if consumable available, otherwise provide 'education only' (which has a
             # different probability of success).
             if self.get_consumables(item_codes=self.module.cons_item_codes['supplementary_feeding']):
-                self.module.do_treatment(person_id, prob_success=self.module.parameters[
-                    'effectiveness_of_food_supplementation_in_stunting_reduction'])
-
+                effectiveness = 'effectiveness_of_food_supplementation_in_stunting_reduction'
             else:
                 # Request consumables for provision of education for supplementary feeding, but do not let
                 # non-availability prevent provision of the intervention.
-                _ = self.get_consumables(
-                    item_codes=self.module.cons_item_codes['education_for_supplementary_feeding'])
-                self.module.do_treatment(person_id, prob_success=self.module.parameters[
-                    'effectiveness_of_complementary_feeding_education_in_stunting_reduction'])
+                self.get_consumables(item_codes=self.module.cons_item_codes['education_for_supplementary_feeding'])
+                effectiveness = 'effectiveness_of_complementary_feeding_education_in_stunting_reduction'
+            self.module.do_treatment(person_id, prob_success=self.module.parameters[effectiveness])
 
             # Schedule a further instance of this HSI for monitoring and resupply of consumables.
             self.sim.modules['HealthSystem'].schedule_hsi_event(
@@ -645,35 +538,30 @@ class StuntingPropertiesOfOtherModules(Module):
         'gi_number_of_episodes': Property(Types.INT, 'temporary property')
     }
 
-    def __init__(self, name=None):
-        super().__init__(name)
+    DEFAULTS = {
+        'hv_inf': False,
+        'hv_art': 'not',
+        'nb_low_birth_weight_status': 'normal_birth_weight',
+        'nb_size_for_gestational_age': 'average_for_gestational_age',
+        'nb_late_preterm': False,
+        'nb_early_preterm': False,
+        'nb_breastfeeding_status': 'exclusive',
+        'un_ever_wasted': False,
+        'gi_number_of_episodes': 0,
+    }
 
     def read_parameters(self, data_folder):
         pass
 
     def initialise_population(self, population):
         df = population.props
-        df.loc[df.is_alive, 'hv_inf'] = False
-        df.loc[df.is_alive, 'hv_art'] = 'not'
-        df.loc[df.is_alive, 'nb_low_birth_weight_status'] = 'normal_birth_weight'
-        df.loc[df.is_alive, 'nb_size_for_gestational_age'] = 'average_for_gestational_age'
-        df.loc[df.is_alive, 'nb_late_preterm'] = False
-        df.loc[df.is_alive, 'nb_early_preterm'] = False
-        df.loc[df.is_alive, 'nb_breastfeeding_status'] = 'exclusive'
-        df.loc[df.is_alive, 'un_ever_wasted'] = False
-        df.loc[df.is_alive, 'gi_number_of_episodes'] = 0
+        for prop, value in self.DEFAULTS.items():
+            df.loc[df.is_alive, prop] = value
 
     def initialise_simulation(self, sim):
         pass
 
     def on_birth(self, mother, child):
         df = self.sim.population.props
-        df.at[child, 'hv_inf'] = False
-        df.at[child, 'hv_art'] = 'not'
-        df.at[child, 'nb_low_birth_weight_status'] = 'normal_birth_weight'
-        df.at[child, 'nb_size_for_gestational_age'] = 'average_for_gestational_age'
-        df.at[child, 'nb_late_preterm'] = False
-        df.at[child, 'nb_early_preterm'] = False
-        df.at[child, 'nb_breastfeeding_status'] = 'exclusive'
-        df.at[child, 'un_ever_wasted'] = False
-        df.at[child, 'gi_number_of_episodes'] = 0
+        for prop, value in self.DEFAULTS.items():
+            df.at[child, prop] = value

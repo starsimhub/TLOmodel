@@ -11,10 +11,24 @@ from tlo.methods import Metadata, demography, newborn_outcomes_lm, pregnancy_hel
 from tlo.methods.causes import Cause
 from tlo.methods.hsi_event import HSI_Event
 from tlo.methods.postnatal_supervisor import PostnatalWeekOneNeonatalEvent
-from tlo.util import BitsetHandler, read_csv_files
+from tlo.util import BitsetHandler, read_csv_files, get_person_properties
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+# Default values of the properties of this module (set at initialisation and on birth)
+PROPERTY_DEFAULTS = {
+    'nb_is_twin': False, 'nb_twin_sibling_id': -1, 'nb_early_preterm': False, 'nb_late_preterm': False,
+    'nb_preterm_birth_disab': 'none', 'nb_congenital_anomaly': 0, 'nb_early_onset_neonatal_sepsis': False,
+    'nb_inj_abx_neonatal_sepsis': False, 'nb_supp_care_neonatal_sepsis': False, 'nb_neonatal_sepsis_disab': 'none',
+    'nb_preterm_respiratory_distress': False, 'nb_not_breathing_at_birth': False, 'nb_received_neonatal_resus': False,
+    'nb_encephalopathy': 'none', 'nb_encephalopathy_disab': 'none', 'nb_retinopathy_prem': 'none',
+    'nb_low_birth_weight_status': 'normal_birth_weight', 'nb_size_for_gestational_age': 'average_for_gestational_age',
+    'nb_early_init_breastfeeding': False, 'nb_breastfeeding_status': 'none', 'nb_kangaroo_mother_care': False,
+    'nb_clean_birth': False, 'nb_death_after_birth': False, 'nb_pnc_check': 0}
+
+# Categories of the properties for the disability associated with a complication
+_DISABILITY_CATEGORIES = ['none', 'mild_motor_and_cog', 'mild_motor', 'moderate_motor', 'severe_motor']
 
 
 class NewbornOutcomes(Module):
@@ -60,289 +74,213 @@ class NewbornOutcomes(Module):
 
     # Declare Causes of Death
     CAUSES_OF_DEATH = {
-        'early_onset_sepsis': Cause(gbd_causes='Neonatal disorders', label='Neonatal Disorders'),
-        'late_onset_sepsis': Cause(gbd_causes='Neonatal disorders', label='Neonatal Disorders'),
-        'encephalopathy': Cause(gbd_causes='Neonatal disorders', label='Neonatal Disorders'),
-        'neonatal_respiratory_depression': Cause(gbd_causes='Neonatal disorders', label='Neonatal Disorders'),
-        'preterm_other': Cause(gbd_causes='Neonatal disorders', label='Neonatal Disorders'),
-        'respiratory_distress_syndrome': Cause(gbd_causes='Neonatal disorders', label='Neonatal Disorders'),
-        'congenital_heart_anomaly': Cause(gbd_causes='Congenital birth defects', label='Congenital birth defects'),
-        'limb_or_musculoskeletal_anomaly': Cause(gbd_causes='Congenital birth defects', label='Congenital birth '
-                                                                                              'defects'),
-        'urogenital_anomaly': Cause(gbd_causes='Congenital birth defects', label='Congenital birth defects'),
-        'digestive_anomaly': Cause(gbd_causes='Congenital birth defects', label='Congenital birth defects'),
-        'other_anomaly': Cause(gbd_causes='Congenital birth defects', label='Congenital birth defects'),
-
-    }
+        **{cause: Cause(gbd_causes='Neonatal disorders', label='Neonatal Disorders') for cause in (
+            'early_onset_sepsis', 'late_onset_sepsis', 'encephalopathy', 'neonatal_respiratory_depression',
+            'preterm_other', 'respiratory_distress_syndrome')},
+        **{cause: Cause(gbd_causes='Congenital birth defects', label='Congenital birth defects') for cause in (
+            'congenital_heart_anomaly', 'limb_or_musculoskeletal_anomaly', 'urogenital_anomaly', 'digestive_anomaly',
+            'other_anomaly')}}
 
     # Declare Causes of Disability
     CAUSES_OF_DISABILITY = {
-        'Retinopathy of Prematurity':
-            Cause(gbd_causes='Neonatal disorders', label='Neonatal Disorders'),
-        'Neonatal Encephalopathy':
-            Cause(gbd_causes='Neonatal disorders', label='Neonatal Disorders'),
-        'Neonatal Sepsis Long term Disability':
-            Cause(gbd_causes='Neonatal disorders', label='Neonatal Disorders'),
-        'Preterm Birth Disability':
-            Cause(gbd_causes='Neonatal disorders', label='Neonatal Disorders')
-    }
+        cause: Cause(gbd_causes='Neonatal disorders', label='Neonatal Disorders') for cause in (
+            'Retinopathy of Prematurity', 'Neonatal Encephalopathy', 'Neonatal Sepsis Long term Disability',
+            'Preterm Birth Disability')}
 
-    PARAMETERS = {
-        # n.b. Parameters are stored as LIST variables due to containing values to match both 2010 and 2015 data.
+    PARAMETERS = {key: Parameter(type_, description) for type_, specs in (
+        (Types.LIST, (
+            # n.b. Parameters are stored as LIST variables due to containing values to match both 2010 and 2015 data.
+            # CARE SEEKING
+            ('prob_care_seeking_for_complication', 'baseline probability that a mother will seek care for an unwell '
+                                                   'neonate following delivery'),
+            ('prob_day_reaches_week_one_event', 'Probabilities for day of attendance at postnatal week one event'),
+            # EARLY ONSET SEPSIS...
+            ('prob_early_onset_neonatal_sepsis_day_0', 'baseline probability of a neonate developing early onset '
+                                                       'sepsis between birth and 24hrs'),
+            ('rr_eons_maternal_chorio', 'relative risk of EONS in newborns whose mothers have chorioamnionitis'),
+            ('rr_eons_maternal_prom', 'relative risk of EONS in newborns whose mothers have PROM'),
+            ('rr_eons_preterm_neonate', 'relative risk of EONS in preterm newborns'),
+            ('cfr_early_onset_sepsis', 'case fatality rate for a neonate due to neonatal sepsis'),
+            ('cfr_late_onset_sepsis', 'case fatality rate for a neonate due to neonatal sepsis'),
+            ('prob_mild_impairment_post_sepsis', 'probability of the mild neurodevelopmental impairment in survivors '
+                                                 'of sepsis'),
+            ('prob_mod_severe_impairment_post_sepsis', 'probability of the moderate or severe neurodevelopmental '
+                                                       'impairment in survivors of sepsis'),
+            # NOT BREATHING AT BIRTH....
+            ('prob_failure_to_transition', 'baseline probability of a neonate developing intrapartum related '
+                                           'complications (previously birth asphyxia) following delivery '),
+            ('prob_enceph_no_resus', 'Probability of a newborn who was not breathing at birth, and didnt receive '
+                                     'resuscitation, developing encephalopathy '),
+            ('cfr_failed_to_transition', 'case fatality rate for a neonate following failure to transition'),
+            # ENCEPHALOPATHY AND RESPIRATORY DEPRESSION...
+            ('prob_encephalopathy', 'baseline odds of a neonate developing encephalopathy of any severity following '
+                                    'birth'),
+            ('rr_enceph_neonatal_sepsis', 'relative risk of neonatal encephalopathy if the neonate is also septic'),
+            ('rr_enceph_obstructed_labour', 'relative risk  for encephalopathy if the mothers labour was obstructed'),
+            ('rr_enceph_acute_hypoxic_event', 'relative risk for encephalopathy if the mothers experience an acute '
+                                              'event in labour'),
+            ('prob_enceph_severity',
+             'probability of the severity of encephalopathy in a newborn who is encephalopathic'),
+            ('prob_mild_impairment_post_enceph', 'probability of the mild neurodevelopmental impairment in survivors '
+                                                 'of encephalopathy'),
+            ('prob_mod_severe_impairment_post_enceph', 'probability of the moderate or severe neurodevelopmental '
+                                                       'impairment in survivors of encephalopathy'),
+            ('cfr_enceph', 'case fatality rate for a neonate due to mild encephalopathy'),
+            ('cfr_multiplier_severe_enceph', 'multiplier for risk of death in a neonate with severe encephalopathy'),
+            # COMPLICATIONS OF PREMATURITY...
+            ('prob_respiratory_distress_preterm', 'probability that a preterm infant will experience respiratory '
+                                                  'distress at birth'),
+            ('rr_rds_early_preterm', 'relative risk of RDS in a preterm newborn born before 34 weeks'),
+            ('rr_rds_maternal_diabetes_mellitus', 'relative risk of RDS in a preterm newborn whose mother has DM'),
+            ('rr_rds_maternal_gestational_diab', 'relative risk of RDS in a preterm newborn whose mother has '
+                                                 'gestational diabetes'),
+            ('cfr_respiratory_distress_syndrome',
+             'case fatality rate for respiratory distress syndrome of prematurity'),
+            ('prob_mild_disability_preterm_<32weeks', 'probability of mild long term neurodevelopmental disability in '
+                                                      'preterm infants born at less than 32 weeks gestation'),
+            ('prob_mod_severe_disability_preterm_<32weeks', 'probability of moderate/severe longterm '
+                                                            'neurodevelopmental disability in preterm infants born at '
+                                                            'less than 32 weeks gestation'),
+            ('prob_mild_disability_preterm_32_36weeks', 'probability of mild long term neurodevelopmental disability '
+                                                        'in preterm infants born between 32 and 36 weeks gestation'),
+            ('prob_mod_severe_disability_preterm_32_36weeks', 'probability of moderate/severe long term '
+                                                              'neurodevelopmental disability in preterm infants born '
+                                                              'between 32 and 36 weeks gestation'),
+            ('prob_retinopathy_preterm_early', 'Probability that a neonate born at less than 32 weeks who survives the '
+                                               'neonatal period will develop retinopathy'),
+            ('prob_retinopathy_preterm_late', 'Probability that a neonate born at less than 32 weeks who survives the '
+                                              'neonatal period will develop retinopathy'),
+            ('prob_retinopathy_severity_no_treatment', 'Probabilities that a preterm neonate who developed retinopathy '
+                                                       'will experience the following vision impairments: none, mild, '
+                                                       'moderate or blindness'),
+            ('cfr_preterm_birth', 'case fatality rate for a neonate born prematurely'),
+            ('rr_preterm_death_early_preterm', 'relative risk of preterm death in early preterm neonates '),
+            ('prob_preterm_death_by_day', 'probability of death due to preterm complications occurring on days 0-14'),
+            # CONGENITAL ANOMALIES...
+            ('prob_congenital_heart_anomaly', 'Probability of a congenital heart anomaly in the newborn'),
+            ('prob_limb_musc_skeletal_anomaly', 'Probability of a congenital limb or musculoskeletal anomaly in the '
+                                                'newborn'),
+            ('prob_urogenital_anomaly', 'Probability of a congenital urogenital anomaly in the newborn'),
+            ('prob_digestive_anomaly', 'Probability of a congenital digestive anomaly in the newborn'),
+            ('prob_other_anomaly', 'Probability of a other congenital anomalies in the newborn'),
+            ('cfr_congenital_heart_anomaly', 'case fatality rate for newborns with congenital heart anomalies'),
+            ('cfr_limb_or_musculoskeletal_anomaly', 'case fatality rate for newborns with congenital '
+                                                    'limb/musculoskeletal anomalies'),
+            ('cfr_urogenital_anomaly', 'case fatality rate for newborns with congenital urogenital anomalies'),
+            ('cfr_digestive_anomaly', 'case fatality rate for newborns with congenital digestive anomalies'),
+            ('cfr_other_anomaly', 'case fatality rate for newborns with other congenital anomalies'),
+            ('prob_cba_death_by_age_group',
+             'probabilities that death from a congenital birth anomaly will occur once the individual reaches the '
+             'following age groups: early neonatal, late neonatal, post neonatal 1-4 years, 5-9 years, 10 -14 years or '
+             '15-69 years'),
+            # BREASTFEEDING...
+            ('prob_early_breastfeeding_hb', 'probability that a neonate will be breastfed within the first hour '
+                                            'following birth when delivered at home'),
+            ('prob_breastfeeding_type', 'probabilities that a woman is 1.) not breastfeeding 2.) non-exclusively '
+                                        'breastfeeding 3.)exclusively breastfeeding at birth (until 6 months)'),
+            ('prob_early_breastfeeding_hf', 'probability that a neonate will be breastfed within the first hour '
+                                            'following birth when delivered at a health facility'),
+            # POSTNATAL CARE..
+            ('prob_pnc_check_newborn', 'probability that a neonate will receive a full postnatal check'),
+            ('prob_timings_pnc_newborns', 'probabilities that a postnatal check will happen before or after 48 hours '
+                                          'alive'),
+            # TREATMENT...
+            ('prob_kmc_available', 'probability that KMC can be delivered in a given hospital'),
+            ('treatment_effect_inj_abx_sep', 'effect of injectable antibiotics treatment on reducing mortality from '
+                                             'sepsis'),
+            ('treatment_effect_supp_care_sep', 'effect of full supportive care treatment on reducing mortality from '
+                                               'sepsis'),
+            ('treatment_effect_cord_care', 'effect of full supportive care treatment on reducing incidence of sepsis'),
+            ('treatment_effect_clean_birth', 'effect of clean birth practices on reducing incidence of sepsis'),
+            ('treatment_effect_early_init_bf', 'effect of early initiation of breastfeeding on reducing incidence of '
+                                               'sepsis'),
+            ('treatment_effect_resuscitation', 'effect of resuscitation on newborn mortality associated with '
+                                               'encephalopathy'),
+            ('treatment_effect_resuscitation_preterm', 'effect of resuscitation on newborn mortality associated with '
+                                                       'prematurity'),
+            ('treatment_effect_abx_prom', 'effect of antibiotics given to mothers experience PROM on risk of newborn '
+                                          'sepsis '),
+            ('treatment_effect_steroid_preterm', 'relative risk of death for preterm neonates following administration '
+                                                 'of antenatal corticosteroids'),
+            ('treatment_effect_kmc', 'treatment effect of kangaroo mother care on preterm mortality'),
+            # Additional parameters for previously hardcoded values
+            ('prob_dist_mild_disability_preterm_<32weeks', 'probability distribution for mild disability types '
+                                                           '(mild_motor_and_cog vs mild_motor) in preterm <32 weeks'),
+            ('prob_dist_mild_disability_preterm_32_36weeks',
+             'probability distribution for mild disability types (mild_motor_and_cog vs mild_motor) in preterm 32-36 '
+             'weeks'),
+            ('prob_dist_mod_severe_disability_preterm_<32weeks', 'probability distribution for moderate/severe '
+                                                                 'disability types in preterm <32 weeks'),
+            ('prob_dist_mod_severe_disability_preterm_32_36weeks', 'probability distribution for moderate/severe '
+                                                                   'disability types in preterm 32-36 weeks'),
+            ('prob_dist_mild_impairment_post_sepsis', 'probability distribution for mild disability types following '
+                                                      'sepsis'),
+            ('prob_dist_mod_severe_impairment_post_sepsis', 'probability distribution for moderate/severe disability '
+                                                            'types following sepsis'),
+            ('prob_dist_mild_impairment_post_enceph', 'probability distribution for mild disability types following '
+                                                      'encephalopathy'),
+            ('prob_dist_mod_severe_impairment_post_enceph', 'probability distribution for moderate/severe disability '
+                                                            'types following encephalopathy'),
+            ('prob_breastfeeding_status_change_6m_nonexclusive', 'probability distribution for breastfeeding status '
+                                                                 'changes at 6 months for non-exclusive'),
+            ('prob_breastfeeding_status_change_6m_exclusive', 'probability distribution for breastfeeding status '
+                                                              'changes at 6 months for exclusive'),
+        )),
+        (Types.INT, (
+            ('neonatal_ward_beddays', 'number of beddays for neonatal ward inpatient care'),
+            ('breastfeeding_update_interval_neonates', 'time interval for breastfeeding status update for neonates'),
+            ('breastfeeding_update_interval_after_6mo', 'time interval for breastfeeding status update after infant is '
+                                                        '6mo'),
+            ('postnatal_check_early_event_min_days', 'minimum days to schedule postnatal check for early event'),
+            ('postnatal_check_early_event_max_days', 'maximum days to schedule postnatal check for early event'),
+        )),
+    ) for key, description in specs}
 
-        # CARE SEEKING
-        'prob_care_seeking_for_complication': Parameter(
-            Types.LIST, 'baseline probability that a mother will seek care for an unwell neonate following delivery'),
-        'prob_day_reaches_week_one_event': Parameter(
-            Types.LIST, 'Probabilities for day of attendance at postnatal week one event'),
-
-        # EARLY ONSET SEPSIS...
-        'prob_early_onset_neonatal_sepsis_day_0': Parameter(
-            Types.LIST, 'baseline probability of a neonate developing early onset sepsis between birth and 24hrs'),
-        'rr_eons_maternal_chorio': Parameter(
-            Types.LIST, 'relative risk of EONS in newborns whose mothers have chorioamnionitis'),
-        'rr_eons_maternal_prom': Parameter(
-            Types.LIST, 'relative risk of EONS in newborns whose mothers have PROM'),
-        'rr_eons_preterm_neonate': Parameter(
-            Types.LIST, 'relative risk of EONS in preterm newborns'),
-        'cfr_early_onset_sepsis': Parameter(
-            Types.LIST, 'case fatality rate for a neonate due to neonatal sepsis'),
-        'cfr_late_onset_sepsis': Parameter(
-            Types.LIST, 'case fatality rate for a neonate due to neonatal sepsis'),
-        'prob_mild_impairment_post_sepsis': Parameter(
-            Types.LIST, 'probability of the mild neurodevelopmental impairment in survivors of sepsis'),
-        'prob_mod_severe_impairment_post_sepsis': Parameter(
-            Types.LIST, 'probability of the moderate or severe neurodevelopmental impairment in survivors of '
-                        'sepsis'),
-
-        # NOT BREATHING AT BIRTH....
-        'prob_failure_to_transition': Parameter(
-            Types.LIST, 'baseline probability of a neonate developing intrapartum related complications '
-                        '(previously birth asphyxia) following delivery '),
-        'prob_enceph_no_resus': Parameter(
-            Types.LIST, 'Probability of a newborn who was not breathing at birth, and didnt receive resuscitation, '
-                        'developing encephalopathy '),
-        'cfr_failed_to_transition': Parameter(
-            Types.LIST, 'case fatality rate for a neonate following failure to transition'),
-
-        # ENCEPHALOPATHY AND RESPIRATORY DEPRESSION...
-        'prob_encephalopathy': Parameter(
-            Types.LIST, 'baseline odds of a neonate developing encephalopathy of any severity following birth'),
-        'rr_enceph_neonatal_sepsis': Parameter(
-            Types.LIST, 'relative risk of neonatal encephalopathy if the neonate is also septic'),
-        'rr_enceph_obstructed_labour': Parameter(
-            Types.LIST, 'relative risk  for encephalopathy if the mothers labour was obstructed'),
-        'rr_enceph_acute_hypoxic_event': Parameter(
-            Types.LIST, 'relative risk for encephalopathy if the mothers experience an acute event in labour'),
-        'prob_enceph_severity': Parameter(
-            Types.LIST, 'probability of the severity of encephalopathy in a newborn who is encephalopathic'),
-        'prob_mild_impairment_post_enceph': Parameter(
-            Types.LIST, 'probability of the mild neurodevelopmental impairment in survivors of encephalopathy'),
-        'prob_mod_severe_impairment_post_enceph': Parameter(
-            Types.LIST, 'probability of the moderate or severe neurodevelopmental impairment in survivors of '
-                        'encephalopathy'),
-        'cfr_enceph': Parameter(
-            Types.LIST, 'case fatality rate for a neonate due to mild encephalopathy'),
-        'cfr_multiplier_severe_enceph': Parameter(
-            Types.LIST, 'multiplier for risk of death in a neonate with severe encephalopathy'),
-
-        # COMPLICATIONS OF PREMATURITY...
-        'prob_respiratory_distress_preterm': Parameter(
-            Types.LIST, 'probability that a preterm infant will experience respiratory distress at birth'),
-        'rr_rds_early_preterm': Parameter(
-            Types.LIST, 'relative risk of RDS in a preterm newborn born before 34 weeks'),
-        'rr_rds_maternal_diabetes_mellitus': Parameter(
-            Types.LIST, 'relative risk of RDS in a preterm newborn whose mother has DM'),
-        'rr_rds_maternal_gestational_diab': Parameter(
-            Types.LIST, 'relative risk of RDS in a preterm newborn whose mother has gestational diabetes'),
-        'cfr_respiratory_distress_syndrome': Parameter(
-            Types.LIST, 'case fatality rate for respiratory distress syndrome of prematurity'),
-        'prob_mild_disability_preterm_<32weeks': Parameter(
-            Types.LIST, 'probability of mild long term neurodevelopmental disability in preterm infants born at less '
-                        'than 32 weeks gestation'),
-        'prob_mod_severe_disability_preterm_<32weeks': Parameter(
-            Types.LIST, 'probability of moderate/severe longterm neurodevelopmental disability in preterm infants born '
-                        'at less than 32 weeks gestation'),
-        'prob_mild_disability_preterm_32_36weeks': Parameter(
-            Types.LIST, 'probability of mild long term neurodevelopmental disability in preterm infants born between 32'
-                        ' and 36 weeks gestation'),
-        'prob_mod_severe_disability_preterm_32_36weeks': Parameter(
-            Types.LIST, 'probability of moderate/severe long term neurodevelopmental disability in preterm infants born'
-                        ' between 32 and 36 weeks gestation'),
-        'prob_retinopathy_preterm_early': Parameter(
-            Types.LIST, 'Probability that a neonate born at less than 32 weeks who survives the neonatal period will '
-                        'develop retinopathy'),
-        'prob_retinopathy_preterm_late': Parameter(
-            Types.LIST, 'Probability that a neonate born at less than 32 weeks who survives the neonatal period will '
-                        'develop retinopathy'),
-        'prob_retinopathy_severity_no_treatment': Parameter(
-            Types.LIST, 'Probabilities that a preterm neonate who developed retinopathy '
-                        'will experience the following vision impairments: none, mild, moderate or blindness'),
-        'cfr_preterm_birth': Parameter(
-            Types.LIST, 'case fatality rate for a neonate born prematurely'),
-        'rr_preterm_death_early_preterm': Parameter(
-            Types.LIST, 'relative risk of preterm death in early preterm neonates '),
-        'prob_preterm_death_by_day': Parameter(
-            Types.LIST, 'probability of death due to preterm complications occurring on days 0-14'),
-
-        # CONGENITAL ANOMALIES...
-        'prob_congenital_heart_anomaly': Parameter(
-            Types.LIST, 'Probability of a congenital heart anomaly in the newborn'),
-        'prob_limb_musc_skeletal_anomaly': Parameter(
-            Types.LIST, 'Probability of a congenital limb or musculoskeletal anomaly in the newborn'),
-        'prob_urogenital_anomaly': Parameter(
-            Types.LIST, 'Probability of a congenital urogenital anomaly in the newborn'),
-        'prob_digestive_anomaly': Parameter(
-            Types.LIST, 'Probability of a congenital digestive anomaly in the newborn'),
-        'prob_other_anomaly': Parameter(
-            Types.LIST, 'Probability of a other congenital anomalies in the newborn'),
-        'cfr_congenital_heart_anomaly': Parameter(
-            Types.LIST, 'case fatality rate for newborns with congenital heart anomalies'),
-        'cfr_limb_or_musculoskeletal_anomaly': Parameter(
-            Types.LIST, 'case fatality rate for newborns with congenital limb/musculoskeletal anomalies'),
-        'cfr_urogenital_anomaly': Parameter(
-            Types.LIST, 'case fatality rate for newborns with congenital urogenital anomalies'),
-        'cfr_digestive_anomaly': Parameter(
-            Types.LIST, 'case fatality rate for newborns with congenital digestive anomalies'),
-        'cfr_other_anomaly': Parameter(
-            Types.LIST, 'case fatality rate for newborns with other congenital anomalies'),
-        'prob_cba_death_by_age_group': Parameter(
-            Types.LIST, 'probabilities that death from a congenital birth anomaly will occur once the individual '
-                        'reaches the following age groups: early neonatal, late neonatal, post neonatal 1-4 years,'
-                        ' 5-9 years, 10 -14 years or 15-69 years'),
-
-        # BREASTFEEDING...
-        'prob_early_breastfeeding_hb': Parameter(
-            Types.LIST, 'probability that a neonate will be breastfed within the first hour following birth when '
-                        'delivered at home'),
-        'prob_breastfeeding_type': Parameter(
-            Types.LIST, 'probabilities that a woman is 1.) not breastfeeding 2.) non-exclusively breastfeeding '
-                        '3.)exclusively breastfeeding at birth (until 6 months)'),
-        'prob_early_breastfeeding_hf': Parameter(
-            Types.LIST, 'probability that a neonate will be breastfed within the first hour following birth when '
-                        'delivered at a health facility'),
-
-        # POSTNATAL CARE..
-        'prob_pnc_check_newborn': Parameter(
-            Types.LIST, 'probability that a neonate will receive a full postnatal check'),
-        'prob_timings_pnc_newborns': Parameter(
-            Types.LIST, 'probabilities that a postnatal check will happen before or after 48 hours alive'),
-
-        # TREATMENT...
-        'prob_kmc_available': Parameter(
-            Types.LIST, 'probability that KMC can be delivered in a given hospital'),
-        'treatment_effect_inj_abx_sep': Parameter(
-            Types.LIST, 'effect of injectable antibiotics treatment on reducing mortality from sepsis'),
-        'treatment_effect_supp_care_sep': Parameter(
-            Types.LIST, 'effect of full supportive care treatment on reducing mortality from sepsis'),
-        'treatment_effect_cord_care': Parameter(
-            Types.LIST, 'effect of full supportive care treatment on reducing incidence of sepsis'),
-        'treatment_effect_clean_birth': Parameter(
-            Types.LIST, 'effect of clean birth practices on reducing incidence of sepsis'),
-        'treatment_effect_early_init_bf': Parameter(
-            Types.LIST, 'effect of early initiation of breastfeeding on reducing incidence of sepsis'),
-        'treatment_effect_resuscitation': Parameter(
-            Types.LIST, 'effect of resuscitation on newborn mortality associated with encephalopathy'),
-        'treatment_effect_resuscitation_preterm': Parameter(
-            Types.LIST, 'effect of resuscitation on newborn mortality associated with prematurity'),
-        'treatment_effect_abx_prom': Parameter(
-            Types.LIST, 'effect of antibiotics given to mothers experience PROM on risk of newborn sepsis '),
-        'treatment_effect_steroid_preterm': Parameter(
-            Types.LIST, 'relative risk of death for preterm neonates following administration of antenatal '
-                        'corticosteroids'),
-        'treatment_effect_kmc': Parameter(
-            Types.LIST, 'treatment effect of kangaroo mother care on preterm mortality'),
-
-        # Additional parameters for previously hardcoded values
-        'prob_dist_mild_disability_preterm_<32weeks': Parameter(
-            Types.LIST, 'probability distribution for mild disability '
-                        'types (mild_motor_and_cog vs mild_motor) in preterm <32 weeks'),
-        'prob_dist_mild_disability_preterm_32_36weeks': Parameter(
-            Types.LIST, 'probability distribution for mild disability '
-                        'types (mild_motor_and_cog vs mild_motor) in preterm 32-36 weeks'),
-        'prob_dist_mod_severe_disability_preterm_<32weeks': Parameter(
-            Types.LIST, 'probability distribution for moderate/severe disability types in preterm <32 weeks'),
-        'prob_dist_mod_severe_disability_preterm_32_36weeks': Parameter(
-            Types.LIST, 'probability distribution for moderate/severe disability types in preterm 32-36 weeks'),
-        'prob_dist_mild_impairment_post_sepsis': Parameter(
-            Types.LIST, 'probability distribution for mild disability types following sepsis'),
-        'prob_dist_mod_severe_impairment_post_sepsis': Parameter(
-            Types.LIST, 'probability distribution for moderate/severe disability types following sepsis'),
-        'prob_dist_mild_impairment_post_enceph': Parameter(
-            Types.LIST, 'probability distribution for mild disability types following encephalopathy'),
-        'prob_dist_mod_severe_impairment_post_enceph': Parameter(
-            Types.LIST, 'probability distribution for moderate/severe disability types following encephalopathy'),
-        'prob_breastfeeding_status_change_6m_nonexclusive': Parameter(
-            Types.LIST, 'probability distribution for breastfeeding status changes at 6 months for non-exclusive'),
-        'prob_breastfeeding_status_change_6m_exclusive': Parameter(
-            Types.LIST, 'probability distribution for breastfeeding status changes at 6 months for exclusive'),
-        'neonatal_ward_beddays': Parameter(
-            Types.INT, 'number of beddays for neonatal ward inpatient care'),
-        'breastfeeding_update_interval_neonates': Parameter(
-            Types.INT, 'time interval for breastfeeding status update for neonates'),
-        'breastfeeding_update_interval_after_6mo': Parameter(
-            Types.INT, 'time interval for breastfeeding status update after infant is 6mo'),
-        'postnatal_check_early_event_min_days': Parameter(
-            Types.INT, 'minimum days to schedule postnatal check for early event'),
-        'postnatal_check_early_event_max_days':  Parameter(
-            Types.INT, 'maximum days to schedule postnatal check for early event'),
-
-
-    }
-
-    PROPERTIES = {
-        'nb_is_twin': Property(Types.BOOL, 'whether this is part of a twin pair'),
-        'nb_twin_sibling_id': Property(Types.INT, 'id number of this twins sibling'),
-        'nb_early_preterm': Property(Types.BOOL, 'whether this neonate has been born early preterm (24-33 weeks '
-                                                 'gestation)'),
-        'nb_late_preterm': Property(Types.BOOL, 'whether this neonate has been born late preterm (34-36 weeks '
-                                                'gestation)'),
-        'nb_preterm_birth_disab': Property(Types.CATEGORICAL, 'Disability associated with preterm delivery',
-                                           categories=['none', 'mild_motor_and_cog', 'mild_motor', 'moderate_motor',
-                                                       'severe_motor']),
-        'nb_congenital_anomaly': Property(Types.BITSET, 'Types of congenital anomaly of the newborn stored as bitset'),
-        'nb_early_onset_neonatal_sepsis': Property(Types.BOOL, 'whether this neonate has developed neonatal sepsis'
-                                                               ' following birth'),
-        'nb_inj_abx_neonatal_sepsis': Property(Types.BOOL, 'If this neonate has injectable antibiotics as treatment '
-                                                           'for neonatal sepsis'),
-        'nb_supp_care_neonatal_sepsis': Property(Types.BOOL, 'If this neonate has received full supportive care for '
-                                                             'neonatal sepsis (in hospital)'),
-        'nb_neonatal_sepsis_disab': Property(Types.CATEGORICAL, 'Disability associated neonatal sepsis',
-                                             categories=['none', 'mild_motor_and_cog', 'mild_motor',
-                                                         'moderate_motor', 'severe_motor']),
-        'nb_preterm_respiratory_distress': Property(Types.BOOL, 'whether this preterm newborn has respiratory '
-                                                                'distress syndrome (RDS)'),
-        'nb_not_breathing_at_birth': Property(Types.BOOL, 'whether this neonate has failed to transition to breathing '
-                                                          'on their own following birth'),
-        'nb_received_neonatal_resus': Property(Types.BOOL, 'If this neonate has received resuscitation'),
-        'nb_encephalopathy': Property(Types.CATEGORICAL, 'None, mild encephalopathy, moderate encephalopathy, '
-                                                         'severe encephalopathy',
-                                      categories=['none', 'mild_enceph', 'moderate_enceph', 'severe_enceph']),
-        'nb_encephalopathy_disab': Property(Types.CATEGORICAL, 'Disability associated neonatal sepsis',
-                                            categories=['none', 'mild_motor_and_cog', 'mild_motor',
-                                                        'moderate_motor', 'severe_motor']),
-        'nb_retinopathy_prem': Property(Types.CATEGORICAL, 'Level of visual disturbance due to retinopathy of'
-                                                           ' prematurity: None, mild, moderate, severe, blindness',
-                                        categories=['none', 'mild', 'moderate', 'severe', 'blindness']),
-        'nb_low_birth_weight_status': Property(Types.CATEGORICAL, 'extremely low birth weight (<1000g), '
-                                                                  ' very low birth weight (<1500g), '
-                                                                  'low birth weight (<2500g),'
-                                                                  'normal birth weight (>2500g), macrosomia (>4000g)',
-                                               categories=['extremely_low_birth_weight', 'very_low_birth_weight',
-                                                           'low_birth_weight', 'normal_birth_weight', 'macrosomia']),
-        'nb_size_for_gestational_age': Property(Types.CATEGORICAL, 'size for gestational age categories',
-                                                categories=['small_for_gestational_age', 'average_for_gestational_age',
-                                                            'large_for_gestational_age']),
-        'nb_early_init_breastfeeding': Property(Types.BOOL, 'whether this neonate initiated breastfeeding '
-                                                            'within 1 hour of birth '),
-        'nb_breastfeeding_status': Property(Types.CATEGORICAL, 'How this neonate is being breastfed',
-                                            categories=['none', 'non_exclusive', 'exclusive']),
-        'nb_kangaroo_mother_care': Property(Types.BOOL, 'whether this neonate received kangaroo mother care following '
-                                                        'birth'),
-        'nb_clean_birth': Property(Types.BOOL, 'whether this neonate received clean birth practices at delivery'),
-        'nb_death_after_birth': Property(Types.BOOL, 'whether this child has died following complications after birth'),
-        'nb_pnc_check': Property(Types.INT, 'Number of postnatal checks received in the postnatal period'),
-    }
+    PROPERTIES = {key: Property(type_, *spec) for key, type_, *spec in (
+        ('nb_is_twin', Types.BOOL, 'whether this is part of a twin pair'),
+        ('nb_twin_sibling_id', Types.INT, 'id number of this twins sibling'),
+        ('nb_early_preterm', Types.BOOL, 'whether this neonate has been born early preterm (24-33 weeks gestation)'),
+        ('nb_late_preterm', Types.BOOL, 'whether this neonate has been born late preterm (34-36 weeks gestation)'),
+        ('nb_preterm_birth_disab', Types.CATEGORICAL, 'Disability associated with preterm delivery',
+         _DISABILITY_CATEGORIES),
+        ('nb_congenital_anomaly', Types.BITSET, 'Types of congenital anomaly of the newborn stored as bitset'),
+        ('nb_early_onset_neonatal_sepsis', Types.BOOL, 'whether this neonate has developed neonatal sepsis following '
+                                                       'birth'),
+        ('nb_inj_abx_neonatal_sepsis', Types.BOOL, 'If this neonate has injectable antibiotics as treatment for '
+                                                   'neonatal sepsis'),
+        ('nb_supp_care_neonatal_sepsis', Types.BOOL, 'If this neonate has received full supportive care for neonatal '
+                                                     'sepsis (in hospital)'),
+        ('nb_neonatal_sepsis_disab', Types.CATEGORICAL, 'Disability associated neonatal sepsis',
+         _DISABILITY_CATEGORIES),
+        ('nb_preterm_respiratory_distress', Types.BOOL, 'whether this preterm newborn has respiratory distress '
+                                                        'syndrome (RDS)'),
+        ('nb_not_breathing_at_birth', Types.BOOL, 'whether this neonate has failed to transition to breathing on their '
+                                                  'own following birth'),
+        ('nb_received_neonatal_resus', Types.BOOL, 'If this neonate has received resuscitation'),
+        ('nb_encephalopathy', Types.CATEGORICAL, 'None, mild encephalopathy, moderate encephalopathy, severe '
+                                                 'encephalopathy',
+         ['none', 'mild_enceph', 'moderate_enceph', 'severe_enceph']),
+        ('nb_encephalopathy_disab', Types.CATEGORICAL, 'Disability associated neonatal sepsis',
+         _DISABILITY_CATEGORIES),
+        ('nb_retinopathy_prem', Types.CATEGORICAL, 'Level of visual disturbance due to retinopathy of prematurity: '
+                                                   'None, mild, moderate, severe, blindness',
+         ['none', 'mild', 'moderate', 'severe', 'blindness']),
+        ('nb_low_birth_weight_status', Types.CATEGORICAL, 'extremely low birth weight (<1000g),  very low birth weight '
+                                                          '(<1500g), low birth weight (<2500g),normal birth weight '
+                                                          '(>2500g), macrosomia (>4000g)',
+         ['extremely_low_birth_weight', 'very_low_birth_weight', 'low_birth_weight', 'normal_birth_weight',
+          'macrosomia']),
+        ('nb_size_for_gestational_age', Types.CATEGORICAL, 'size for gestational age categories',
+         ['small_for_gestational_age', 'average_for_gestational_age', 'large_for_gestational_age']),
+        ('nb_early_init_breastfeeding', Types.BOOL, 'whether this neonate initiated breastfeeding within 1 hour of '
+                                                    'birth '),
+        ('nb_breastfeeding_status', Types.CATEGORICAL, 'How this neonate is being breastfed',
+         ['none', 'non_exclusive', 'exclusive']),
+        ('nb_kangaroo_mother_care', Types.BOOL, 'whether this neonate received kangaroo mother care following birth'),
+        ('nb_clean_birth', Types.BOOL, 'whether this neonate received clean birth practices at delivery'),
+        ('nb_death_after_birth', Types.BOOL, 'whether this child has died following complications after birth'),
+        ('nb_pnc_check', Types.INT, 'Number of postnatal checks received in the postnatal period'),
+    )}
 
     def read_parameters(self, resourcefilepath: Optional[Path] = None):
 
@@ -351,57 +289,22 @@ class NewbornOutcomes(Module):
         self.load_parameters_from_dataframe(parameter_dataframe)
 
         # Here we map 'disability' parameters to associated DALY weights to be passed to the health burden module
+        # n.b. DALY weight for prematurity are separated by disability and gestation (<28wks, 28-32wks etc) but the
+        # weight doesnt differ by gestation, only severity- so has been condensed here
         if 'HealthBurden' in self.sim.modules:
-            self.parameters['nb_daly_weights'] = {
-                'mild_motor_cognitive_preterm': self.sim.modules['HealthBurden'].get_daly_weight(357),
-                'mild_motor_preterm': self.sim.modules['HealthBurden'].get_daly_weight(371),
-                'moderate_motor_preterm': self.sim.modules['HealthBurden'].get_daly_weight(378),
-                'severe_motor_preterm': self.sim.modules['HealthBurden'].get_daly_weight(383),
-                # n.b. DALY weight for prematurity are separated by disability and gestation (<28wks, 28-32wks etc) but
-                # the weight doesnt differ by gestation, only severity- so has been condensed here
-
-                'mild_vision_rptb': self.sim.modules['HealthBurden'].get_daly_weight(404),
-                'moderate_vision_rptb': self.sim.modules['HealthBurden'].get_daly_weight(405),
-                'severe_vision_rptb': self.sim.modules['HealthBurden'].get_daly_weight(402),
-                'blindness_rptb': self.sim.modules['HealthBurden'].get_daly_weight(386),
-
-                'mild_motor_cognitive_enceph': self.sim.modules['HealthBurden'].get_daly_weight(419),
-                'mild_motor_enceph': self.sim.modules['HealthBurden'].get_daly_weight(416),
-                'moderate_motor_enceph': self.sim.modules['HealthBurden'].get_daly_weight(411),
-                'severe_motor_enceph': self.sim.modules['HealthBurden'].get_daly_weight(410),
-
-                'mild_motor_sepsis': self.sim.modules['HealthBurden'].get_daly_weight(431),
-                'moderate_motor_sepsis': self.sim.modules['HealthBurden'].get_daly_weight(438),
-                'severe_motor_sepsis': self.sim.modules['HealthBurden'].get_daly_weight(435),
-                'mild_motor_cognitive_sepsis': self.sim.modules['HealthBurden'].get_daly_weight(441)}
+            get_daly_weight = self.sim.modules['HealthBurden'].get_daly_weight
+            self.parameters['nb_daly_weights'] = {name: get_daly_weight(sequela) for name, sequela in {
+                'mild_motor_cognitive_preterm': 357, 'mild_motor_preterm': 371, 'moderate_motor_preterm': 378,
+                'severe_motor_preterm': 383, 'mild_vision_rptb': 404, 'moderate_vision_rptb': 405,
+                'severe_vision_rptb': 402, 'blindness_rptb': 386, 'mild_motor_cognitive_enceph': 419,
+                'mild_motor_enceph': 416, 'moderate_motor_enceph': 411, 'severe_motor_enceph': 410,
+                'mild_motor_sepsis': 431, 'moderate_motor_sepsis': 438, 'severe_motor_sepsis': 435,
+                'mild_motor_cognitive_sepsis': 441}.items()}
 
     def initialise_population(self, population):
         df = population.props
-
-        df.loc[df.is_alive, 'nb_is_twin'] = False
-        df.loc[df.is_alive, 'nb_twin_sibling_id'] = -1
-        df.loc[df.is_alive, 'nb_early_preterm'] = False
-        df.loc[df.is_alive, 'nb_late_preterm'] = False
-        df.loc[df.is_alive, 'nb_preterm_birth_disab'] = 'none'
-        df.loc[df.is_alive, 'nb_congenital_anomaly'] = 0
-        df.loc[df.is_alive, 'nb_early_onset_neonatal_sepsis'] = False
-        df.loc[df.is_alive, 'nb_inj_abx_neonatal_sepsis'] = False
-        df.loc[df.is_alive, 'nb_supp_care_neonatal_sepsis'] = False
-        df.loc[df.is_alive, 'nb_neonatal_sepsis_disab'] = 'none'
-        df.loc[df.is_alive, 'nb_preterm_respiratory_distress'] = False
-        df.loc[df.is_alive, 'nb_not_breathing_at_birth'] = False
-        df.loc[df.is_alive, 'nb_received_neonatal_resus'] = False
-        df.loc[df.is_alive, 'nb_encephalopathy'] = 'none'
-        df.loc[df.is_alive, 'nb_encephalopathy_disab'] = 'none'
-        df.loc[df.is_alive, 'nb_retinopathy_prem'] = 'none'
-        df.loc[df.is_alive, 'nb_low_birth_weight_status'] = 'normal_birth_weight'
-        df.loc[df.is_alive, 'nb_size_for_gestational_age'] = 'average_for_gestational_age'
-        df.loc[df.is_alive, 'nb_early_init_breastfeeding'] = False
-        df.loc[df.is_alive, 'nb_breastfeeding_status'] = 'none'
-        df.loc[df.is_alive, 'nb_kangaroo_mother_care'] = False
-        df.loc[df.is_alive, 'nb_clean_birth'] = False
-        df.loc[df.is_alive, 'nb_death_after_birth'] = False
-        df.loc[df.is_alive, 'nb_pnc_check'] = 0
+        for col, value in PROPERTY_DEFAULTS.items():
+            df.loc[df.is_alive, col] = value
 
         # We store congenital anomalies as bitset
         self.congeintal_anomalies = BitsetHandler(self.sim.population, 'nb_congenital_anomaly',
@@ -413,52 +316,26 @@ class NewbornOutcomes(Module):
         them in a module level dictionary called within HSIs
         """
         ic = self.sim.modules['HealthSystem'].get_item_code_from_item_name
+        cannula = 'Cannula iv  (winged with injection pot) 18_each_CMST'
+        gloves = 'Disposables gloves, powder free, 100 pieces per box'
+        giving_set = 'Giving set iv administration + needle 15 drops/ml_each_CMST'
 
-        # First we store the item codes for the consumables for which their quantity varies for individuals based on
-        # length of pregnancy
-        # ---------------------------------- BLOOD TEST EQUIPMENT ---------------------------------------------------
-        self.item_codes_nb_consumables['blood_test_equipment'] = \
-            {ic('Blood collecting tube, 5 ml'): 1,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1
-             }
-        # ---------------------------------- IV DRUG ADMIN EQUIPMENT  -------------------------------------------------
-        self.item_codes_nb_consumables['iv_drug_equipment'] = \
-            {ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1
-             }
-
-        # -------------------------------------------- VITAMIN K ------------------------------------------
-        self.item_codes_nb_consumables['vitamin_k'] = \
-            {ic('vitamin K1  (phytomenadione) 1 mg/ml, 1 ml, inj._100_IDA'): 1}
-
-        # -------------------------------------------- EYE CARE  ------------------------------------------
-        self.item_codes_nb_consumables['eye_care'] = \
-            {ic('Tetracycline eye ointment, 1 %, tube 5 mg'): 5}
-
-        # ------------------------------------- SEPSIS - FULL SUPPORTIVE CARE ---------------------------------------
-        # Whilst abx for newborns are weight based the maximum dose does not exceed the minimum unit for the costing
+        # n.b. Whilst abx for newborns are weight based the maximum dose does not exceed the minimum unit for the costing
         # model
-        self.item_codes_nb_consumables['sepsis_supportive_care_core'] = \
-            {ic('Benzylpenicillin 1g (1MU), PFR_Each_CMST'): 1,
-             ic('Gentamicin 40mg/ml, 2ml_each_CMST'): 1,
-             ic('Oxygen, 1000 liters, primarily with oxygen cylinders'): 5760  #
-             }
-
-        self.item_codes_nb_consumables['sepsis_supportive_care_optional'] = \
-            {ic('Dextrose (glucose) 5%, 1000ml_each_CMST'): 500,
-             ic('Tube, feeding CH 8_each_CMST'): 1,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1
-             }
-
-        # ---------------------------------------- SEPSIS - ANTIBIOTICS ---------------------------------------------
-        self.item_codes_nb_consumables['sepsis_abx'] = \
-            {ic('Benzylpenicillin 1g (1MU), PFR_Each_CMST'): 1,
-             ic('Gentamicin 40mg/ml, 2ml_each_CMST'): 1,
-             }
+        for intervention, items in {
+            'blood_test_equipment': [('Blood collecting tube, 5 ml', 1), (cannula, 1), (gloves, 1)],
+            'iv_drug_equipment': [(giving_set, 1), (cannula, 1), (gloves, 1)],
+            'vitamin_k': [('vitamin K1  (phytomenadione) 1 mg/ml, 1 ml, inj._100_IDA', 1)],
+            'eye_care': [('Tetracycline eye ointment, 1 %, tube 5 mg', 5)],
+            'sepsis_supportive_care_core': [('Benzylpenicillin 1g (1MU), PFR_Each_CMST', 1),
+                                            ('Gentamicin 40mg/ml, 2ml_each_CMST', 1),
+                                            ('Oxygen, 1000 liters, primarily with oxygen cylinders', 5760)],
+            'sepsis_supportive_care_optional': [('Dextrose (glucose) 5%, 1000ml_each_CMST', 500),
+                                                ('Tube, feeding CH 8_each_CMST', 1), (cannula, 1), (giving_set, 1),
+                                                (gloves, 1)],
+            'sepsis_abx': [('Benzylpenicillin 1g (1MU), PFR_Each_CMST', 1), ('Gentamicin 40mg/ml, 2ml_each_CMST', 1)],
+        }.items():
+            self.item_codes_nb_consumables[intervention] = {ic(name): quantity for name, quantity in items}
 
     def initialise_simulation(self, sim):
         # For the first period (2010-2015) we use the first value in each list as a parameter
@@ -469,46 +346,25 @@ class NewbornOutcomes(Module):
         self.get_and_store_newborn_item_codes()
 
         # ======================================= LINEAR MODEL EQUATIONS ==============================================
-        # All linear equations used in this module are stored within the nb_newborn_equations
-        # parameter below
-
+        # All linear equations used in this module are stored within the nb_linear_models dict. These determine a
+        # newborns risk of early onset neonatal sepsis (mitigated by a number of interventions), encephalopathy and
+        # respiratory distress syndrome (in preterm newborns, secondary to incomplete lung development), and risk of
+        # death due to 'complications of prematurity' not explicitly modelled (preterm_other), not breathing at birth,
+        # encephalopathy, sepsis and respiratory distress syndrome
         params = self.current_parameters
+        lm = newborn_outcomes_lm
         self.nb_linear_models = {
-
-            # This equation is used to determine a newborns risk of early onset neonatal sepsis. Risk of early onset
-            # sepsis is mitigated by a number of interventions
-            'early_onset_neonatal_sepsis': LinearModel.custom(newborn_outcomes_lm.predict_early_onset_neonatal_sepsis,
+            'early_onset_neonatal_sepsis': LinearModel.custom(lm.predict_early_onset_neonatal_sepsis,
                                                               parameters=params),
-
-            # This equation is used to determine a newborns risk of encephalopathy
-            'encephalopathy': LinearModel.custom(newborn_outcomes_lm.predict_encephalopathy, module=self,
-                                                 parameters=params),
-
-            # This equation is used to determine a preterm newborns risk of respiratory distress syndrome
-            # (secondary to incomplete lung development)
-            'rds_preterm': LinearModel.custom(newborn_outcomes_lm.predict_rds_preterm, module=self,
-                                              parameters=params),
-
-            # This equation is used to determine a preterm newborns risk of death due to 'complications of prematurity'
-            #  not explicitly modelled here (therefore excluding sepsis, encephalopathy and RDS)
-            'preterm_other_death': LinearModel.custom(
-                newborn_outcomes_lm.predict_preterm_birth_other_death, parameters=params),
-
-            # This equation is used to determine a the risk of death for a newborn who doesnt breathe at birth.
-            'neonatal_respiratory_depression_death': LinearModel.custom(
-                newborn_outcomes_lm.predict_not_breathing_at_birth_death, parameters=params),
-
-            # This equations is used to determine the risk of death for encephalopathic newborns.
-            'encephalopathy_death': LinearModel.custom(
-                newborn_outcomes_lm.predict_enceph_death, parameters=params),
-
-            # This equation is used to determine a newborns risk of death from sepsis
-            'early_onset_sepsis_death': LinearModel.custom(
-                newborn_outcomes_lm.predict_neonatal_sepsis_death, parameters=params),
-
-            # This equation is used to determine a preterm newborns risk of death due to respiratory distress syndrome
-            'respiratory_distress_syndrome_death': LinearModel.custom(
-                newborn_outcomes_lm.predict_respiratory_distress_death, parameters=params)}
+            'encephalopathy': LinearModel.custom(lm.predict_encephalopathy, module=self, parameters=params),
+            'rds_preterm': LinearModel.custom(lm.predict_rds_preterm, module=self, parameters=params),
+            'preterm_other_death': LinearModel.custom(lm.predict_preterm_birth_other_death, parameters=params),
+            'neonatal_respiratory_depression_death': LinearModel.custom(lm.predict_not_breathing_at_birth_death,
+                                                                        parameters=params),
+            'encephalopathy_death': LinearModel.custom(lm.predict_enceph_death, parameters=params),
+            'early_onset_sepsis_death': LinearModel.custom(lm.predict_neonatal_sepsis_death, parameters=params),
+            'respiratory_distress_syndrome_death': LinearModel.custom(lm.predict_respiratory_distress_death,
+                                                                      parameters=params)}
 
         # Finally we add this warning note to document that HIV testing will not occur if the correct module isnt
         # registered
@@ -525,21 +381,11 @@ class NewbornOutcomes(Module):
         :param person_id: person_id
         :return: BOOL outcome
         """
-        df = self.sim.population.props
-        nci = self.newborn_care_info
-        person = df.loc[[person_id]]
-
-        # Here we define all the possible external variables used in the linear model
-        steroid_status = nci[person_id]['corticosteroids_given']
-        abx_for_prom = nci[person_id]['abx_for_prom_given']
-
-        chorio = nci[person_id]['maternal_chorio']
-
-        # We return a BOOLEAN
-        return self.rng.random_sample(size=1) < eq.predict(person,
-                                                           received_corticosteroids=steroid_status,
-                                                           received_abx_for_prom=abx_for_prom,
-                                                           maternal_chorioamnionitis=chorio,
+        nci = self.newborn_care_info[person_id]
+        return self.rng.random_sample(size=1) < eq.predict(self.sim.population.props.loc[[person_id]],
+                                                           received_corticosteroids=nci['corticosteroids_given'],
+                                                           received_abx_for_prom=nci['abx_for_prom_given'],
+                                                           maternal_chorioamnionitis=nci['maternal_chorio'],
                                                            )[person_id]
 
     # ========================================= OUTCOME FUNCTIONS  ===================================================
@@ -556,25 +402,16 @@ class NewbornOutcomes(Module):
         """
         params = self.current_parameters
 
-        if self.rng.random_sample() < params['prob_congenital_heart_anomaly']:
-            self.congeintal_anomalies.set(child_id, 'heart')
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['congenital_heart_anomaly'] += 1
-
-        if self.rng.random_sample() < params['prob_limb_musc_skeletal_anomaly']:
-            self.congeintal_anomalies.set(child_id, 'limb_musc_skeletal')
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['limb_or_musculoskeletal_anomaly'] += 1
-
-        if self.rng.random_sample() < params['prob_urogenital_anomaly']:
-            self.congeintal_anomalies.set(child_id, 'urogenital')
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['urogenital_anomaly'] += 1
-
-        if self.rng.random_sample() < params['prob_digestive_anomaly']:
-            self.congeintal_anomalies.set(child_id, 'digestive')
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['digestive_anomaly'] += 1
-
-        if self.rng.random_sample() < params['prob_other_anomaly']:
-            self.congeintal_anomalies.set(child_id, 'other')
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['other_anomaly'] += 1
+        for parameter, anomaly, outcome in [
+            ('prob_congenital_heart_anomaly', 'heart', 'congenital_heart_anomaly'),
+            ('prob_limb_musc_skeletal_anomaly', 'limb_musc_skeletal', 'limb_or_musculoskeletal_anomaly'),
+            ('prob_urogenital_anomaly', 'urogenital', 'urogenital_anomaly'),
+            ('prob_digestive_anomaly', 'digestive', 'digestive_anomaly'),
+            ('prob_other_anomaly', 'other', 'other_anomaly')
+        ]:
+            if self.rng.random_sample() < params[parameter]:
+                self.congeintal_anomalies.set(child_id, anomaly)
+                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter[outcome] += 1
 
     def apply_risk_of_neonatal_infection_and_sepsis(self, child_id):
         """
@@ -583,11 +420,9 @@ class NewbornOutcomes(Module):
         Birth dependent on delivery setting.
         :param child_id: child_id
         """
-        df = self.sim.population.props
-
         # The linear model calculates the individuals probability of early_onset_neonatal_sepsis
         if self.eval(self.nb_linear_models['early_onset_neonatal_sepsis'], child_id):
-            df.at[child_id, 'nb_early_onset_neonatal_sepsis'] = True
+            self.sim.population.props.at[child_id, 'nb_early_onset_neonatal_sepsis'] = True
             self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['early_onset_sepsis'] += 1
 
     def apply_risk_of_encephalopathy(self, child_id, timing):
@@ -601,30 +436,19 @@ class NewbornOutcomes(Module):
         params = self.current_parameters
         df = self.sim.population.props
 
-        # We use a linear model equation to determine risk of encephalopathy on birth
+        # We use a linear model equation to determine risk of encephalopathy on birth, or a fixed probability if we are
+        # applying risk to a non-encephalopathic newborn who was not breathing at birth
         if timing == 'on_birth':
             result = self.eval(self.nb_linear_models['encephalopathy'], child_id)
         else:
-            # Or, if we are applying risk to a non-encephalopathic newborn who was not breathing at birth
             result = self.rng.random_sample() < params['prob_enceph_no_resus']
 
         if result and (df.at[child_id, 'nb_encephalopathy'] == 'none'):
             # For a newborn who is encephalopathic we then set the severity using a weighted probability derived from
             # the prevalence of severity of encephalopathy in the encephalopathic population
             severity_enceph = self.rng.choice(('mild', 'moderate', 'severe'), p=params['prob_enceph_severity'])
-
-            if severity_enceph == 'mild':
-                df.at[child_id, 'nb_encephalopathy'] = 'mild_enceph'
-            elif severity_enceph == 'moderate':
-                df.at[child_id, 'nb_encephalopathy'] = 'moderate_enceph'
-            else:
-                df.at[child_id, 'nb_encephalopathy'] = 'severe_enceph'
-
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter[f'{df.at[child_id, "nb_encephalopathy"]}'] += 1
-
-            # Check all encephalopathy cases receive a grade
-            if df.at[child_id, 'nb_encephalopathy'] == 'none':
-                logger.info(key='error', data=f'Child {child_id} should have developed encephalopathy but didnt')
+            df.at[child_id, 'nb_encephalopathy'] = f'{severity_enceph}_enceph'
+            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter[f'{severity_enceph}_enceph'] += 1
 
     def apply_risk_of_preterm_respiratory_distress_syndrome(self, child_id):
         """
@@ -634,14 +458,11 @@ class NewbornOutcomes(Module):
         :param child_id: child_id
         """
         df = self.sim.population.props
-        child = df.loc[child_id]
 
-        # Ensure only preterm infants have risk of RDS applied
-        if not child.nb_early_preterm and not child.nb_late_preterm:
-            return
-
-        # Use the linear model to calculate individual risk and make changes
-        if self.eval(self.nb_linear_models['rds_preterm'], child_id):
+        # Ensure only preterm infants have risk of RDS applied. Use the linear model to calculate individual risk and
+        # make changes
+        if (df.at[child_id, 'nb_early_preterm'] or df.at[child_id, 'nb_late_preterm']) and \
+           self.eval(self.nb_linear_models['rds_preterm'], child_id):
             df.at[child_id, 'nb_preterm_respiratory_distress'] = True
             self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['respiratory_distress_syndrome'] += 1
 
@@ -652,7 +473,6 @@ class NewbornOutcomes(Module):
         :param child_id: child_id
         """
         df = self.sim.population.props
-        params = self.current_parameters
 
         # We assume all newborns with encephalopathy and respiratory distress syndrome will require some form of
         # resuscitation and will not be effectively breathing at birth
@@ -661,7 +481,7 @@ class NewbornOutcomes(Module):
 
         # Otherwise we use a probability to demonstrate risk of inadequate breathing due to other causes not
         # explicitly modelled
-        elif self.rng.random_sample() < params['prob_failure_to_transition']:
+        elif self.rng.random_sample() < self.current_parameters['prob_failure_to_transition']:
             df.at[child_id, 'nb_not_breathing_at_birth'] = True
             self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['not_breathing_at_birth'] += 1
 
@@ -671,31 +491,27 @@ class NewbornOutcomes(Module):
          newborn attends is randomly spread across the first week of life
         :param individual_id: individual_id
         """
-        nci = self.newborn_care_info
         df = self.sim.population.props
-        params = self.current_parameters
 
         # Only run this function on newborns are yet to reach the postnatal period
-        if nci[individual_id]['passed_through_week_one']:
+        if self.newborn_care_info[individual_id]['passed_through_week_one']:
             return
 
-        days_post_birth_td = self.sim.date - df.at[individual_id, 'date_of_birth']
-        days_post_birth_int = int(days_post_birth_td / np.timedelta64(1, 'D'))
+        days_post_birth_int = int((self.sim.date - df.at[individual_id, 'date_of_birth']) / np.timedelta64(1, 'D'))
 
         # Ensure that these newborns are less than one week old and scheduled the event accordingly
         if not days_post_birth_int < 6:
             logger.info(key='error', data=f'Child {individual_id} was older than 6 days when '
                                           f'PostnatalWeekOneNeonatalEvent was scheduled')
 
-        day_for_event = int(self.rng.choice([2, 3, 4, 5, 6], p=params['prob_day_reaches_week_one_event']))
+        day_for_event = int(self.rng.choice([2, 3, 4, 5, 6], p=self.current_parameters['prob_day_reaches_week_one_event']))
 
         # Ensure no newborns go to this event after week 1
         if day_for_event + days_post_birth_int > 6:
             day_for_event = 1
 
-        self.sim.schedule_event(
-            PostnatalWeekOneNeonatalEvent(self.sim.modules['PostnatalSupervisor'], individual_id),
-            self.sim.date + DateOffset(days=day_for_event))
+        self.sim.schedule_event(PostnatalWeekOneNeonatalEvent(self.sim.modules['PostnatalSupervisor'], individual_id),
+                                self.sim.date + DateOffset(days=day_for_event))
 
     def set_death_status(self, individual_id):
         """
@@ -704,7 +520,6 @@ class NewbornOutcomes(Module):
          was the primary cause of death. This information is logged and the death event is scheduled.
         :param individual_id: individual_id
         """
-
         df = self.sim.population.props
         nci = self.newborn_care_info
         mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
@@ -717,7 +532,6 @@ class NewbornOutcomes(Module):
 
         # If a cause is returned death is scheduled
         if potential_cause_of_death:
-
             df.at[individual_id, 'nb_death_after_birth'] = True
 
             if individual_id in nci:
@@ -725,31 +539,20 @@ class NewbornOutcomes(Module):
 
             # If the death is associated with prematurity we scatter those deaths across the first 2 weeks
             if potential_cause_of_death == 'preterm_other':
-                random_draw = self.rng.choice([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
-                                              p=params['prob_preterm_death_by_day'])
-                death_date = self.sim.date + DateOffset(days=int(random_draw))
+                death_date = self.sim.date + DateOffset(days=int(self.rng.choice(
+                    list(range(15)), p=params['prob_preterm_death_by_day'])))
 
             # Similarly, if death is associated with congential anomaly we schedule death across the life coarse to
-            # align with GBD estimates
+            # align with GBD estimates (with the minimum and maximum number of days within the age group defined to
+            # allow for random distribution within each group)
             elif 'anomaly' in potential_cause_of_death:
-
-                # Generate the minimum and maximum number of days within the age group to allow for random
-                # distribution within each group
-                days_per_age_group = \
-                    {'early_n': [0, 6],
-                     'late_n': [7, 28],
-                     'post_n': [29, 364],
-                     '1-4': [DAYS_IN_YEAR, ((5 * DAYS_IN_YEAR) - 1)],
-                     '5-9': [(5 * DAYS_IN_YEAR), ((10 * DAYS_IN_YEAR) - 1)],
-                     '10-14': [(10 * DAYS_IN_YEAR), ((15 * DAYS_IN_YEAR) - 1)],
-                     '15-69': [(15 * DAYS_IN_YEAR), ((70 * DAYS_IN_YEAR) - 1)]}
+                days_per_age_group = {
+                    'early_n': [0, 6], 'late_n': [7, 28], 'post_n': [29, 364],
+                    **{f'{start}-{end}': [start * DAYS_IN_YEAR, ((end + 1) * DAYS_IN_YEAR) - 1]
+                       for start, end in ((1, 4), (5, 9), (10, 14), (15, 69))}}
 
                 random_draw = self.rng.choice(list(days_per_age_group.keys()), p=params['prob_cba_death_by_age_group'])
-
-                onset_day = self.rng.randint(days_per_age_group[random_draw][0],
-                                             days_per_age_group[random_draw][1])
-
-                death_date = self.sim.date + DateOffset(days=onset_day)
+                death_date = self.sim.date + DateOffset(days=self.rng.randint(*days_per_age_group[random_draw]))
 
             else:
                 death_date = self.sim.date
@@ -763,16 +566,15 @@ class NewbornOutcomes(Module):
             df.at[individual_id, 'pn_sepsis_late_neonatal'] = False
 
         # Finally we schedule the postnatal week one event
-        if individual_id in nci:
-            if not nci[individual_id]['passed_through_week_one']:
-                self.scheduled_week_one_postnatal_event(individual_id)
+        if individual_id in nci and not nci[individual_id]['passed_through_week_one']:
+            self.scheduled_week_one_postnatal_event(individual_id)
 
         # We now delete the MNI dictionary for mothers who have died in labour but their children have survived,
         # this is done here as we use variables from the mni as predictors in some of the above equations
         mother_id = df.loc[individual_id, 'mother_id']
         if not df.at[mother_id, 'is_alive']:
             if (mother_id in mni and (not df.at[mother_id, 'ps_multiple_pregnancy'] or
-               (df.at[mother_id, 'ps_multiple_pregnancy'] and (mni[mother_id]['twin_count'] == 2)))):
+                                      (mni[mother_id]['twin_count'] == 2))):
                 del mni[mother_id]
 
     def set_disability_status(self, individual_id):
@@ -785,63 +587,41 @@ class NewbornOutcomes(Module):
         nci = self.newborn_care_info
         params = self.current_parameters
         df = self.sim.population.props
-        child = df.loc[individual_id]
+        child = get_person_properties(df, individual_id, ['nb_early_onset_neonatal_sepsis', 'nb_encephalopathy'])
 
         logger.debug(key='message', data=f'Child {individual_id} will have now their DALYs calculated following '
                                          f'complications after birth')
 
-        # No available data to differentiate between probability of mild_motor_and_cog and mild_motor for any condition
-
         if individual_id not in nci:
             return
 
-        if nci[individual_id]['ga_at_birth'] < 32:
-            if self.rng.random_sample() < params['prob_mild_disability_preterm_<32weeks']:
-                df.at[individual_id, 'nb_preterm_birth_disab'] = self.rng.choice(
-                    ('mild_motor_and_cog', 'mild_motor'), p=params['prob_dist_mild_disability_preterm_<32weeks'])
+        # No available data to differentiate between probability of mild_motor_and_cog and mild_motor for any condition
+        def apply_risk_of_disability(column, mild, mod_severe):
+            if self.rng.random_sample() < params[f'prob_{mild}']:
+                df.at[individual_id, column] = self.rng.choice(('mild_motor_and_cog', 'mild_motor'),
+                                                               p=params[f'prob_dist_{mild}'])
+            elif self.rng.random_sample() < params[f'prob_{mod_severe}']:
+                df.at[individual_id, column] = self.rng.choice(('moderate_motor', 'severe_motor'),
+                                                               p=params[f'prob_dist_{mod_severe}'])
 
-            elif self.rng.random_sample() < params['prob_mod_severe_disability_preterm_<32weeks']:
-                df.at[individual_id, 'nb_preterm_birth_disab'] = self.rng.choice(
-                    ('moderate_motor', 'severe_motor'), p=params['prob_dist_mod_severe_disability_preterm_<32weeks'])
+        if nci[individual_id]['ga_at_birth'] < 37:
+            gestation, timing = ('<32weeks', 'early') if nci[individual_id]['ga_at_birth'] < 32 else ('32_36weeks', 'late')
+            apply_risk_of_disability('nb_preterm_birth_disab', f'mild_disability_preterm_{gestation}',
+                                     f'mod_severe_disability_preterm_{gestation}')
 
             # Determine if surviving preterm neonate will develop retinopathy and its severity
-            if self.rng.random_sample() < params['prob_retinopathy_preterm_early']:
-                df.at[individual_id, 'nb_retinopathy_prem'] = self.rng.choice(
-                    ('none', 'mild', 'moderate', 'severe', 'blindness'),
-                    p=params['prob_retinopathy_severity_no_treatment'])
-
-        elif 32 <= nci[individual_id]['ga_at_birth'] < 37:
-            if self.rng.random_sample() < params['prob_mild_disability_preterm_32_36weeks']:
-                df.at[individual_id, 'nb_preterm_birth_disab'] = self.rng.choice(
-                    ('mild_motor_and_cog', 'mild_motor'), p=params['prob_dist_mild_disability_preterm_32_36weeks'])
-
-            elif self.rng.random_sample() < params['prob_mod_severe_disability_preterm_32_36weeks']:
-                df.at[individual_id, 'nb_preterm_birth_disab'] = self.rng.choice(
-                    ('moderate_motor', 'severe_motor'), p=params['prob_dist_mod_severe_disability_preterm_32_36weeks'])
-
-            # Determine if surviving preterm  neonate will develop retinopathy and its severity
-            if self.rng.random_sample() < params['prob_retinopathy_preterm_late']:
+            if self.rng.random_sample() < params[f'prob_retinopathy_preterm_{timing}']:
                 df.at[individual_id, 'nb_retinopathy_prem'] = self.rng.choice(
                     ('none', 'mild', 'moderate', 'severe', 'blindness'),
                     p=params['prob_retinopathy_severity_no_treatment'])
 
         if child.nb_encephalopathy != 'none':
-            if self.rng.random_sample() < params['prob_mild_impairment_post_enceph']:
-                df.at[individual_id, 'nb_encephalopathy_disab'] = self.rng.choice(
-                    ('mild_motor_and_cog', 'mild_motor'), p=params['prob_dist_mild_impairment_post_enceph'])
-
-            elif self.rng.random_sample() < params['prob_mod_severe_impairment_post_enceph']:
-                df.at[individual_id, 'nb_encephalopathy_disab'] = self.rng.choice(
-                    ('moderate_motor', 'severe_motor'), p=params['prob_dist_mod_severe_impairment_post_enceph'])
+            apply_risk_of_disability('nb_encephalopathy_disab', 'mild_impairment_post_enceph',
+                                     'mod_severe_impairment_post_enceph')
 
         if child.nb_early_onset_neonatal_sepsis or nci[individual_id]['sepsis_postnatal']:
-            if self.rng.random_sample() < params['prob_mild_impairment_post_sepsis']:
-                df.at[individual_id, 'nb_neonatal_sepsis_disab'] = self.rng.choice(
-                    ('mild_motor_and_cog', 'mild_motor'), p=params['prob_dist_mild_impairment_post_sepsis'])
-
-            elif self.rng.random_sample() < params['prob_mod_severe_impairment_post_sepsis']:
-                df.at[individual_id, 'nb_neonatal_sepsis_disab'] = self.rng.choice(
-                    ('moderate_motor', 'severe_motor'), p=params['prob_dist_mod_severe_impairment_post_sepsis'])
+            apply_risk_of_disability('nb_neonatal_sepsis_disab', 'mild_impairment_post_sepsis',
+                                     'mod_severe_impairment_post_sepsis')
 
         del nci[individual_id]
 
@@ -859,18 +639,13 @@ class NewbornOutcomes(Module):
         person_id = hsi_event.target
         cons = self.item_codes_nb_consumables
 
-        # ---------------------------------- VITAMIN D AND EYE CARE -----------------------------------------------
-        # We define the consumables
+        # We define the consumables. If they are available the intervention is delivered, there is limited evidence of
+        # the effect of these interventions so currently we are just mapping the consumables
         avail_eyecare = hsi_event.get_consumables(item_codes=cons['eye_care'])
         avail_vit_k = hsi_event.get_consumables(item_codes=cons['vitamin_k'],
                                                 optional_item_codes=cons['iv_drug_equipment'])
-
-        # If they are available the intervention is delivered, there is limited evidence of the effect of these
-        # interventions so currently we are just mapping the consumables
         if avail_eyecare:
             nci[person_id]['tetra_eye_d'] = True
-
-        # This process is repeated for vitamin K
         if avail_vit_k:
             nci[person_id]['vit_k'] = True
 
@@ -885,11 +660,12 @@ class NewbornOutcomes(Module):
         params = self.current_parameters
         mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
         mother_id = df.at[person_id, 'mother_id']
+        twins = df.at[mother_id, 'ps_multiple_pregnancy']
+        first_twin = twins and mni[mother_id]['twin_count'] == 1
 
         # We determine breastfeeding for non-twins or first born twins (second born twins will match first born for
         # breastfeeding type)
-        if not df.at[person_id, 'nb_is_twin'] or (df.at[mother_id, 'ps_multiple_pregnancy'] and
-                                                  mni[mother_id]['twin_count'] == 1):
+        if not df.at[person_id, 'nb_is_twin'] or first_twin:
 
             # First we determine the 'type' of breastfeeding this newborn will receive
             random_draw = self.rng.choice(('none', 'non_exclusive', 'exclusive'), p=params['prob_breastfeeding_type'])
@@ -897,19 +673,18 @@ class NewbornOutcomes(Module):
 
             # For newborns that are breastfed, we apply a probability that breastfeeding was initiated within one hour.
             # This varies between home births and facility deliveries
-            if df.at[person_id, 'nb_breastfeeding_status'] != 'none':
-
-                if self.rng.random_sample() < params[f'prob_early_breastfeeding_{birth_setting}']:
-                    df.at[person_id, 'nb_early_init_breastfeeding'] = True
+            if df.at[person_id, 'nb_breastfeeding_status'] != 'none' and \
+               self.rng.random_sample() < params[f'prob_early_breastfeeding_{birth_setting}']:
+                df.at[person_id, 'nb_early_init_breastfeeding'] = True
 
             # We store the breastfeeding information of the first twin in a twin pair to ensure twins have the same
             # breastfeeding status
-            if df.at[mother_id, 'ps_multiple_pregnancy'] and mni[mother_id]['twin_count'] == 1:
+            if first_twin:
                 mni[mother_id]['bf_status_twin_one'] = random_draw
                 mni[mother_id]['eibf_status_twin_one'] = df.at[person_id, 'nb_early_init_breastfeeding']
 
         # Here we set the breastfeeding status of any second born twins
-        elif df.at[mother_id, 'ps_multiple_pregnancy'] and mni[mother_id]['twin_count'] == 2:
+        elif twins and mni[mother_id]['twin_count'] == 2:
             df.at[person_id, 'nb_breastfeeding_status'] = mni[mother_id]['bf_status_twin_one']
             df.at[person_id, 'nb_early_init_breastfeeding'] = mni[mother_id]['eibf_status_twin_one']
 
@@ -927,20 +702,11 @@ class NewbornOutcomes(Module):
         :param hsi_event: The HSI event in which this function is called
         (HSI_NewbornOutcomes_CareOfTheNewbornBySkilledAttendant)
         """
-        df = self.sim.population.props
-        person_id = hsi_event.target
-        params = self.current_parameters
-
-        if (df.at[person_id, 'nb_low_birth_weight_status'] != 'normal_birth_weight') or \
-           (df.at[person_id, 'nb_low_birth_weight_status'] != 'macrosomia'):
-
-            kmc_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='kmc', hsi_event=hsi_event, q_param=[params['prob_kmc_available']])
-
-            # Check KMC can be delivered
-            if kmc_delivered:
-                # Store treatment as a property of the newborn used to apply treatment effect
-                df.at[person_id, 'nb_kangaroo_mother_care'] = True
+        # n.b. KMC is currently considered for all newborns regardless of birth weight. Check KMC can be delivered and
+        # if so store treatment as a property of the newborn used to apply treatment effect
+        if pregnancy_helper_functions.check_int_deliverable(
+           self, int_name='kmc', hsi_event=hsi_event, q_param=[self.current_parameters['prob_kmc_available']]):
+            self.sim.population.props.at[hsi_event.target, 'nb_kangaroo_mother_care'] = True
 
     def hiv_screening_for_at_risk_newborns(self, child_id):
         """
@@ -948,9 +714,8 @@ class NewbornOutcomes(Module):
          treatment is managed within the HIV module
         :param child_id: child_id
         """
-        df = self.sim.population.props
         child_id = int(child_id)
-        mother_id = df.at[child_id, 'mother_id']
+        mother_id = self.sim.population.props.at[child_id, 'mother_id']
 
         if 'Hiv' in self.sim.modules:
             # schedule test if child not already diagnosed and mother is known hiv+
@@ -961,8 +726,7 @@ class NewbornOutcomes(Module):
         This function manages the diagnosis of failure to transition/encephalopathy and the administration of neonatal
         resuscitation for neonates delivered in a facility. It is called by the on_birth function depending on if a
         mother delivered in a facility
-        :param hsi_event: The HSI event in which this function is called
-        (HSI_NewbornOutcomes_CareOfTheNewbornBySkilledAttendant)
+        :param person_id: person_id
         """
         df = self.sim.population.props
         mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
@@ -975,7 +739,6 @@ class NewbornOutcomes(Module):
         if df.at[person_id, 'nb_not_breathing_at_birth']:
             if mni[mother_id]['neo_will_receive_resus_if_needed']:
                 df.at[person_id, 'nb_received_neonatal_resus'] = True
-                # pregnancy_helper_functions.log_met_need(self, 'neo_resus', hsi_event)
             else:
                 self.apply_risk_of_encephalopathy(person_id, timing='after_birth')
 
@@ -990,37 +753,22 @@ class NewbornOutcomes(Module):
         df = self.sim.population.props
         person_id = int(hsi_event.target)
         l_params = self.sim.modules['Labour'].current_parameters
-        pnc_location = 'hc' if facility_type == '1a' else 'hp'
+        cons = self.item_codes_nb_consumables
 
         # We assume that only hospitals are able to deliver full supportive care for neonatal sepsis, full supportive
-        # care evokes a stronger treatment effect than injectable antibiotics alone
-
+        # care evokes a stronger treatment effect than injectable antibiotics alone (delivered at health centres)
         if df.at[person_id, 'nb_early_onset_neonatal_sepsis'] or df.at[person_id, 'pn_sepsis_late_neonatal'] or\
            df.at[person_id, 'pn_sepsis_early_neonatal']:
-
-            if facility_type != '1a':
-
-                neo_sepsis_treatment_delivered = pregnancy_helper_functions.check_int_deliverable(
-                    self, int_name='neo_sepsis_treatment_supp_care', hsi_event=hsi_event,
-                    q_param=[l_params['prob_hcw_avail_iv_abx'], l_params[f'mean_hcw_competence_{pnc_location}']],
-                    cons=self.item_codes_nb_consumables['sepsis_supportive_care_core'],
-                    opt_cons=self.item_codes_nb_consumables['sepsis_supportive_care_optional'],
-                    equipment={'Drip stand', 'Infusion pump'})
-
-                if neo_sepsis_treatment_delivered:
-                    df.at[person_id, 'nb_supp_care_neonatal_sepsis'] = True
-
-            # The same pattern is then followed for health centre care
-            else:
-                neo_sepsis_treatment_delivered = pregnancy_helper_functions.check_int_deliverable(
-                    self, int_name='neo_sepsis_treatment_abx', hsi_event=hsi_event,
-                    q_param=[l_params['prob_hcw_avail_iv_abx'], l_params[f'mean_hcw_competence_{pnc_location}']],
-                    cons=self.item_codes_nb_consumables['sepsis_abx'],
-                    opt_cons=self.item_codes_nb_consumables['iv_drug_equipment'],
-                    equipment={'Drip stand', 'Infusion pump'})
-
-                if neo_sepsis_treatment_delivered:
-                    df.at[person_id, 'nb_inj_abx_neonatal_sepsis'] = True
+            hc = facility_type == '1a'
+            if pregnancy_helper_functions.check_int_deliverable(
+                self, int_name='neo_sepsis_treatment_abx' if hc else 'neo_sepsis_treatment_supp_care',
+                hsi_event=hsi_event,
+                q_param=[l_params['prob_hcw_avail_iv_abx'], l_params[f'mean_hcw_competence_{"hc" if hc else "hp"}']],
+                cons=cons['sepsis_abx' if hc else 'sepsis_supportive_care_core'],
+                opt_cons=cons['iv_drug_equipment' if hc else 'sepsis_supportive_care_optional'],
+                equipment={'Drip stand', 'Infusion pump'}
+            ):
+                df.at[person_id, 'nb_inj_abx_neonatal_sepsis' if hc else 'nb_supp_care_neonatal_sepsis'] = True
 
     def link_twins(self, child_one, child_two, mother_id):
         """
@@ -1036,12 +784,9 @@ class NewbornOutcomes(Module):
         df.at[mother_id, 'ps_multiple_pregnancy'] = False
 
         #  log the twin pair
-        twin_birth = {'twin_1_id': child_one,
-                      'twin_2_id': child_two,
-                      'mother_id': mother_id,
-                      'date_of_delivery': self.sim.date}
-
-        logger.info(key='twin_birth', data=twin_birth, description='A record of each birth of twin pairs')
+        logger.info(key='twin_birth', data={'twin_1_id': child_one, 'twin_2_id': child_two, 'mother_id': mother_id,
+                                            'date_of_delivery': self.sim.date},
+                    description='A record of each birth of twin pairs')
         self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['twin_birth'] += 1
 
         # Finally we log the second live birth and add another to the womans parity
@@ -1060,13 +805,9 @@ class NewbornOutcomes(Module):
         m = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info[mother_id]
         nci = self.newborn_care_info
 
-        if df.at[child_id, 'nb_early_onset_neonatal_sepsis'] or \
-            (df.at[child_id, 'nb_encephalopathy'] != 'none') or \
-            df.at[child_id, 'nb_early_preterm'] or \
-           df.at[child_id, 'nb_late_preterm']:
-
+        if df.at[child_id, 'nb_early_onset_neonatal_sepsis'] or (df.at[child_id, 'nb_encephalopathy'] != 'none') or \
+           df.at[child_id, 'nb_early_preterm'] or df.at[child_id, 'nb_late_preterm']:
             care_seeking = params['prob_care_seeking_for_complication']
-
         else:
             care_seeking = params['prob_pnc_check_newborn']
 
@@ -1083,9 +824,8 @@ class NewbornOutcomes(Module):
                 if df.at[mother_id, 'ps_multiple_pregnancy'] and (m['twin_count'] == 1):
                     m['pnc_twin_one'] = 'early'
 
-                early_event = HSI_NewbornOutcomes_ReceivesPostnatalCheck(module=self, person_id=child_id)
                 self.sim.modules['HealthSystem'].schedule_hsi_event(
-                    early_event, priority=0,
+                    HSI_NewbornOutcomes_ReceivesPostnatalCheck(module=self, person_id=child_id), priority=0,
                     topen=self.sim.date + pd.DateOffset(days=params['postnatal_check_early_event_min_days']),
                     tclose=self.sim.date + pd.DateOffset(days=params['postnatal_check_early_event_max_days']))
 
@@ -1104,37 +844,12 @@ class NewbornOutcomes(Module):
         """
         df = self.sim.population.props
         nci = self.newborn_care_info
+        counter = self.sim.modules['PregnancySupervisor'].mnh_outcome_counter
 
         if mother_id < 0:  # select direct births
             # The child has been born without a mother identified (from contraception.DirectBirth), so give the child
             # the default properties:
-            child = {
-                'nb_is_twin': False,
-                'nb_twin_sibling_id': -1,
-                'nb_early_preterm': False,
-                'nb_late_preterm': False,
-                'nb_preterm_birth_disab': 'none',
-                'nb_congenital_anomaly': 0,
-                'nb_early_onset_neonatal_sepsis': False,
-                'nb_inj_abx_neonatal_sepsis': False,
-                'nb_supp_care_neonatal_sepsis': False,
-                'nb_neonatal_sepsis_disab': 'none',
-                'nb_preterm_respiratory_distress': False,
-                'nb_not_breathing_at_birth': False,
-                'nb_received_neonatal_resus': False,
-                'nb_encephalopathy': 'none',
-                'nb_encephalopathy_disab': 'none',
-                'nb_retinopathy_prem': 'none',
-                'nb_low_birth_weight_status': 'normal_birth_weight',
-                'nb_size_for_gestational_age': 'average_for_gestational_age',
-                'nb_early_init_breastfeeding': False,
-                'nb_breastfeeding_status': 'none',
-                'nb_kangaroo_mother_care': False,
-                'nb_clean_birth': False,
-                'nb_death_after_birth': False,
-                'nb_pnc_check': 0
-            }
-            df.loc[child_id, child.keys()] = child.values()
+            df.loc[child_id, PROPERTY_DEFAULTS.keys()] = PROPERTY_DEFAULTS.values()
             return
 
         self.sim.modules['Labour'].further_on_birth_labour(mother_id)
@@ -1143,60 +858,35 @@ class NewbornOutcomes(Module):
 
         # For twins, each baby has the 'twin_count' variable updated to ensure certain processes are/are not repeated
         # for each birth
-        if df.at[mother_id, 'ps_multiple_pregnancy'] and m['twin_count'] == 0:
-            df.at[child_id, 'nb_is_twin'] = True
-            m['twin_count'] = 1
-            if m['single_twin_still_birth']:
-                df.at[child_id, 'nb_twin_sibling_id'] = -1
-
-        elif df.at[mother_id, 'ps_multiple_pregnancy'] and (m['twin_count'] == 1):
-            df.at[child_id, 'nb_is_twin'] = True
-            m['twin_count'] = 2
-
-        elif not df.at[mother_id, 'ps_multiple_pregnancy']:
+        if df.at[mother_id, 'ps_multiple_pregnancy']:
+            if m['twin_count'] in (0, 1):
+                df.at[child_id, 'nb_is_twin'] = True
+                m['twin_count'] += 1
+                if m['twin_count'] == 1 and m['single_twin_still_birth']:
+                    df.at[child_id, 'nb_twin_sibling_id'] = -1
+        else:
             df.at[child_id, 'nb_is_twin'] = False
             df.at[child_id, 'nb_twin_sibling_id'] = -1
 
-        df.at[child_id, 'nb_early_preterm'] = False
-        df.at[child_id, 'nb_late_preterm'] = False
-        df.at[child_id, 'nb_preterm_birth_disab'] = 'none'
-        df.at[child_id, 'nb_congenital_anomaly'] = 0
-        df.at[child_id, 'nb_early_onset_neonatal_sepsis'] = False
-        df.at[child_id, 'nb_inj_abx_neonatal_sepsis'] = False
-        df.at[child_id, 'nb_supp_care_neonatal_sepsis'] = False
-        df.at[child_id, 'nb_neonatal_sepsis_disab'] = 'none'
-        df.at[child_id, 'nb_preterm_respiratory_distress'] = False
-        df.at[child_id, 'nb_not_breathing_at_birth'] = False
-        df.at[child_id, 'nb_received_neonatal_resus'] = False
-        df.at[child_id, 'nb_encephalopathy'] = 'none'
-        df.at[child_id, 'nb_encephalopathy_disab'] = 'none'
-        df.at[child_id, 'nb_retinopathy_prem'] = 'none'
+        for col, value in PROPERTY_DEFAULTS.items():
+            if col not in ('nb_is_twin', 'nb_twin_sibling_id', 'nb_low_birth_weight_status',
+                           'nb_size_for_gestational_age'):
+                df.at[child_id, col] = value
 
-        # Set the childs birthweight, decided in the labour module, and log accordingly
-        df.at[child_id, 'nb_low_birth_weight_status'] = mni[mother_id]['birth_weight']
-
-        if (df.at[child_id, 'nb_low_birth_weight_status'] == 'low_birth_weight') or\
-            (df.at[child_id, 'nb_low_birth_weight_status'] == 'very_low_birth_weight') or\
-           (df.at[child_id, 'nb_low_birth_weight_status'] == 'extremely_low_birth_weight'):
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['low_birth_weight'] += 1
-
+        # Set the childs birthweight and size, decided in the labour module, and log accordingly
+        df.at[child_id, 'nb_low_birth_weight_status'] = m['birth_weight']
+        if df.at[child_id, 'nb_low_birth_weight_status'] in ('low_birth_weight', 'very_low_birth_weight',
+                                                             'extremely_low_birth_weight'):
+            counter['low_birth_weight'] += 1
         elif df.at[child_id, 'nb_low_birth_weight_status'] == 'macrosomia':
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['macrosomia'] += 1
+            counter['macrosomia'] += 1
 
-        df.at[child_id, 'nb_size_for_gestational_age'] = mni[mother_id]['birth_size']
+        df.at[child_id, 'nb_size_for_gestational_age'] = m['birth_size']
         if df.at[child_id, 'nb_size_for_gestational_age'] == 'small_for_gestational_age':
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['small_for_gestational_age'] += 1
-
-        df.at[child_id, 'nb_early_init_breastfeeding'] = False
-        df.at[child_id, 'nb_breastfeeding_status'] = 'none'
-        df.at[child_id, 'nb_kangaroo_mother_care'] = False
-        df.at[child_id, 'nb_clean_birth'] = False
-        df.at[child_id, 'nb_death_after_birth'] = False
-        df.at[child_id, 'nb_pnc_check'] = 0
+            counter['small_for_gestational_age'] += 1
 
         # 'Category' of prematurity (early/late) is stored as a temporary property of the mother via the MNI dictionary
-        # generated in labour (this is because some interventions delivered to the mother are based on prematurity)
-
+        # generated in labour (this is because some interventions delivered to the mother are based on prematurity).
         # We now store a newborns 'category of prematurity' within the main data frame
         if m['labour_state'] == 'early_preterm_labour':
             df.at[child_id, 'nb_early_preterm'] = True
@@ -1204,24 +894,18 @@ class NewbornOutcomes(Module):
         if m['labour_state'] == 'late_preterm_labour':
             df.at[child_id, 'nb_late_preterm'] = True
 
-        # Check no children born at term or postterm women are incorrectly categorised as preterm
-        if (m['labour_state'] == 'term_labour') or (m['labour_state'] == 'postterm_labour'):
-            if df.at[child_id, 'nb_early_preterm'] or df.at[child_id, 'nb_late_preterm']:
-                logger.info(key='error', data=f'Child {child_id} has been registered as preterm despite their mother '
-                                              f'delivering at term')
-
         if df.at[child_id, 'is_alive']:
 
             #  Next we populate the newborn info dictionary with relevant parameters
             nci[child_id] = {'ga_at_birth': int(df.at[mother_id, 'ps_gestational_age_in_weeks']),
-                             'maternal_chorio': mni[mother_id]['chorio_in_preg'],
+                             'maternal_chorio': m['chorio_in_preg'],
                              'maternal_gest_diab': df.at[mother_id, 'ps_gest_diab'],
                              'vit_k': False,
                              'tetra_eye_d': False,
                              'proph_abx': False,
-                             'abx_for_prom_given': mni[mother_id]['abx_for_prom_given'],
-                             'corticosteroids_given': mni[mother_id]['corticosteroids_given'],
-                             'delivery_setting': mni[mother_id]['delivery_setting'],
+                             'abx_for_prom_given': m['abx_for_prom_given'],
+                             'corticosteroids_given': m['corticosteroids_given'],
+                             'delivery_setting': m['delivery_setting'],
                              'cause_of_death_after_birth': [],
                              'sepsis_postnatal': False,
                              'passed_through_week_one': False,
@@ -1232,50 +916,36 @@ class NewbornOutcomes(Module):
                 logger.info(key='error', data=f'Child {child_id} does not have a delivery setting stored')
 
             # Assume all neonates who are born to mothers who receive clean birth practices benifit
-            if mni[mother_id]['clean_birth_practices']:
+            if m['clean_birth_practices']:
                 df.at[child_id, 'nb_clean_birth'] = True
 
-            # --------------------------------------- Breastfeeding -------------------------------------------------
-            # Check see if this newborn will start breastfeeding
-            if m['delivery_setting'] == 'home_birth':
-                self.breast_feeding(child_id, birth_setting='hb')  # hb = home birth
-            else:
-                self.breast_feeding(child_id, birth_setting='hf')  # hf = health facility
+            # Check see if this newborn will start breastfeeding (hb = home birth, hf = health facility)
+            self.breast_feeding(child_id, birth_setting='hb' if m['delivery_setting'] == 'home_birth' else 'hf')
 
             # ====================================== COMPLICATIONS ====================================================
             # Here we apply risk of complications following birth -first we determine if this child has been born with
-            # a congenital anomaly
+            # a congenital anomaly, then for all preterm newborns we apply a risk of respiratory distress syndrome, and
+            # finally apply risk of infect, encephalopathy and respiratory depression
             self.apply_risk_of_congenital_anomaly(child_id)
-
-            # Next, for all preterm newborns we apply a risk of respiratory distress syndrome
-            if df.at[child_id, 'nb_early_preterm'] or df.at[child_id, 'nb_late_preterm']:
-                self.apply_risk_of_preterm_respiratory_distress_syndrome(child_id)
-
-            # Finally apply risk of infect, encephalopathy and respiratory depression
+            self.apply_risk_of_preterm_respiratory_distress_syndrome(child_id)
             self.apply_risk_of_neonatal_infection_and_sepsis(child_id)
             self.apply_risk_of_encephalopathy(child_id, timing='on_birth')
             self.apply_risk_of_not_breathing_at_birth(child_id)
 
-            # Neonates who were delivered in a facility are automatically scheduled to receive care at birth at the
-            # same level of facility that they were delivered in
-
             # ===================================== HSI SCHEDULING ====================================================
-            # If delivered in a health facility schedule immediate post-delivery care
             # Check if PNC will occur
             self.schedule_pnc(child_id)
 
+            # If delivered in a health facility apply effect of resus for those who both required and received this
+            # intervention
             if m['delivery_setting'] != 'home_birth':
-                # Apply effect of resus for those who both required and received this intervention
                 self.apply_effect_of_neonatal_resus(child_id)
 
             if not nci[child_id]['will_receive_pnc'] == 'early':
                 self.set_death_status(child_id)
 
         # Finally we call the following functions to conduct logging/update variables related to pregnancy
-        if not df.at[mother_id, 'ps_multiple_pregnancy'] or\
-            (df.at[mother_id, 'ps_multiple_pregnancy'] and (m['twin_count'] == 2)) or \
-           (df.at[mother_id, 'ps_multiple_pregnancy'] and m['single_twin_still_birth']):
-
+        if not df.at[mother_id, 'ps_multiple_pregnancy'] or (m['twin_count'] == 2) or m['single_twin_still_birth']:
             self.sim.modules['PregnancySupervisor'].further_on_birth_pregnancy_supervisor(mother_id)
             self.sim.modules['PostnatalSupervisor'].further_on_birth_postnatal_supervisor(mother_id)
             self.sim.modules['CareOfWomenDuringPregnancy'].further_on_birth_care_of_women_in_pregnancy(mother_id)
@@ -1294,40 +964,30 @@ class NewbornOutcomes(Module):
         df = self.sim.population.props
         p = self.parameters['nb_daly_weights']
 
+        def motor_weights(condition):
+            return {'none': 0, 'mild_motor': p[f'mild_motor_{condition}'],
+                    'mild_motor_and_cog': p[f'mild_motor_cognitive_{condition}'],
+                    'moderate_motor': p[f'moderate_motor_{condition}'], 'severe_motor': p[f'severe_motor_{condition}']}
+
         # Disability properties are mapped to DALY weights and stored for the health burden module
-        health_values_1 = df.loc[df.is_alive, 'nb_retinopathy_prem'].map(
-                    {'none': 0, 'mild': p['mild_vision_rptb'], 'moderate': p['moderate_vision_rptb'],
-                     'severe': p['severe_vision_rptb'], 'blindness': p['blindness_rptb']})
-        health_values_1.name = 'Retinopathy of Prematurity'
-        health_values_1 = pd.to_numeric(health_values_1)
+        health_values = []
+        for column, name, weights in [
+            ('nb_retinopathy_prem', 'Retinopathy of Prematurity',
+             {'none': 0, 'mild': p['mild_vision_rptb'], 'moderate': p['moderate_vision_rptb'],
+              'severe': p['severe_vision_rptb'], 'blindness': p['blindness_rptb']}),
+            ('nb_encephalopathy_disab', 'Neonatal Encephalopathy', motor_weights('enceph')),
+            ('nb_neonatal_sepsis_disab', 'Neonatal Sepsis Long term Disability', motor_weights('sepsis')),
+            ('nb_preterm_birth_disab', 'Preterm Birth Disability', motor_weights('preterm'))
+        ]:
+            values = df.loc[df.is_alive, column].map(weights)
+            values.name = name
+            health_values.append(pd.to_numeric(values).loc[df.is_alive])
 
-        health_values_2 = df.loc[df.is_alive, 'nb_encephalopathy_disab'].map(
-            {'none': 0, 'mild_motor': p['mild_motor_enceph'], 'mild_motor_and_cog': p['mild_motor_cognitive_enceph'],
-             'moderate_motor': p['moderate_motor_enceph'], 'severe_motor': p['severe_motor_enceph']})
-        health_values_2.name = 'Neonatal Encephalopathy'
-        health_values_2 = pd.to_numeric(health_values_2)
-
-        health_values_3 = df.loc[df.is_alive, 'nb_neonatal_sepsis_disab'].map(
-            {'none': 0, 'mild_motor': p['mild_motor_sepsis'], 'mild_motor_and_cog': p['mild_motor_cognitive_sepsis'],
-             'moderate_motor': p['moderate_motor_sepsis'], 'severe_motor': p['severe_motor_sepsis']})
-        health_values_3.name = 'Neonatal Sepsis Long term Disability'
-        health_values_3 = pd.to_numeric(health_values_3)
-
-        health_values_4 = df.loc[df.is_alive, 'nb_preterm_birth_disab'].map(
-            {'none': 0, 'mild_motor': p['mild_motor_preterm'], 'mild_motor_and_cog': p['mild_motor_cognitive_preterm'],
-             'moderate_motor': p['moderate_motor_preterm'], 'severe_motor': p['severe_motor_preterm']})
-        health_values_4.name = 'Preterm Birth Disability'
-        health_values_4 = pd.to_numeric(health_values_4)
-
-        health_values_df = pd.concat([health_values_1.loc[df.is_alive], health_values_2.loc[df.is_alive],
-                                     health_values_3.loc[df.is_alive], health_values_4.loc[df.is_alive]], axis=1)
-
+        health_values_df = pd.concat(health_values, axis=1)
         scaling_factor = (health_values_df.sum(axis=1).clip(lower=0, upper=1) /
                           health_values_df.sum(axis=1)).fillna(1.0)
 
-        health_values_df = health_values_df.multiply(scaling_factor, axis=0)
-
-        return health_values_df
+        return health_values_df.multiply(scaling_factor, axis=0)
 
     def run_if_care_of_the_receives_postnatal_check_cant_run(self, hsi_event):
         """
@@ -1337,10 +997,9 @@ class NewbornOutcomes(Module):
         :param hsi_event: HSI event in which the function has been called:
         """
         person_id = hsi_event.target
-        nci = self.newborn_care_info
         logger.debug(key='message', data=f'HSI_NewbornOutcomes_ReceivesPostnatalCheck did not run for '
                                          f'{person_id}')
-        if person_id in nci:
+        if person_id in self.newborn_care_info:
             self.set_death_status(person_id)
 
 
@@ -1368,19 +1027,15 @@ class HSI_NewbornOutcomes_ReceivesPostnatalCheck(HSI_Event, IndividualScopeEvent
             return
 
         # Run a series of checks to ensure this HSI should be running fot this individual
-        if (nci[person_id]['will_receive_pnc'] == 'early') and not nci[person_id]['passed_through_week_one']:
-            if not self.sim.date <= (df.at[person_id, 'date_of_birth'] + pd.DateOffset(days=2)):
-                logger.info(key='error', data=f'Child {person_id} arrived at early PNC too late')
+        timing = nci[person_id]['will_receive_pnc']
+        if timing in ('early', 'late') and not nci[person_id]['passed_through_week_one']:
+            day_two = df.at[person_id, 'date_of_birth'] + pd.DateOffset(days=2)
+            if (timing == 'early' and not self.sim.date <= day_two) or (timing == 'late' and not self.sim.date >= day_two):
+                logger.info(key='error', data=f'Child {person_id} arrived at {timing} PNC too '
+                                              f'{"late" if timing == "early" else "early"}')
 
             if not df.at[person_id, 'nb_pnc_check'] == 0:
-                logger.info(key='error', data=f'Child {person_id} arrived at early PNC twice')
-
-        elif nci[person_id]['will_receive_pnc'] == 'late' and not nci[person_id]['passed_through_week_one']:
-            if not self.sim.date >= (df.at[person_id, 'date_of_birth'] + pd.DateOffset(days=2)):
-                logger.info(key='error', data=f'Child {person_id} arrived at late PNC too early')
-
-            if not df.at[person_id, 'nb_pnc_check'] == 0:
-                logger.info(key='error', data=f'Child {person_id} arrived at late PNC twice')
+                logger.info(key='error', data=f'Child {person_id} arrived at {timing} PNC twice')
 
         # Log the PNC check
         logger.info(key='postnatal_check', data={'person_id': person_id,
@@ -1393,14 +1048,11 @@ class HSI_NewbornOutcomes_ReceivesPostnatalCheck(HSI_Event, IndividualScopeEvent
         # First the newborn is assessed for sepsis and treated if needed
         self.module.assessment_and_treatment_newborn_sepsis(self, self.ACCEPTED_FACILITY_LEVEL)
 
-        # Next, interventions pertaining to essential newborn care
+        # Next, interventions pertaining to essential newborn care, invitation of kangaroo mother care for small
+        # infants and HIV screening if at risk
         if df.at[person_id, 'nb_pnc_check'] == 1:
             self.module.essential_newborn_care(self)
-
-            # ...and invitation of kangaroo mother care for small infants
             self.module.kangaroo_mother_care(self)
-
-            # Finally these newborns will receive  HIV screening if at risk
             self.module.hiv_screening_for_at_risk_newborns(person_id)
 
         self.module.set_death_status(person_id)
@@ -1423,12 +1075,11 @@ class HSI_NewbornOutcomes_ReceivesPostnatalCheck(HSI_Event, IndividualScopeEvent
     def never_ran(self):
         self.module.run_if_care_of_the_receives_postnatal_check_cant_run(self)
 
-    def did_not_run(self):
-        self.module.run_if_care_of_the_receives_postnatal_check_cant_run(self)
-        return False
+    not_available = never_ran
 
-    def not_available(self):
-        self.module.run_if_care_of_the_receives_postnatal_check_cant_run(self)
+    def did_not_run(self):
+        self.never_ran()
+        return False
 
     def _get_facility_level_for_pnc(self, person_id):
         nci = self.module.newborn_care_info
@@ -1480,28 +1131,20 @@ class BreastfeedingStatusUpdateEventSixMonths(Event, IndividualScopeEventMixin):
 
     def apply(self, individual_id):
         df = self.sim.population.props
-        child = df.loc[individual_id]
         params = self.module.current_parameters
 
-        if not child.is_alive:
+        if not df.at[individual_id, 'is_alive']:
             return
 
-        # For infants who are exclusively breastfeeding at 6 months, we determine if they will change to non-exclusive
-        # feeding or no breastfeeding
-        if child.nb_breastfeeding_status == 'exclusive':
-            random_draw = self.module.rng.choice(('non_exclusive', 'none'),
-                                                 p=params['prob_breastfeeding_status_change_6m_exclusive'])
-            df.at[individual_id, 'nb_breastfeeding_status'] = random_draw
-
-        # Similarly, for infants who are non-exclusively breastfeeding at 6 months we determine if they will continue
-        # non-exclusively breastfeeding or stop breastfeeding all together
-        if child.nb_breastfeeding_status == 'non_exclusive':
-            random_draw = self.module.rng.choice(('non_exclusive', 'none'),
-                                                 p=params['prob_breastfeeding_status_change_6m_nonexclusive'])
-            df.at[individual_id, 'nb_breastfeeding_status'] = random_draw
+        # For infants who are exclusively or non-exclusively breastfeeding at 6 months, we determine if they will
+        # continue non-exclusive feeding or stop breastfeeding all together
+        status = df.at[individual_id, 'nb_breastfeeding_status']
+        if status in ('exclusive', 'non_exclusive'):
+            df.at[individual_id, 'nb_breastfeeding_status'] = self.module.rng.choice(
+                ('non_exclusive', 'none'), p=params[f'prob_breastfeeding_status_change_6m_{status.replace("_", "")}'])
 
         # We then schedule these breastfed newborns to return at 2 years to update breastfeeding status again
-        if child.nb_breastfeeding_status != 'none':
+        if status != 'none':
             self.sim.schedule_event(BreastfeedingStatusUpdateEventTwoYears(self.module, individual_id), self.sim.date
                                     + DateOffset(months=params['breastfeeding_update_interval_after_6mo']))
 

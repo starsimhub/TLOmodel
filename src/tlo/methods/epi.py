@@ -13,6 +13,28 @@ from tlo.util import read_csv_files
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+# For each vaccine: (number of doses labelled as "all doses", description of the property for the number of doses
+# received, description of the property for whether all doses have been received)
+_VACCINES = {
+    'bcg': (1, "number of doses of BCG vaccination", "whether all doses have been received of the vaccine bcg"),
+    'opv': (4, "number of doses of OPV vaccine received", "whether all doses have been received of the OPV vaccine"),
+    'dtp': (3, "number of doses of DTP vaccine received", "whether all doses have been received of the DTP vaccine"),
+    'hib': (3, "number of doses of Hib vaccine received", "whether all doses have been received of the Hib vaccine"),
+    'hep': (3, "number of doses of HepB vaccine received (infant series)",
+            "whether all doses have been received of the HepB vaccine (infant series)"),
+    'pneumo': (3, "number of doses of pneumococcal vaccine received",
+               "whether all doses have been received of the pneumococcal vaccine"),
+    'rota': (2, "number of doses of rotavirus vaccine received",
+             "whether all doses have been received of the rotavirus vaccine"),
+    'measles': (2, "number of doses of measles vaccine received",
+                "whether all doses have been received of the measles vaccine"),
+    'rubella': (2, "number of doses of rubella vaccine received",
+                "whether all doses have been received of the rubella vaccine"),
+    'hpv': (1, "number of doses of hpv vaccine received", "whether all doses have been received of the HPV vaccine"),
+    'td': (2, "number of doses of tetanus/diphtheria vaccine received by pregnant women",
+           "whether all doses have been received of the tetanus/diphtheria vaccine"),
+}
+
 
 # TODO Vitamin A
 class Epi(Module):
@@ -36,32 +58,9 @@ class Epi(Module):
 
     PROPERTIES = {
         # -- Properties for the number of doses received of each vaccine --
-        "va_bcg": Property(Types.INT, "number of doses of BCG vaccination"),
-        "va_opv": Property(Types.INT, "number of doses of OPV vaccine received"),
-        "va_dtp": Property(Types.INT, "number of doses of DTP vaccine received"),
-        "va_hib": Property(Types.INT, "number of doses of Hib vaccine received"),
-        "va_hep": Property(Types.INT, "number of doses of HepB vaccine received (infant series)"),
-        "va_pneumo": Property(Types.INT, "number of doses of pneumococcal vaccine received"),
-        "va_rota": Property(Types.INT, "number of doses of rotavirus vaccine received"),
-        "va_measles": Property(Types.INT, "number of doses of measles vaccine received"),
-        "va_rubella": Property(Types.INT, "number of doses of rubella vaccine received"),
-        "va_hpv": Property(Types.INT, "number of doses of hpv vaccine received"),
-        "va_td": Property(Types.INT, "number of doses of tetanus/diphtheria vaccine received by pregnant women"),
-
+        **{f"va_{v}": Property(Types.INT, d) for v, (_, d, _) in _VACCINES.items()},
         # -- Properties to inidcate whether the full number of doses have been received --
-        "va_bcg_all_doses": Property(Types.BOOL, "whether all doses have been received of the vaccine bcg"),
-        "va_opv_all_doses": Property(Types.BOOL, "whether all doses have been received of the OPV vaccine"),
-        "va_dtp_all_doses": Property(Types.BOOL, "whether all doses have been received of the DTP vaccine"),
-        "va_hib_all_doses": Property(Types.BOOL, "whether all doses have been received of the Hib vaccine"),
-        "va_hep_all_doses": Property(Types.BOOL,
-                                     "whether all doses have been received of the HepB vaccine (infant series)"),
-        "va_pneumo_all_doses": Property(Types.BOOL, "whether all doses have been received of the pneumococcal vaccine"),
-        "va_rota_all_doses": Property(Types.BOOL, "whether all doses have been received of the rotavirus vaccine"),
-        "va_measles_all_doses": Property(Types.BOOL, "whether all doses have been received of the measles vaccine"),
-        "va_rubella_all_doses": Property(Types.BOOL, "whether all doses have been received of the rubella vaccine"),
-        "va_hpv_all_doses": Property(Types.BOOL, "whether all doses have been received of the HPV vaccine"),
-        "va_td_all_doses": Property(Types.BOOL,
-                                    "whether all doses have been received of the tetanus/diphtheria vaccine"),
+        **{f"va_{v}_all_doses": Property(Types.BOOL, d) for v, (_, _, d) in _VACCINES.items()},
     }
 
     def __init__(self, name=None):
@@ -81,61 +80,25 @@ class Epi(Module):
         p["vaccine_schedule"] = workbook["vaccine_schedule"].set_index('vaccine')['date_administration_days']
 
         # Declare definitions of how many doses is labelled as "all doses"
-        self.all_doses.update({
-            'bcg': 1,
-            'opv': 4,
-            'dtp': 3,
-            'hib': 3,
-            'hep': 3,
-            'pneumo': 3,
-            'rota': 2,
-            'measles': 2,
-            'rubella': 2,
-            'hpv': 1,
-            'td': 2
-        })
+        self.all_doses.update({v: n for v, (n, _, _) in _VACCINES.items()})
+
+    @staticmethod
+    def _reset_properties(df, rows):
+        """Set the number of doses of every vaccine to zero (and 'all_doses' to False) for the given rows"""
+        df.loc[rows, [f"va_{v}" for v in _VACCINES]] = 0
+        df.loc[rows, [f"va_{v}_all_doses" for v in _VACCINES]] = False
 
     def initialise_population(self, population):
         df = population.props
         p = self.parameters
 
         # Set default for properties
-        df.loc[df.is_alive, [
-            "va_bcg",
-            "va_opv",
-            "va_dtp",
-            "va_hib",
-            "va_hep",
-            "va_pneumo",
-            "va_rota",
-            "va_measles",
-            "va_rubella",
-            "va_hpv",
-            "va_td"]
-        ] = 0
+        self._reset_properties(df, df.is_alive)
 
-        df.loc[df.is_alive, [
-            "va_bcg_all_doses",
-            "va_opv_all_doses",
-            "va_dtp_all_doses",
-            "va_hib_all_doses",
-            "va_hep_all_doses",
-            "va_pneumo_all_doses",
-            "va_rota_all_doses",
-            "va_measles_all_doses",
-            "va_rubella_all_doses",
-            "va_hpv_all_doses",
-            "va_td_all_doses"]
-        ] = False
-
-        # BCG
-        # from 1981-2009 average bcg coverage is 92% (WHO estimates)
-        # use vaccine coverage estimates for each year prior to 2010
-        # assuming only <1 yr olds were vaccinated each year
-        # match up vaccine coverage for each person based on their age
-        # anyone over age 29 will not have matching vaccine coverage estimates
-        # therefore no vaccinations for them
-        df_vaccine_baseline = df.loc[df.is_alive, ['age_years']].reset_index().merge(
+        # match up vaccine coverage for each person based on their age (WHO estimates for each year prior to 2010,
+        # assuming only <1 yr olds were vaccinated each year); anyone over age 29 will not have matching vaccine
+        # coverage estimates, therefore no vaccinations for them
+        df_vaccine_baseline = df[['age_years']].loc[df.is_alive].reset_index().merge(
             p["baseline_coverage"],
             left_on=["age_years"],
             right_on=["AgeOn01Jan2010"],
@@ -146,32 +109,10 @@ class Epi(Module):
         # there are individuals who have high probability of getting all vaccines
         # some individuals will have consistently poor coverage
         random_draw = self.rng.random_sample(len(df_vaccine_baseline))
-        df.loc[df.is_alive & (random_draw < df_vaccine_baseline["BCG"]), "va_bcg"] = 1
-
-        # Polio OPV
-        # from 1980-2009 average opv3 coverage is 79.5% (WHO estimates): all 3 doses OPV
-        # assume no partial protection if < 3 doses (all-or-nothing response)
-        df.loc[df.is_alive & (random_draw < df_vaccine_baseline["Pol3"]), "va_opv"] = 3
-
-        # DTP3
-        # available since 1980
-        df.loc[df.is_alive & (random_draw < df_vaccine_baseline["DTP3"]), "va_dtp"] = 3
-
-        # Hep3
-        # available since 2002
-        # by Jan 2010, anyone <9 years has 87.5% prob of having vaccine
-        df.loc[df.is_alive & (random_draw < df_vaccine_baseline["HepB3"]), "va_hep"] = 3
-
-        # Hib3
-        # available since 2002
-        # by Jan 2010, anyone <9 years has 87.5% prob of having vaccine
-        df.loc[df.is_alive & (random_draw < df_vaccine_baseline["Hib3"]), "va_hib"] = 3
-
-        # Measles
-        # available since 1980
-        # second dose only started in 2015
-        # by Jan 2010, anyone <=30 years has 77.2% prob of having vaccine
-        df.loc[df.is_alive & (random_draw < df_vaccine_baseline["MCV1"]), "va_measles"] = 1
+        # BCG; Polio OPV (all-or-nothing: 3 doses); DTP3; Hep3 & Hib3 (available since 2002); Measles (1 dose only)
+        for column, vaccine, doses in (("BCG", "bcg", 1), ("Pol3", "opv", 3), ("DTP3", "dtp", 3),
+                                       ("HepB3", "hep", 3), ("Hib3", "hib", 3), ("MCV1", "measles", 1)):
+            df.loc[df.is_alive & (random_draw < df_vaccine_baseline[column]), f"va_{vaccine}"] = doses
 
         # update the 'all_doses' properties for initial population
         for vaccine, max_dose in self.all_doses.items():
@@ -182,10 +123,7 @@ class Epi(Module):
         sim.schedule_event(EpiLoggingEvent(self), sim.date + DateOffset(years=1))
 
         # HPV vaccine given from 2018 onwards
-        if self.sim.date.year < 2018:
-            sim.schedule_event(HpvScheduleEvent(self), Date(2018, 1, 1))
-        else:
-            sim.schedule_event(HpvScheduleEvent(self), Date(self.sim.date.year, 1, 1))
+        sim.schedule_event(HpvScheduleEvent(self), Date(max(self.sim.date.year, 2018), 1, 1))
 
         # Look up item codes for consumables
         self.get_item_codes()
@@ -193,6 +131,10 @@ class Epi(Module):
         # Check that the values enetered for 'prob_facility_level_for_vaccine' sum to 1.0
         probs = self.parameters['prob_facility_level_for_vaccine']
         assert all(np.isfinite(probs)) and np.isclose(sum(probs), 1.0)
+
+    def choose_facility_level(self):
+        """Determine the facility level at which a person will receive their vaccinations"""
+        return self.rng.choice(('0', '1a', '1b', '2'), p=self.parameters['prob_facility_level_for_vaccine'])
 
     def on_birth(self, mother_id, child_id):
         """Initialise our properties for a newborn individual
@@ -209,40 +151,11 @@ class Epi(Module):
         :param mother_id: the ID for the mother for this child
         :param child_id: the ID for the new child
         """
-        df = self.sim.population.props  # shortcut to the population props dataframe
-        p = self.parameters
-
         # Initialise all the properties that this module looks after:
-        df.loc[child_id, [
-            "va_bcg",
-            "va_opv",
-            "va_dtp",
-            "va_hib",
-            "va_hep",
-            "va_pneumo",
-            "va_rota",
-            "va_measles",
-            "va_rubella",
-            "va_hpv",
-            "va_td"]
-        ] = 0
-
-        df.loc[child_id, [
-            "va_bcg_all_doses",
-            "va_opv_all_doses",
-            "va_dtp_all_doses",
-            "va_hib_all_doses",
-            "va_hep_all_doses",
-            "va_pneumo_all_doses",
-            "va_rota_all_doses",
-            "va_measles_all_doses",
-            "va_rubella_all_doses",
-            "va_hpv_all_doses",
-            "va_td_all_doses"]
-        ] = False
+        self._reset_properties(self.sim.population.props, child_id)
 
         # ----------------------------------- 2010-2018 -----------------------------------
-        vax_date = p["vaccine_schedule"]
+        vax_date = self.parameters["vaccine_schedule"]
 
         # each entry is (hsi event class, [days to administration key 1, days to administration key 2, ...]
         vax_schedule = [
@@ -257,35 +170,23 @@ class Epi(Module):
         ]
 
         # choose facility level where child will receive all their childhood vaccinations
-        # Determine the level at which care is sought
-        facility_levels = ('0', '1a', '1b', '2')
-        facility_level_for_vaccines = self.rng.choice(
-            facility_levels,
-            p=self.parameters['prob_facility_level_for_vaccine']
-        )
+        facility_level_for_vaccines = self.choose_facility_level()
 
-        for each_vax in vax_schedule:
-            vax_hsi_event, admin_schedule = each_vax
+        for vax_hsi_event, admin_schedule in vax_schedule:
             for admin_key in admin_schedule:
-                vax_event_instance = vax_hsi_event(self, person_id=child_id,
-                                                   facility_level_of_this_hsi=facility_level_for_vaccines)
-                scheduled_date = vax_date[admin_key]
                 # Request the health system to have this vaccination appointment
                 self.sim.modules['HealthSystem'].schedule_hsi_event(
-                    vax_event_instance,
+                    vax_hsi_event(self, person_id=child_id, facility_level_of_this_hsi=facility_level_for_vaccines),
                     priority=1,
-                    topen=self.sim.date + DateOffset(days=scheduled_date),
+                    topen=self.sim.date + DateOffset(days=vax_date[admin_key]),
                     tclose=None
                 )
 
     def report_daly_values(self):
         """ epi module returns dalys=0 for all persons alive """
         logger.debug(key="debug", data="This is epi reporting my health values")
-
         df = self.sim.population.props  # shortcut to population properties dataframe
-
-        health_values = pd.Series(index=df.index[df.is_alive], data=0)
-        return health_values  # returns the series
+        return pd.Series(index=df.index[df.is_alive], data=0)
 
     def increment_dose(self, person_id, vaccine):
         df = self.sim.population.props
@@ -296,16 +197,17 @@ class Epi(Module):
     def get_item_codes(self):
         """Look-up the item-codes for each vaccine and update `self.cons_item_codes`"""
         get_item_code_from_item_name = self.sim.modules['HealthSystem'].get_item_code_from_item_name
-
-        self.cons_item_codes['bcg'] = get_item_code_from_item_name("Syringe, autodisposable, BCG, 0.1 ml, with needle")
-        self.cons_item_codes['opv'] = get_item_code_from_item_name("Polio vaccine")
-        self.cons_item_codes['pentavalent_vaccine'] = get_item_code_from_item_name(
-            "Pentavalent vaccine (DPT, Hep B, Hib)")
-        self.cons_item_codes["rota"] = get_item_code_from_item_name("Rotavirus vaccine")
-        self.cons_item_codes["pneumo"] = get_item_code_from_item_name("Pneumococcal vaccine")
-        self.cons_item_codes["measles_and_rubella"] = get_item_code_from_item_name("Measles vaccine")
-        self.cons_item_codes["hpv"] = get_item_code_from_item_name("HPV vaccine")
-        self.cons_item_codes['td'] = get_item_code_from_item_name("Tetanus toxoid, injection")
+        for key, item_name in {
+            'bcg': "Syringe, autodisposable, BCG, 0.1 ml, with needle",
+            'opv': "Polio vaccine",
+            'pentavalent_vaccine': "Pentavalent vaccine (DPT, Hep B, Hib)",
+            'rota': "Rotavirus vaccine",
+            'pneumo': "Pneumococcal vaccine",
+            'measles_and_rubella': "Measles vaccine",
+            'hpv': "HPV vaccine",
+            'td': "Tetanus toxoid, injection",
+        }.items():
+            self.cons_item_codes[key] = get_item_code_from_item_name(item_name)
         self.cons_item_codes['syringes'] = [
             get_item_code_from_item_name("Syringe, Autodisable SoloShot IX "),
             get_item_code_from_item_name("Safety box for used syringes/needles, 5 liter")]
@@ -331,48 +233,28 @@ class HpvScheduleEvent(RegularEvent, PopulationScopeEventMixin):
         logger.debug(key="debug", data="HpvScheduleEvent selecting eligible 9-yr olds for HPV vaccine")
 
         df = population.props
-        now = self.sim.date
 
-        #  sample using the prob_inf scaled by relative susceptibility
         hpv_vax = df.index[df.is_alive & (df.age_years == 9) & (df.sex == "F")]
 
         # scatter vaccination days across the year
         # todo: HPV vaccine may be offered on scheduled clinic days / weeks - check
         random_day = self.module.rng.randint(365, size=len(hpv_vax))
+        scheduled_vax_dates = self.sim.date + pd.to_timedelta(random_day, unit="d")
 
-        scheduled_vax_dates = now + pd.to_timedelta(random_day, unit="d")
-
-        for index, person_id in enumerate(hpv_vax):
+        for vax_date, person_id in zip(scheduled_vax_dates, hpv_vax):
             logger.debug(key="debug", data=f"HpvScheduleEvent scheduling HPV vaccine for {person_id}")
 
-            # find the index in hpv_vax
-            # then select that value from the scheduled_vax_date
-            vax_date = scheduled_vax_dates[index]
-
-            facility_levels = ('0', '1a', '1b', '2')
-            facility_level_for_vaccines = self.module.rng.choice(
-                facility_levels,
-                p=self.module.parameters['prob_facility_level_for_vaccine']
-            )
-
-            # first dose
             event = HSI_HpvVaccine(self.module, person_id=person_id,
-                                   facility_level_of_this_hsi=facility_level_for_vaccines)
+                                   facility_level_of_this_hsi=self.module.choose_facility_level())
 
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                event,
-                priority=2,
-                topen=vax_date,
-                tclose=vax_date + DateOffset(weeks=2),
-            )
-
-            # second dose
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                event,
-                priority=2,
-                topen=vax_date + DateOffset(weeks=4),
-                tclose=vax_date + DateOffset(weeks=6),
-            )
+            # first dose, then second dose four weeks later
+            for weeks in (0, 4):
+                self.sim.modules["HealthSystem"].schedule_hsi_event(
+                    event,
+                    priority=2,
+                    topen=vax_date + DateOffset(weeks=weeks),
+                    tclose=vax_date + DateOffset(weeks=weeks + 2),
+                )
 
 
 # ---------------------------------------------------------------------------------
@@ -387,7 +269,15 @@ class HsiBaseVaccine(HSI_Event, IndividualScopeEventMixin):
     unless specified, default facility level is 1a
     unless specified, footprint returned in 1 EPI appt
     if vaccine occurs as part of a treatment package within another appointment, use suppress_footprint=True
+
+    Subclasses declare `_TREATMENT_ID`, the key of the consumable in `cons_item_codes` (`_CONS`), the vaccines for
+    which a dose is given (`_VACCINES`) and whether the vaccine is only given if the person has not yet received all
+    doses of the (first) vaccine (`_CHECK_ALL_DOSES`).
     """
+    _TREATMENT_ID = None
+    _CONS = None
+    _VACCINES = ()
+    _CHECK_ALL_DOSES = False
 
     def __init__(self, module, person_id, facility_level_of_this_hsi="1a", suppress_footprint=False):
         super().__init__(module, person_id=person_id)
@@ -400,12 +290,22 @@ class HsiBaseVaccine(HSI_Event, IndividualScopeEventMixin):
         self.ACCEPTED_FACILITY_LEVEL = facility_level_of_this_hsi
 
     def treatment_id(self):
-        """subclasses should implement this method to return the TREATMENT_ID"""
-        raise NotImplementedError
+        """subclasses should declare `_TREATMENT_ID` (or override this method) to give the TREATMENT_ID"""
+        if self._TREATMENT_ID is None:
+            raise NotImplementedError
+        return self._TREATMENT_ID
 
-    def apply(self, *args, **kwargs):
-        """must be implemented by subclasses"""
-        raise NotImplementedError
+    def _get_vaccine_consumables(self):
+        return self.get_consumables(item_codes=self.module.cons_item_codes[self._CONS],
+                                    optional_item_codes=self.module.cons_item_codes["syringes"])
+
+    def apply(self, person_id, squeeze_factor):
+        if self._CHECK_ALL_DOSES and (self.sim.population.props.at[person_id, f"va_{self._VACCINES[0]}"]
+                                      >= self.module.all_doses[self._VACCINES[0]]):
+            return
+        if self._get_vaccine_consumables():
+            for vaccine in self._VACCINES:
+                self.module.increment_dose(person_id, vaccine)
 
     @property
     def EXPECTED_APPT_FOOTPRINT(self):
@@ -428,87 +328,42 @@ class HsiBaseVaccine(HSI_Event, IndividualScopeEventMixin):
         # determine whether this HSI gives a vaccine as part of a vaccine bundle
         # if vaccine is in list of vaccine bundles, return EPI footprint 0.5
         # all other vaccines use 1 full EPI appt
-        if self.treatment_id() in vaccine_bundle:
-            return self.make_appt_footprint({"EPI": 0.5})
-        else:
-            return self.make_appt_footprint({"EPI": 1})
+        return self.make_appt_footprint({"EPI": 0.5 if self.treatment_id() in vaccine_bundle else 1})
 
 
 class HSI_BcgVaccine(HsiBaseVaccine):
     """gives bcg vaccine 24 hours after birth or as soon as possible afterwards"""
-
-    def treatment_id(self):
-        return "Epi_Childhood_Bcg"
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        if df.at[person_id, "va_bcg"] < self.module.all_doses["bcg"]:
-            if self.get_consumables(item_codes=self.module.cons_item_codes["bcg"],
-                                    optional_item_codes=self.module.cons_item_codes["syringes"]):
-                self.module.increment_dose(person_id, "bcg")
+    _TREATMENT_ID, _CONS, _VACCINES, _CHECK_ALL_DOSES = "Epi_Childhood_Bcg", "bcg", ("bcg",), True
 
 
 class HSI_opv(HsiBaseVaccine):
     """gives poliovirus vaccine 24 hours after birth, plus weeks 6, 10, 14 or as soon as possible afterwards"""
-
-    def treatment_id(self):
-        return "Epi_Childhood_Opv"
-
-    def apply(self, person_id, squeeze_factor):
-        if self.get_consumables(item_codes=self.module.cons_item_codes["opv"],
-                                optional_item_codes=self.module.cons_item_codes["syringes"]):
-            self.module.increment_dose(person_id, "opv")
+    _TREATMENT_ID, _CONS, _VACCINES = "Epi_Childhood_Opv", "opv", ("opv",)
 
 
 class HSI_DtpHibHepVaccine(HsiBaseVaccine):
     """ gives DTP-Hib_HepB vaccine """
-
-    def treatment_id(self):
-        return "Epi_Childhood_DtpHibHep"
-
-    def apply(self, person_id, squeeze_factor):
-        if self.get_consumables(item_codes=self.module.cons_item_codes['pentavalent_vaccine'],
-                                optional_item_codes=self.module.cons_item_codes["syringes"]):
-            self.module.increment_dose(person_id, "dtp")
-            self.module.increment_dose(person_id, "hib")
-            self.module.increment_dose(person_id, "hep")
+    _TREATMENT_ID, _CONS, _VACCINES = "Epi_Childhood_DtpHibHep", "pentavalent_vaccine", ("dtp", "hib", "hep")
 
 
 class HSI_RotaVaccine(HsiBaseVaccine):
     """ gives Rotavirus vaccine 6 and 10 weeks after birth """
-
-    def treatment_id(self):
-        return "Epi_Childhood_Rota"
+    # rotavirus - oral vaccine; only 2 doses rotavirus given (week 6 and 10); available from 2012 onwards
+    _TREATMENT_ID, _CONS, _VACCINES, _CHECK_ALL_DOSES = "Epi_Childhood_Rota", "rota", ("rota",), True
 
     def apply(self, person_id, squeeze_factor):
         logger.debug(key="debug", data=f"HSI_RotaVaccine: requesting vaccines for {person_id}")
-        # rotavirus - oral vaccine
-        # only 2 doses rotavirus given (week 6 and 10)
-        # available from 2012 onwards
-        df = self.sim.population.props
-        if df.at[person_id, "va_rota"] < self.module.all_doses["rota"]:
-            if self.get_consumables(item_codes=self.module.cons_item_codes["rota"],
-                                    optional_item_codes=self.module.cons_item_codes["syringes"]):
-                self.module.increment_dose(person_id, "rota")
+        super().apply(person_id, squeeze_factor)
 
 
 class HSI_PneumoVaccine(HsiBaseVaccine):
     """ gives Pneumococcal vaccine 6, 10 and 14 weeks after birth """
-
-    def treatment_id(self):
-        return "Epi_Childhood_Pneumo"
-
-    def apply(self, person_id, squeeze_factor):
-        if self.get_consumables(item_codes=self.module.cons_item_codes["pneumo"],
-                                optional_item_codes=self.module.cons_item_codes["syringes"]):
-            self.module.increment_dose(person_id, "pneumo")
+    _TREATMENT_ID, _CONS, _VACCINES = "Epi_Childhood_Pneumo", "pneumo", ("pneumo",)
 
 
 class HSI_MeaslesRubellaVaccine(HsiBaseVaccine):
     """ administers measles+rubella vaccine """
-
-    def treatment_id(self):
-        return "Epi_Childhood_MeaslesRubella"
+    _TREATMENT_ID, _CONS = "Epi_Childhood_MeaslesRubella", "measles_and_rubella"
 
     def apply(self, person_id, squeeze_factor):
         df = self.sim.population.props
@@ -517,8 +372,7 @@ class HSI_MeaslesRubellaVaccine(HsiBaseVaccine):
         if (df.at[person_id, "va_measles"] == 0) or (
                 (df.at[person_id, "va_measles"] == 1) and (self.sim.date.year >= 2016)):
 
-            if self.get_consumables(item_codes=self.module.cons_item_codes["measles_and_rubella"],
-                                    optional_item_codes=self.module.cons_item_codes["syringes"]):
+            if self._get_vaccine_consumables():
                 self.module.increment_dose(person_id, "measles")
 
                 # rubella contained in vaccine from 2018
@@ -528,30 +382,14 @@ class HSI_MeaslesRubellaVaccine(HsiBaseVaccine):
 
 class HSI_HpvVaccine(HsiBaseVaccine):
     """ gives HPV vaccine to 9 year old girls; recommended 2 doses (WHO) """
-
-    def treatment_id(self):
-        return "Epi_Adolescent_Hpv"
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        if df.at[person_id, "va_hpv"] < self.module.all_doses["hpv"]:
-            if self.get_consumables(item_codes=self.module.cons_item_codes["hpv"],
-                                    optional_item_codes=self.module.cons_item_codes["syringes"]):
-                self.module.increment_dose(person_id, "hpv")
+    _TREATMENT_ID, _CONS, _VACCINES, _CHECK_ALL_DOSES = "Epi_Adolescent_Hpv", "hpv", ("hpv",), True
 
 
 class HSI_TdVaccine(HsiBaseVaccine):
     """ gives tetanus/diphtheria vaccine to pregnant women as part of routine antenatal care
     recommended 2+ doses (WHO)
     """
-
-    def treatment_id(self):
-        return "Epi_Pregnancy_Td"
-
-    def apply(self, person_id, squeeze_factor):
-        if self.get_consumables(item_codes=self.module.cons_item_codes["td"],
-                                optional_item_codes=self.module.cons_item_codes["syringes"]):
-            self.module.increment_dose(person_id, "td")
+    _TREATMENT_ID, _CONS, _VACCINES = "Epi_Pregnancy_Td", "td", ("td",)
 
 
 # ---------------------------------------------------------------------------------
@@ -577,48 +415,32 @@ class EpiLoggingEvent(RegularEvent, PopulationScopeEventMixin):
             return coverage
 
         under_ones = df.is_alive & (df.age_years <= 1)
-        bcg_coverage = get_coverage(df.va_bcg, under_ones)
 
         # the eligible group for coverage estimates will be those from 14 weeks and older
         # younger infants won't have had the three-dose course yet
         from_14_weeks_to_one = df.is_alive & (df.age_years <= 1) & (df.age_exact_years >= 0.27)
-        dtp3_coverage = get_coverage(df.va_dtp >= 3, from_14_weeks_to_one)
-        opv3_coverage = get_coverage(df.va_opv >= 3, from_14_weeks_to_one)
-        hib3_coverage = get_coverage(df.va_hib >= 3, from_14_weeks_to_one)
-        hep3_coverage = get_coverage(df.va_hep >= 3, from_14_weeks_to_one)
-        pneumo3_coverage = get_coverage(df.va_pneumo >= 3, from_14_weeks_to_one)
-        rota_coverage = get_coverage(df.va_rota >= 2, from_14_weeks_to_one)
 
-        # measles vaccination coverage in <2 year old children - 1 dose
-        # first dose is at 9 months, second dose is 15 months
-        # so check coverage in 15 month -2 year olds
+        # measles/rubella vaccination coverage in <2 year old children: first dose is at 9 months, second dose is 15
+        # months, so check coverage in 15 month -2 year olds
         from_15_months_to_two = df.is_alive & (df.age_exact_years >= 1.25) & (df.age_years <= 2)
-        measles_coverage = get_coverage(df.va_measles >= 1, from_15_months_to_two)
-        measles2_coverage = get_coverage(df.va_measles >= 2, from_15_months_to_two)
 
-        # rubella vaccination coverage in <2 year old children - 1 dose
-        # first dose is at 9 months, second dose is 15 months
-        rubella_coverage = get_coverage(df.va_rubella >= 1, from_15_months_to_two)
-
-        # HPV vaccination coverage in adolescent girls - 1 dose
-        # first dose is at 9 years
+        # HPV vaccination coverage in adolescent girls - 1 dose; first dose is at 9 years
         girls_from_ten_to_twelve = df.is_alive & (df.sex == 'F') & (df.age_exact_years >= 10) & (df.age_years <= 12)
-        hpv_coverage = get_coverage(df.va_hpv >= 1, girls_from_ten_to_twelve)
 
         logger.info(
             key="ep_vaccine_coverage",
             data={
                 "epNumInfantsUnder1": sum(from_14_weeks_to_one),
-                "epBcgCoverage": bcg_coverage,
-                "epDtp3Coverage": dtp3_coverage,
-                "epOpv3Coverage": opv3_coverage,
-                "epHib3Coverage": hib3_coverage,
-                "epHep3Coverage": hep3_coverage,
-                "epPneumo3Coverage": pneumo3_coverage,
-                "epRota2Coverage": rota_coverage,
-                "epMeaslesCoverage": measles_coverage,
-                "epMeasles2Coverage": measles2_coverage,
-                "epRubellaCoverage": rubella_coverage,
-                "epHpvCoverage": hpv_coverage
+                "epBcgCoverage": get_coverage(df.va_bcg, under_ones),
+                "epDtp3Coverage": get_coverage(df.va_dtp >= 3, from_14_weeks_to_one),
+                "epOpv3Coverage": get_coverage(df.va_opv >= 3, from_14_weeks_to_one),
+                "epHib3Coverage": get_coverage(df.va_hib >= 3, from_14_weeks_to_one),
+                "epHep3Coverage": get_coverage(df.va_hep >= 3, from_14_weeks_to_one),
+                "epPneumo3Coverage": get_coverage(df.va_pneumo >= 3, from_14_weeks_to_one),
+                "epRota2Coverage": get_coverage(df.va_rota >= 2, from_14_weeks_to_one),
+                "epMeaslesCoverage": get_coverage(df.va_measles >= 1, from_15_months_to_two),
+                "epMeasles2Coverage": get_coverage(df.va_measles >= 2, from_15_months_to_two),
+                "epRubellaCoverage": get_coverage(df.va_rubella >= 1, from_15_months_to_two),
+                "epHpvCoverage": get_coverage(df.va_hpv >= 1, girls_from_ten_to_twelve)
             }
         )

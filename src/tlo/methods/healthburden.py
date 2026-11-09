@@ -358,123 +358,61 @@ class HealthBurden(Module):
                 .reorder_levels(['sex', 'age_range', 'li_wealth', 'li_urban', 'region_of_residence', 'year'])[_yll.name]
             )
 
-        assert self.years_life_lost.index.equals(self.multi_index_for_age_and_wealth_and_time)
-        assert self.years_life_lost_stacked_time.index.equals(self.multi_index_for_age_and_wealth_and_time)
-        assert self.years_life_lost_stacked_age_and_time.index.equals(self.multi_index_for_age_and_wealth_and_time)
-
-        assert self.years_life_lost_ur.index.equals(self.multi_index_for_age_and_wealth_and_time_ur)
-        assert self.years_life_lost_stacked_time_ur.index.equals(self.multi_index_for_age_and_wealth_and_time_ur)
-        assert self.years_life_lost_stacked_age_and_time_ur.index.equals(
-            self.multi_index_for_age_and_wealth_and_time_ur)
+        self.check_multi_index()
 
         # date from which years of life are lost
         date_of_death = self.sim.date
+        age_limit = pd.DateOffset(years=self.parameters['Age_Limit_For_YLL'])
 
-        # Get the years of life lost split out by year and age-group: Not Stacked by time... so counting years of life
-        # lost up to the earliest of the age_limit or end of simulation.
-        yll = self.decompose_yll_by_age_and_time(start_date=date_of_death,
-                                                 end_date=min(
-                                                     self.sim.end_date,
-                                                     (date_of_birth +
-                                                      pd.DateOffset(years=self.parameters['Age_Limit_For_YLL']))
-                                                 ),
-                                                 date_of_birth=date_of_birth
-                                                 )['person_years'].pipe(_format_for_multi_index)
+        # Years of life lost split out by year and age-group: Not Stacked by time... so counting years of life lost up
+        # to the earliest of the age_limit or end of simulation.
+        decomposed = self.decompose_yll_by_age_and_time(
+            start_date=date_of_death, end_date=min(self.sim.end_date, date_of_birth + age_limit),
+            date_of_birth=date_of_birth)['person_years']
 
-        # Get the years of life lost split out by year and age-group, including wealth, urban/rural and region.
-        yll_ur = self.decompose_yll_by_age_and_time(start_date=date_of_death,
-                                                 end_date=min(
-                                                     self.sim.end_date,
-                                                     (date_of_birth +
-                                                      pd.DateOffset(years=self.parameters['Age_Limit_For_YLL']))
-                                                 ),
-                                                 date_of_birth=date_of_birth
-                                                 )['person_years'].pipe(_format_for_multi_index_ur)
+        # Years of live lost "stacked by time", whereby all the life-years lost up to the age_limit are ascribed to the
+        # year of death.
+        decomposed_stacked_by_time = self.decompose_yll_by_age_and_time(
+            start_date=date_of_death, end_date=date_of_birth + age_limit - pd.DateOffset(days=1),
+            date_of_birth=date_of_birth
+        ).groupby(level=1).sum().assign(year=date_of_death.year).set_index(['year'], append=True)['person_years']
 
-        # Get the years of live lost "stacked by time", whereby all the life-years lost up to the age_limit are ascribed
-        # to the year of death.
-        yll_stacked_by_time = \
-            self.decompose_yll_by_age_and_time(
-                start_date=date_of_death,
-                end_date=(
-                    date_of_birth + pd.DateOffset(years=self.parameters['Age_Limit_For_YLL']) - pd.DateOffset(days=1)),
-                date_of_birth=date_of_birth
-            ).groupby(level=1).sum()\
-             .assign(year=date_of_death.year)\
-             .set_index(['year'], append=True)['person_years']\
-             .pipe(_format_for_multi_index)
+        # For each of the two formats of multi-index (the second including wealth, urban/rural and region), add the
+        # life-years-lost from this death to the running totals in the three LifeYearsLost dataframes: not stacked,
+        # "stacked by time", and "stacked by age and time" (whereby all the life-years lost up to the age_limit are
+        # ascribed to the age of death and to the year of death; computed by collapsing the age-dimension of the
+        # "stacked by time" yll onto the age(-range) of death).
+        for format_for_multi_index, frames, levels_without_age in (
+            (_format_for_multi_index,
+             (self.years_life_lost, self.years_life_lost_stacked_time, self.years_life_lost_stacked_age_and_time),
+             [0, 2, 3]),
+            (_format_for_multi_index_ur,
+             (self.years_life_lost_ur, self.years_life_lost_stacked_time_ur,
+              self.years_life_lost_stacked_age_and_time_ur),
+             [0, 2, 3, 4, 5]),
+        ):
+            yll = decomposed.pipe(format_for_multi_index)
+            yll_stacked_by_time = decomposed_stacked_by_time.pipe(format_for_multi_index)
+            yll_stacked_by_age_and_time = pd.DataFrame(yll_stacked_by_time.groupby(level=levels_without_age).sum())\
+                .assign(age_range=age_range)\
+                .set_index(['age_range'], append=True)['person_years']\
+                .reorder_levels(yll.index.names)
 
-        # Get the years of live lost "stacked by time", including wealth, urban/rural and region.
-        yll_stacked_by_time_ur = \
-            self.decompose_yll_by_age_and_time(
-                start_date=date_of_death,
-                end_date=(
-                    date_of_birth + pd.DateOffset(years=self.parameters['Age_Limit_For_YLL']) - pd.DateOffset(days=1)),
-                date_of_birth=date_of_birth
-            ).groupby(level=1).sum()\
-             .assign(year=date_of_death.year)\
-             .set_index(['year'], append=True)['person_years']\
-             .pipe(_format_for_multi_index_ur)
+            if cause_of_death not in frames[0].columns:
+                # cause has not been added to the LifeYearsLost dataframes, so make a new columns
+                for frame in frames:
+                    frame[cause_of_death] = 0.0
+            for frame, _yll in zip(frames, (yll, yll_stacked_by_time, yll_stacked_by_age_and_time)):
+                # Equivalent to `frame[cause_of_death].add(_yll, fill_value=0)` (all labels of `_yll` are in the index
+                # of `frame` and are unique), but avoids aligning the large multi-index
+                positions = frame.index.get_indexer(_yll.index)
+                assert (positions >= 0).all() and _yll.index.is_unique
+                values = frame[cause_of_death].to_numpy(copy=True)
+                values[positions] += _yll.to_numpy()
+                frame[cause_of_death] = values
 
-        # Get the years of live lost "stacked by age and time", whereby all the life-years lost up to the age_limit are
-        # ascribed to the age of death and to the year of death. This is computed by collapsing the age-dimension of
-        # `yll_stacked_by_time` onto the age(-range) of death.
-        age_range_to_stack_to = age_range
-        yll_stacked_by_age_and_time = pd.DataFrame(yll_stacked_by_time.groupby(level=[0, 2, 3]).sum())\
-                                        .assign(age_range=age_range_to_stack_to)\
-                                        .set_index(['age_range'], append=True)['person_years']\
-                                        .reorder_levels(['sex', 'age_range', 'li_wealth', 'year'])
-
-        # Get the years of live lost "stacked by age and time", including wealth, urban/rural and region.
-        yll_stacked_by_age_and_time_ur = pd.DataFrame(yll_stacked_by_time_ur.groupby(level=[0, 2, 3, 4, 5]).sum())\
-                                        .assign(age_range=age_range_to_stack_to)\
-                                        .set_index(['age_range'], append=True)['person_years']\
-                                        .reorder_levels(['sex', 'age_range', 'li_wealth', 'li_urban',
-                                                         'region_of_residence','year'])
-
-        # Add the years-of-life-lost from this death to the overall YLL dataframe keeping track
-        if cause_of_death not in self.years_life_lost.columns:
-            # cause has not been added to the LifeYearsLost dataframe, so make a new columns
-            self.years_life_lost[cause_of_death] = 0.0
-            self.years_life_lost_stacked_time[cause_of_death] = 0.0
-            self.years_life_lost_stacked_age_and_time[cause_of_death] = 0.0
-
-        # Add the years-of-life-lost from this death to the overall YLL dataframe, including wealth, urban/rural and
-        # region, keeping track
-        if cause_of_death not in self.years_life_lost_ur.columns:
-            # cause has not been added to the LifeYearsLost dataframe, so make a new columns
-            self.years_life_lost_ur[cause_of_death] = 0.0
-            self.years_life_lost_stacked_time_ur[cause_of_death] = 0.0
-            self.years_life_lost_stacked_age_and_time_ur[cause_of_death] = 0.0
-
-        # Add the life-years-lost from this death to the running total in LifeYearsLost dataframe
-        self.years_life_lost[cause_of_death] = self.years_life_lost[cause_of_death].add(
-            yll, fill_value=0)
-        self.years_life_lost_stacked_time[cause_of_death] = self.years_life_lost_stacked_time[cause_of_death].add(
-            yll_stacked_by_time, fill_value=0)
-        self.years_life_lost_stacked_age_and_time[cause_of_death] = \
-            self.years_life_lost_stacked_age_and_time[cause_of_death].add(yll_stacked_by_age_and_time, fill_value=0)
-
-        # Add the life-years-lost from this death to the running total in LifeYearsLost dataframe, including wealth,
-        # urban/rural and region.
-        self.years_life_lost_ur[cause_of_death] = self.years_life_lost_ur[cause_of_death].add(
-            yll_ur, fill_value=0)
-        self.years_life_lost_stacked_time_ur[cause_of_death] = \
-            self.years_life_lost_stacked_time_ur[cause_of_death].add(yll_stacked_by_time_ur, fill_value=0)
-        self.years_life_lost_stacked_age_and_time_ur[cause_of_death] = \
-            self.years_life_lost_stacked_age_and_time_ur[cause_of_death].add(yll_stacked_by_age_and_time_ur,
-                                                                             fill_value=0)
-
-        # Check that the index of the YLL dataframe is not changed
-        assert self.years_life_lost.index.equals(self.multi_index_for_age_and_wealth_and_time)
-        assert self.years_life_lost_stacked_time.index.equals(self.multi_index_for_age_and_wealth_and_time)
-        assert self.years_life_lost_stacked_age_and_time.index.equals(self.multi_index_for_age_and_wealth_and_time)
-
-        # Check that the index of the YLL dataframe, including wealth, urban/rural and region, is not changed
-        assert self.years_life_lost_ur.index.equals(self.multi_index_for_age_and_wealth_and_time_ur)
-        assert self.years_life_lost_stacked_time_ur.index.equals(self.multi_index_for_age_and_wealth_and_time_ur)
-        assert self.years_life_lost_stacked_age_and_time_ur.index.equals(
-            self.multi_index_for_age_and_wealth_and_time_ur)
+        # Check that the index of the YLL dataframes is not changed
+        self.check_multi_index()
 
     def decompose_yll_by_age_and_time(self, start_date, end_date, date_of_birth):
         """
@@ -513,44 +451,38 @@ class HealthBurden(Module):
 
         def summarise_results_for_this_year(df, level=[0, 1]) -> pd.DataFrame:
             """Return pd.DataFrame that gives the summary of the `df` for the `year` by certain levels in the df's
-            multi-index. The `level` argument gives a list of levels to use in `groupby`: e.g., level=[0,1] gives a
-            summary of sex/age-group; and level=[2] gives a summary only by wealth category."""
-            return df.loc[(slice(None), slice(None), slice(None),  year)] \
+            multi-index (of which the last level is the year). The `level` argument gives a list of levels to use in
+            `groupby`: e.g., level=[0,1] gives a summary of sex/age-group; level=[2] gives a summary only by wealth
+            category; and (for the multi-index including urban/rural and region) level=[3] gives a summary only by
+            urban/rural category and level=[4] gives a summary only region of residence."""
+            return df.loc[(slice(None),) * (df.index.nlevels - 1) + (year,)] \
                      .groupby(level=level) \
                      .sum() \
                      .reset_index() \
                      .assign(year=year)
 
-
-        def summarise_results_for_this_year_ur(df, level=[0, 1]) -> pd.DataFrame:
-            """Return pd.DataFrame that gives the summary of the `df` for the `year` by certain levels in the df's
-            multi-index. The `level` argument gives a list of levels to use in `groupby`: e.g., level=[0,1] gives a
-            summary of sex/age-group; level=[2] gives a summary only by wealth category, level=[3] gives a summary only
-            by urban/rural category and level=[4] gives a summary only region of residence."""
-            return df.loc[(slice(None), slice(None), slice(None), slice(None), slice(None), year)] \
-                     .groupby(level=level) \
-                     .sum() \
-                     .reset_index() \
-                     .assign(year=year)
-
-        def log_df_line_by_line(key, description, df, force_cols=None,
-                                logging_level: Literal['info', 'debug'] = 'info') -> None:
+        def log_df_line_by_line(key, description, df, force_cols) -> None:
             """Log each line of a dataframe to `logger.info`. Each row of the dataframe is one logged entry.
             `force_cols` is the names of the colums that must be included in each logging line (As the parsing of the
             log requires the name of the format of each row to be uniform.)."""
             df[sorted(set(force_cols) - set(df.columns))] = 0.0  # Force the addition of any missing causes
             df = df[sorted(df.columns)]  # sort the columns so that they are always in same order
-            if logging_level == 'info':
-                for _, row in df.iterrows():
-                    logger.info(key=key, data=row.to_dict(),description=description)
-            elif logging_level == 'debug':
-                for _, row in df.iterrows():
-                    logger.debug(key=key, data=row.to_dict(), description=description)
-            else:
-                raise ValueError(f"Level for logging not recognised: {logging_level}")
+            for _, row in df.iterrows():
+                logger.info(key=key, data=row.to_dict(), description=description)
 
-    # Check that the format of the internal storage is as expected.
+        # Check that the format of the internal storage is as expected.
         self.check_multi_index()
+
+        # The forms of stacking of the years of life lost (in the YLL and DALYS), by the suffix of the logging key
+        stacking = {
+            '': 'No stacking: i.e., each year of life lost is ascribed to the age and year that the person would have '
+                'lived.',
+            '_stacked': 'Stacking by time: i.e., every year of life lost is ascribed to the year of the death, but each '
+                        'is ascribed to the age that the person would have lived, .',
+            '_stacked_by_age_and_time': 'Stacking by age and time: i.e., all the year of life lost are ascribed to the '
+                                        'age of the death and the year of the death.',
+        }
+        dalys_description = 'DALYS, by the labels are that are declared for each cause_of_death and cause_of_disability'
 
         # 1) Log the Years Lived With Disability (YLD) (by the 'causes of disability' declared by disease modules).
         log_df_line_by_line(
@@ -561,104 +493,51 @@ class HealthBurden(Module):
             force_cols=sorted(set(self.causes_of_disability.keys())),
         )
 
-        # 2) Log the Years of Live Lost (YLL) (by the 'causes of death' declared by disease modules).
-        log_df_line_by_line(
-            key='yll_by_causes_of_death',
-            description='Years of life lost by the declared cause_of_death, '
-                        'broken down by year, sex, age-group. '
-                        'No stacking: i.e., each year of life lost is ascribed to the'
-                        ' age and year that the person would have lived.',
-            df=(yll := summarise_results_for_this_year(self.years_life_lost)),
-            force_cols=self._causes_of_yll,
-        )
-        log_df_line_by_line(
-            key='yll_by_causes_of_death_stacked',
-            description='Years of life lost by the declared cause_of_death, '
-                        'broken down by year, sex, age-group. '
-                        'Stacking by time: i.e., every year of life lost is ascribed to'
-                        ' the year of the death, but each is ascribed to the age that '
-                        'the person would have lived, .',
-            df=(yll_stacked_by_time := summarise_results_for_this_year(self.years_life_lost_stacked_time)),
-            force_cols=self._causes_of_yll,
-        )
-        log_df_line_by_line(
-            key='yll_by_causes_of_death_stacked_by_age_and_time',
-            description='Years of life lost by the declared cause_of_death, '
-                        'broken down by year, sex, age-group. '
-                        'Stacking by age and time: i.e., all the year of life lost '
-                        'are ascribed to the age of the death and the year of the death.',
-            df=(yll_stacked_by_age_and_time := summarise_results_for_this_year(
-                self.years_life_lost_stacked_age_and_time)),
-            force_cols=self._causes_of_yll,
-        )
+        # 2) Log the Years of Live Lost (YLL) (by the 'causes of death' declared by disease modules), for each stacking.
+        ylls = {}
+        for suffix, frame in zip(stacking, (self.years_life_lost, self.years_life_lost_stacked_time,
+                                            self.years_life_lost_stacked_age_and_time)):
+            ylls[suffix] = summarise_results_for_this_year(frame)
+            log_df_line_by_line(
+                key=f'yll_by_causes_of_death{suffix}',
+                description='Years of life lost by the declared cause_of_death, broken down by year, sex, age-group. '
+                            + stacking[suffix],
+                df=ylls[suffix],
+                force_cols=self._causes_of_yll,
+            )
 
-        # 3) Log total DALYS recorded (YLD + LYL) (by the labels declared)
-        log_df_line_by_line(
-            key='dalys',
-            description='DALYS, by the labels are that are declared for each cause_of_death and cause_of_disability'
-                        ', broken down by year, sex, age-group. '
-                        'No stacking: i.e., each year of life lost is ascribed to the'
-                        ' age and year that the person would have lived.',
-            df=self.get_dalys(yld=yld, yll=yll),
-            force_cols=self._causes_of_dalys,
-        )
-        log_df_line_by_line(
-            key='dalys_stacked',
-            description='DALYS, by the labels are that are declared for each cause_of_death and cause_of_disability'
-                        ', broken down by year, sex, age-group. '
-                        'Stacking by time: i.e., every year of life lost is ascribed to'
-                        ' the year of the death, but each is ascribed to the age that '
-                        'the person would have lived, .',
-            df=self.get_dalys(yld=yld, yll=yll_stacked_by_time),
-            force_cols=self._causes_of_dalys,
-        )
-        log_df_line_by_line(
-            key='dalys_stacked_by_age_and_time',
-            description='DALYS, by the labels are that are declared for each cause_of_death and cause_of_disability'
-                        ', broken down by year, sex, age-group. '
-                        'Stacking by age and time: i.e., all the year of life lost '
-                        'are ascribed to the age of the death and the year of the death.',
-            df=self.get_dalys(yld=yld, yll=yll_stacked_by_age_and_time),
-            force_cols=self._causes_of_dalys,
-        )
+        # 3) Log total DALYS recorded (YLD + LYL) (by the labels declared), for each stacking.
+        for suffix, yll in ylls.items():
+            log_df_line_by_line(
+                key=f'dalys{suffix}',
+                description=dalys_description + ', broken down by year, sex, age-group. ' + stacking[suffix],
+                df=self.get_dalys(yld=yld, yll=yll),
+                force_cols=self._causes_of_dalys,
+            )
 
         # 4) Log total DALYS (Stacked by Age and Time), broken down by wealth only (with the YLL stacked by age and
         # time)
-        yld_by_wealth = summarise_results_for_this_year(
-            self.years_lived_with_disability, level=2
-        )
-        yll_by_wealth = summarise_results_for_this_year(
-            self.years_life_lost_stacked_age_and_time, level=2
-        )
-
         log_df_line_by_line(
             key='dalys_by_wealth_stacked_by_age_and_time',
-            description='DALYS, by the labels are that are declared for each cause_of_death and cause_of_disability'
-                        ', broken down by year and wealth category.'
-                        'Stacking by age and time: i.e., all the year of life lost '
-                        'are ascribed to the age of the death and the year of the death.',
-            df=self.get_dalys(yld=yld_by_wealth, yll=yll_by_wealth),
+            description=dalys_description + ', broken down by year and wealth category.'
+                        + stacking['_stacked_by_age_and_time'],
+            df=self.get_dalys(yld=summarise_results_for_this_year(self.years_lived_with_disability, level=2),
+                              yll=summarise_results_for_this_year(self.years_life_lost_stacked_age_and_time, level=2)),
             force_cols=self._causes_of_dalys,
         )
 
         # 5) Log total DALYS (Stacked by Age and Time), broken down by sex/wealth/urban/region (with the YLL stacked by
         # age and time)
-        yld_by_wealth_urban_region = summarise_results_for_this_year_ur(
-            self.years_lived_with_disability_ur, level=[0,2,3,4]
-        )
-        yll_by_wealth_urban_region = summarise_results_for_this_year_ur(
-            self.years_life_lost_stacked_age_and_time_ur, level=[0,2,3,4]
-        )
-
         log_df_line_by_line(
             key='dalys_by_wealth_urban_region_stacked_by_age_and_time',
             description='DALYS, by the labels that are declared for each cause_of_death and cause_of_disability'
                         ', broken down by year, wealth category, urban/rural status and region.'
                         'Stacking by age and time: i.e., all the years of life lost '
                         'are ascribed to the age of the death and the year of the death.',
-            df=self.get_dalys(yld=yld_by_wealth_urban_region, yll=yll_by_wealth_urban_region),
+            df=self.get_dalys(
+                yld=summarise_results_for_this_year(self.years_lived_with_disability_ur, level=[0, 2, 3, 4]),
+                yll=summarise_results_for_this_year(self.years_life_lost_stacked_age_and_time_ur, level=[0, 2, 3, 4])),
             force_cols=self._causes_of_dalys,
-            logging_level='info',  # As this is a heavy table, put this out only for debug level
         )
 
         self._years_written_to_log += [year]
@@ -760,76 +639,40 @@ class Get_Current_DALYS(RegularEvent, PopulationScopeEventMixin):
 
             notifier.dispatch("healthburden.monthly-daly-report", data=monthly_dalys_nonzero)
 
-        # 4) Summarise the results for this month wrt sex/age/wealth/urban/region
+        # 4) Summarise the results for this month wrt sex/age/wealth (and, separately, also urban/region), and add the
+        # monthly summary to the overall dataframes for YearsLivedWithDisability
         base_daly = disease_specific_daly_values_this_month.copy()
+        for attribute, columns, multi_index in (
+            ('years_lived_with_disability', ['sex', 'age_range', 'li_wealth'],
+             self.module.multi_index_for_age_and_wealth_and_time),
+            ('years_lived_with_disability_ur', ['sex', 'age_range', 'li_wealth', 'li_urban', 'region_of_residence'],
+             self.module.multi_index_for_age_and_wealth_and_time_ur),
+        ):
+            # - merge in the information and sum of daly_weight by these columns, with the year added to the
+            # multi-index
+            disability_monthly_summary = base_daly.merge(
+                df[columns].loc[idx_alive], left_index=True, right_index=True, how='left'
+            ).groupby(columns).sum().fillna(0)
+            disability_monthly_summary['year'] = self.sim.date.year
+            disability_monthly_summary.set_index('year', append=True, inplace=True)
+            disability_monthly_summary = disability_monthly_summary.reorder_levels(columns + ['year'])
 
-        # - merge in age/wealth/sex information
-        disease_specific_daly_values_this_month = base_daly.merge(
-            df.loc[idx_alive, ['sex', 'li_wealth', 'age_range']], left_index=True, right_index=True, how='left')
+            years_lived_with_disability = getattr(self.module, attribute)
+            dalys_to_add = disability_monthly_summary.sum().sum()  # for checking
+            dalys_current = years_lived_with_disability.sum().sum()  # for checking
 
-        # - merge in age/wealth/sex/urban/region information
-        disease_specific_daly_values_this_month_ur = base_daly.merge(
-            df.loc[idx_alive, ['sex', 'li_wealth', 'age_range', 'li_urban', 'region_of_residence']], left_index=True,
-            right_index=True, how='left')
+            # (Nb. this will add columns that are not otherwise present and add values to columns where they are.)
+            combined = years_lived_with_disability.combine(
+                disability_monthly_summary, fill_value=0.0, func=np.add, overwrite=False)
 
-        # - sum of daly_weight, by sex/age/wealth
-        disability_monthly_summary = pd.DataFrame(
-            disease_specific_daly_values_this_month.groupby(['sex', 'age_range', 'li_wealth']).sum().fillna(0))
+            # Merge into a dataframe with the correct multi-index (the multi-index from combine is subtly different)
+            years_lived_with_disability = pd.DataFrame(index=multi_index).merge(
+                combined, left_index=True, right_index=True, how='left')
+            setattr(self.module, attribute, years_lived_with_disability)
 
-        # - sum of daly_weight, by sex/age/wealth/urban/region
-        disability_monthly_summary_ur = pd.DataFrame(
-            disease_specific_daly_values_this_month_ur.groupby(
-                ['sex', 'age_range', 'li_wealth', 'li_urban', 'region_of_residence']).sum().fillna(0))
-
-        # - add the year into the multi-index
-        disability_monthly_summary['year'] = self.sim.date.year
-        disability_monthly_summary.set_index('year', append=True, inplace=True)
-        disability_monthly_summary = disability_monthly_summary.reorder_levels(
-            ['sex', 'age_range', 'li_wealth','year'])
-
-        # - add the year into the multi-index, including wealth/urban/region
-        disability_monthly_summary_ur['year'] = self.sim.date.year
-        disability_monthly_summary_ur.set_index('year', append=True, inplace=True)
-        disability_monthly_summary_ur = disability_monthly_summary_ur.reorder_levels(
-            ['sex', 'age_range', 'li_wealth', 'li_urban', 'region_of_residence','year'])
-
-        # 5) Add the monthly summary to the overall dataframe for YearsLivedWithDisability
-        dalys_to_add = disability_monthly_summary.sum().sum()     # for checking
-        dalys_current = self.module.years_lived_with_disability.sum().sum()  # for checking
-
-        dalys_to_add_ur = disability_monthly_summary_ur.sum().sum()     # for checking
-        dalys_current_ur = self.module.years_lived_with_disability_ur.sum().sum()  # for checking
-
-        # (Nb. this will add columns that are not otherwise present and add values to columns where they are.)
-        combined = self.module.years_lived_with_disability.combine(
-            disability_monthly_summary,
-            fill_value=0.0,
-            func=np.add,
-            overwrite=False)
-
-        # (Nb. this will add columns that are not otherwise present and add values to columns where they are.)
-        combined_ur = self.module.years_lived_with_disability_ur.combine(
-            disability_monthly_summary_ur,
-            fill_value=0.0,
-            func=np.add,
-            overwrite=False)
-
-        # Merge into a dataframe with the correct multi-index (the multi-index from combine is subtly different)
-        self.module.years_lived_with_disability = \
-            pd.DataFrame(index=self.module.multi_index_for_age_and_wealth_and_time)\
-              .merge(combined, left_index=True, right_index=True, how='left')
-
-        # Merge into a dataframe with the correct multi-index (the multi-index from combine is subtly different)
-        self.module.years_lived_with_disability_ur = \
-            pd.DataFrame(index=self.module.multi_index_for_age_and_wealth_and_time_ur)\
-              .merge(combined_ur, left_index=True, right_index=True, how='left')
-
-        # Check multi-index is in check and that the addition of DALYS has worked
-        assert self.module.years_lived_with_disability.index.equals(self.module.multi_index_for_age_and_wealth_and_time)
-        assert abs(self.module.years_lived_with_disability.sum().sum() - (dalys_to_add + dalys_current)) < 1e-5
-        assert self.module.years_lived_with_disability_ur.index.equals(
-            self.module.multi_index_for_age_and_wealth_and_time_ur)
-        assert abs(self.module.years_lived_with_disability_ur.sum().sum() - (dalys_to_add_ur + dalys_current_ur)) < 1e-5
+            # Check multi-index is in check and that the addition of DALYS has worked
+            assert years_lived_with_disability.index.equals(multi_index)
+            assert abs(years_lived_with_disability.sum().sum() - (dalys_to_add + dalys_current)) < 1e-5
         self.module.check_multi_index()
 
 

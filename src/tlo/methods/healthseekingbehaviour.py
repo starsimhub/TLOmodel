@@ -320,11 +320,9 @@ class HealthSeekingBehaviourPoll(RegularEvent, PopulationScopeEventMixin):
             symptom_manager.get_persons_with_newly_onset_symptoms())
         # (Only the columns that are needed below are retrieved, as taking all columns is slow.)
         df = population.props
-        newly_symptomatic_persons = df.loc[
-            person_ids_with_newly_onset_symptoms,
-            ['is_alive', 'age_years', 'hs_is_inpatient', 'li_urban', 'sex', 'region_of_residence', 'li_wealth']
-            + [c for c in df.columns if c.startswith('sy_')]
-        ]
+        columns = ['is_alive', 'age_years', 'hs_is_inpatient', 'li_urban', 'sex', 'region_of_residence', 'li_wealth']
+        newly_symptomatic_persons = df[columns + [c for c in df.columns if c.startswith('sy_')]].loc[
+            person_ids_with_newly_onset_symptoms]
         alive_newly_symptomatic_persons = newly_symptomatic_persons[newly_symptomatic_persons.is_alive]
 
         # Clear the list of persons with newly onset symptoms

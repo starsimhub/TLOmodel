@@ -19,7 +19,7 @@ from tlo.methods.causes import Cause
 from tlo.methods.hsi_event import HSI_Event
 from tlo.methods.hsi_generic_first_appts import GenericFirstAppointmentsMixin
 from tlo.methods.symptommanager import Symptom
-from tlo.util import read_csv_files
+from tlo.util import read_csv_files, get_person_properties
 
 if TYPE_CHECKING:
     from tlo.methods.hsi_generic_first_appts import HSIEventScheduler
@@ -134,6 +134,16 @@ _INJURY_PROBABILITY_DESCRIPTIONS = [
         '884': 'a Bilateral leg amputation '}),
 ]
 
+# All the injury codes (the categories of the properties rt_injury_1 to rt_injury_8)
+_INJURY_CODES = ['none', '112', '113', '133a', '133b', '133c', '133d', '134a', '134b', '135', '1101', '1114', '211',
+                 '212', '241', '2101', '2114', '291', '342', '343', '361', '363', '322', '323', '3101', '3113',
+                 '412', '414', '461', '463', '453a', '453b', '441', '442', '443', '4101', '4113', '552', '553',
+                 '554', '5101', '5113', '612', '673a', '673b', '674a', '674b', '675a', '675b', '676', '712a',
+                 '712b', '712c', '722', '782a', '782b', '782c', '783', '7101', '7113', '811', '813do', '812',
+                 '813eo', '813a', '813b', '813bo', '813c', '813co', '822a', '822b', '882', '883', '884', '8101',
+                 '8113', 'P133a', 'P133b', 'P133c', 'P133d', 'P134a', 'P134b', 'P135', 'P673a', 'P673b', 'P674a',
+                 'P674b', 'P675a', 'P675b', 'P676', 'P782a', 'P782b', 'P782c', 'P783', 'P882', 'P883', 'P884']
+
 # Groups of injury codes that are referred to throughout the module
 _LACERATION_CODES = ['1101', '2101', '3101', '4101', '5101', '7101', '8101']
 _BURN_CODES = ['1114', '2114', '3113', '4113', '5113', '7113', '8113']
@@ -183,9 +193,10 @@ _PROPERTY_DEFAULTS = {
     'rt_date_death_no_med': pd.NaT,
     'rt_debugging_DALY_wt': 0,
 }
-_LIST_PROPERTIES = ['rt_injuries_to_cast', 'rt_injuries_for_minor_surgery', 'rt_injuries_for_major_surgery',
-                    'rt_injuries_to_heal_with_time', 'rt_injuries_for_open_fracture_treatment',
-                    'rt_injuries_left_untreated']
+# The lists of injuries due to be treated by each treatment
+_TREATMENT_PROPERTIES = ['rt_injuries_to_cast', 'rt_injuries_for_minor_surgery', 'rt_injuries_for_major_surgery',
+                         'rt_injuries_to_heal_with_time', 'rt_injuries_for_open_fracture_treatment']
+_LIST_PROPERTIES = _TREATMENT_PROPERTIES + ['rt_injuries_left_untreated']
 # The lists of injuries due to be treated by each treatment, in the order that they are combined into a treatment plan
 _TREATMENT_PLAN_PROPERTIES = ['rt_injuries_for_minor_surgery', 'rt_injuries_to_cast', 'rt_injuries_to_heal_with_time',
                               'rt_injuries_for_open_fracture_treatment']
@@ -256,14 +267,7 @@ class RTI(Module, GenericFirstAppointmentsMixin):
         **{f'rt_date_to_remove_daly_{i}': f'rt_injury_{i}' for i in INJURY_INDICES},
     }
 
-    INJURY_CODES = ['none', '112', '113', '133a', '133b', '133c', '133d', '134a', '134b', '135', '1101', '1114', '211',
-                    '212', '241', '2101', '2114', '291', '342', '343', '361', '363', '322', '323', '3101', '3113',
-                    '412', '414', '461', '463', '453a', '453b', '441', '442', '443', '4101', '4113', '552', '553',
-                    '554', '5101', '5113', '612', '673a', '673b', '674a', '674b', '675a', '675b', '676', '712a',
-                    '712b', '712c', '722', '782a', '782b', '782c', '783', '7101', '7113', '811', '813do', '812',
-                    '813eo', '813a', '813b', '813bo', '813c', '813co', '822a', '822b', '882', '883', '884', '8101',
-                    '8113', 'P133a', 'P133b', 'P133c', 'P133d', 'P134a', 'P134b', 'P135', 'P673a', 'P673b', 'P674a',
-                    'P674b', 'P675a', 'P675b', 'P676', 'P782a', 'P782b', 'P782c', 'P783', 'P882', 'P883', 'P884']
+    INJURY_CODES = _INJURY_CODES
 
     SWAPPING_CODES = ['712b', '812', '3113', '4113', '5113', '7113', '8113', '813a', '813b', 'P673a', 'P673b', 'P674a',
                       'P674b', 'P675a', 'P675b', 'P676', 'P782b', 'P783', 'P883', 'P884', '813bo', '813co', '813do',
@@ -449,26 +453,10 @@ class RTI(Module, GenericFirstAppointmentsMixin):
                                     'Injury status relating to road traffic injury: none, mild, severe',
                                     categories=['none', 'mild', 'severe'],
                                     ),
-        **{
-            f'rt_injury_{injury_index}': Property(
-                Types.CATEGORICAL,
-                f'Codes for injury {injury_index} from RTI',
-                categories=categories,
-            )
-            # hacky solution to avoid issue that names defined in class scope are not
-            # accessible in scope of comprehension expresions _except for_ outermost
-            # iterator - see https://stackoverflow.com/a/13913933/4798943
-            for injury_index, categories in zip(
-                INJURY_INDICES, [INJURY_CODES] * len(INJURY_INDICES)
-            )
-        },
-        **{
-            f'rt_date_to_remove_daly_{injury_index}': Property(
-                Types.DATE,
-                f'Date to remove the daly weight for injury {injury_index}',
-            )
-            for injury_index in INJURY_INDICES
-        },
+        **{f'rt_injury_{i}': Property(Types.CATEGORICAL, f'Codes for injury {i} from RTI', categories=_INJURY_CODES)
+           for i in INJURY_INDICES},
+        **{f'rt_date_to_remove_daly_{i}': Property(Types.DATE, f'Date to remove the daly weight for injury {i}')
+           for i in INJURY_INDICES},
         'rt_in_shock': Property(Types.BOOL, 'A property determining if this person is in shock'),
         'rt_death_from_shock': Property(Types.BOOL, 'whether this person died from shock'),
         'rt_injuries_to_cast': Property(Types.LIST, 'A list of injuries that are to be treated with casts'),
@@ -724,27 +712,14 @@ class RTI(Module, GenericFirstAppointmentsMixin):
         :param the_appt_footprint: the current appointment footprint to be altered
         :return: the altered appointment footprint
         """
-        df = self.sim.population.props
-        # Filter the dataframe by the columns the injuries are stored in
-        persons_injuries = df.loc[[person_id], RTI.INJURY_COLUMNS]
-
         # Injuries that require x rays are: fractures, spinal cord injuries, dislocations, soft tissue injuries in neck
-        # and soft tissue injury in thorax/ lung injury
-        codes_requiring_xrays = ['112', '113', '211', '212', '412', '414', '612', '712a', '712b', '712c', '811', '812',
-                                 '813a', '813b', '813c', '822a', '822b', '813bo', '813co', '813do', '813eo', '673',
-                                 '674', '675', '676', '322', '323', '722', '342', '343', '441', '443', '453']
-        # Injuries that require a ct scan are TBIs, abdominal trauma, soft tissue injury in neck, soft tissue injury in
-        # thorax/ lung injury and abdominal trauma
-        codes_requiring_ct_scan = ['133', '134', '135', '552', '553', '554', '342', '343', '441', '443', '453', '361',
-                                   '363', '461', '463']
-
-        def adjust_appt_footprint(_codes, _requirement):
-            _, counts = self.rti_find_and_count_injuries(persons_injuries, _codes)
-            if counts > 0:
-                the_appt_footprint[_requirement] = 1
-
-        adjust_appt_footprint(codes_requiring_xrays, 'DiagRadio')
-        adjust_appt_footprint(codes_requiring_ct_scan, 'Tomography')
+        # and soft tissue injury in thorax/ lung injury (the first 33 of the injuries requiring imaging). Injuries that
+        # require a ct scan are TBIs, abdominal trauma, soft tissue injury in neck, soft tissue injury in thorax/ lung
+        # injury and abdominal trauma (the remaining injuries requiring imaging).
+        for codes, requirement in ((RTI.INJURIES_REQ_IMAGING[:33], 'DiagRadio'),
+                                   (RTI.INJURIES_REQ_IMAGING[33:], 'Tomography')):
+            if self._count_injuries(person_id, codes) > 0:
+                the_appt_footprint[requirement] = 1
 
     def initialise_population(self, population):
         """Sets up the default properties used in the RTI module and applies them to the dataframe. The default state
@@ -790,7 +765,7 @@ class RTI(Module, GenericFirstAppointmentsMixin):
     def _count_injuries(self, person_id, codes):
         """Return the number of the person's injuries (in rt_injury_1 to rt_injury_8) that have one of the given
         codes"""
-        _, counts = RTI.rti_find_and_count_injuries(self.sim.population.props.loc[[person_id], RTI.INJURY_COLUMNS],
+        _, counts = RTI.rti_find_and_count_injuries(self.sim.population.props[RTI.INJURY_COLUMNS].loc[[person_id]],
                                                     codes)
         return counts
 
@@ -838,6 +813,30 @@ class RTI(Module, GenericFirstAppointmentsMixin):
             topen=self.sim.date + DateOffset(days=count),
             tclose=self.sim.date + DateOffset(days=self.parameters['hsi_schedule_window_days']))
 
+    def _set_recovery_date(self, person_id, injury_column, date):
+        """Set the date at which the daly weight of the injury stored in `injury_column` is removed (which must be in
+        the future)"""
+        df = self.sim.population.props
+        date_to_remove_daly_column = RTI.INJURY_DATE_COLUMN_MAP[injury_column]
+        df.loc[person_id, date_to_remove_daly_column] = date
+        assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date
+
+    def _make_injury_permanent(self, person_id, injury_column, code):
+        """Make the injury `code` (stored in `injury_column`) permanent, by adding a 'P' before the code and scheduling
+        the recovery date for beyond the end of the simulation"""
+        self.sim.population.props.loc[person_id, injury_column] = "P" + code
+        self._set_recovery_date(person_id, injury_column, self.sim.end_date + DateOffset(days=1))
+
+    def _check_recovery_dates(self, person_id, codes):
+        """Check that each of the given injuries has been given a recovery date (in the future)"""
+        df = self.sim.population.props
+        for code in codes:
+            injury_column, _ = self.rti_find_injury_column(person_id, [code])
+            date_to_remove_daly_column = RTI.INJURY_DATE_COLUMN_MAP[injury_column]
+            assert not pd.isnull(df.loc[person_id, date_to_remove_daly_column]), \
+                'no recovery date given for this injury ' + code
+            assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date
+
     def rti_do_when_diagnosed(self, person_id):
         """
         This function is called by the generic first appointments when an injured person has been diagnosed
@@ -883,7 +882,7 @@ class RTI(Module, GenericFirstAppointmentsMixin):
         df = self.sim.population.props
         p = self.parameters
         if df.at[person_id, 'is_alive']:
-            person = df.loc[person_id]
+            person = get_person_properties(df, person_id, ['rt_injuries_for_major_surgery', 'rt_med_int'])
             # Check to see whether they have been sent here from RTI_MedicalIntervention and they haven't died due to
             # rti
             assert person.rt_med_int, 'person sent here not been through RTI_MedInt'
@@ -954,6 +953,14 @@ class RTI(Module, GenericFirstAppointmentsMixin):
             elif count == 0:
                 self._leave_injuries_untreated(person_id, 'rt_injuries_for_minor_surgery')
 
+    def _request_treatment(self, person_id, codes, message_if_none, hsi_event_class):
+        """If the person is alive and has an injury with one of the given codes, schedule the treatment
+        `hsi_event_class` for tomorrow (otherwise logging `message_if_none`)"""
+        if self.sim.population.props.at[person_id, 'is_alive'] and self._count_injuries_to_treat(
+            person_id, codes, message_if_none
+        ):
+            self.schedule_hsi_event_for_tomorrow(hsi_event_class(module=self, person_id=person_id))
+
     def rti_acute_pain_management(self, person_id):
         """
         Function called in HSI_RTI_MedicalIntervention to request pain management. This should be called for every alive
@@ -963,12 +970,9 @@ class RTI(Module, GenericFirstAppointmentsMixin):
         :return: n/a
         """
         # check this person is injured, search they have an injury code that isn't "none".
-        if self.sim.population.props.at[person_id, 'is_alive'] and self._count_injuries_to_treat(
-            person_id, self.PROPERTIES.get('rt_injury_1').categories[1:],
-            f"person {person_id} requested pain relief but does not need it"
-        ):
-            # schedule pain management
-            self.schedule_hsi_event_for_tomorrow(HSI_RTI_Acute_Pain_Management(module=self, person_id=person_id))
+        self._request_treatment(person_id, self.PROPERTIES.get('rt_injury_1').categories[1:],
+                                f"person {person_id} requested pain relief but does not need it",
+                                HSI_RTI_Acute_Pain_Management)
 
     def rti_ask_for_suture_kit(self, person_id):
         """
@@ -978,12 +982,8 @@ class RTI(Module, GenericFirstAppointmentsMixin):
         :param person_id: The person asking for a suture kit
         :return: n/a
         """
-        # Check they have a laceration which needs stitches
-        if self.sim.population.props.at[person_id, 'is_alive'] and self._count_injuries_to_treat(
-            person_id, _LACERATION_CODES, f"person {person_id} requested a suture but does not need it"
-        ):
-            # request suture
-            self.schedule_hsi_event_for_tomorrow(HSI_RTI_Suture(module=self, person_id=person_id))
+        self._request_treatment(person_id, _LACERATION_CODES,
+                                f"person {person_id} requested a suture but does not need it", HSI_RTI_Suture)
 
     def rti_ask_for_shock_treatment(self, person_id):
         """
@@ -1004,12 +1004,9 @@ class RTI(Module, GenericFirstAppointmentsMixin):
         :param person_id: The person requesting burn treatment
         :return: n/a
         """
-        # Check to see whether they have a burn which needs treatment
-        if self.sim.population.props.at[person_id, 'is_alive'] and self._count_injuries_to_treat(
-            person_id, _BURN_CODES, f"person {person_id} requested burn treatment but does not need it"
-        ):
-            # if this person is alive ask for the hsi event
-            self.schedule_hsi_event_for_tomorrow(HSI_RTI_Burn_Management(module=self, person_id=person_id))
+        self._request_treatment(person_id, _BURN_CODES,
+                                f"person {person_id} requested burn treatment but does not need it",
+                                HSI_RTI_Burn_Management)
 
     def rti_ask_for_fracture_casts(self, person_id):
         """
@@ -1071,13 +1068,10 @@ class RTI(Module, GenericFirstAppointmentsMixin):
         :param person_id: the person requesting a tetanus jab
         :return: n/a
         """
-        # Check that they have a burn/laceration
-        if self.sim.population.props.at[person_id, 'is_alive'] and self._count_injuries_to_treat(
+        self._request_treatment(
             person_id, _TETANUS_CODES,
-            f"This is rti_ask_for_tetanus person {person_id} asked for treatment but doesn'tneed it."
-        ):
-            # if this person is alive, ask for the hsi
-            self.schedule_hsi_event_for_tomorrow(HSI_RTI_Tetanus_Vaccine(module=self, person_id=person_id))
+            f"This is rti_ask_for_tetanus person {person_id} asked for treatment but doesn'tneed it.",
+            HSI_RTI_Tetanus_Vaccine)
 
     def schedule_hsi_event_for_tomorrow(self, hsi_event: HSI_Event = None):
         """
@@ -1172,7 +1166,7 @@ class RTI(Module, GenericFirstAppointmentsMixin):
         rti_deaths = list(self.CAUSES_OF_DEATH)
         assert (sum(~df.loc[injured_index, 'cause_of_death'].isin(rti_deaths)) == len(injured_index)) & \
                (sum(df.loc[injured_index, 'rt_imm_death']) == 0)
-        selected_for_rti_inj = df.loc[injured_index, RTI.INJURY_COLUMNS]
+        selected_for_rti_inj = df[RTI.INJURY_COLUMNS].loc[injured_index]
 
         daly_change = selected_for_rti_inj.astype('str').applymap(
             lambda code: self.ASSIGN_INJURIES_AND_DALY_CHANGES[code][1]
@@ -1210,7 +1204,7 @@ class RTI(Module, GenericFirstAppointmentsMixin):
 
         df = self.sim.population.props
         # Check everyone here has at least one injury to be alter the daly weight to
-        person_injuries = df.loc[[person_id], RTI.INJURY_COLUMNS]
+        person_injuries = df[RTI.INJURY_COLUMNS].loc[[person_id]]
         # check this person is injured, search they have an injury code that isn't "none"
         idx, counts = RTI.rti_find_and_count_injuries(person_injuries,
                                                       self.PROPERTIES.get('rt_injury_1').categories[1:])
@@ -1250,7 +1244,7 @@ class RTI(Module, GenericFirstAppointmentsMixin):
         # Check they have an appropriate injury code to swap
         swapping_codes = RTI.SWAPPING_CODES[:]
         relevant_codes = np.intersect1d(codes, swapping_codes)
-        person_injuries = df.loc[[person_id], RTI.INJURY_COLUMNS]
+        person_injuries = df[RTI.INJURY_COLUMNS].loc[[person_id]]
         # check this person is injured, search they have an injury code that is swappable
         idx, counts = RTI.rti_find_and_count_injuries(person_injuries, list(relevant_codes))
         assert counts > 0, 'This person has asked to swap an injury code, but it is not swap-able'
@@ -1420,89 +1414,50 @@ class RTI(Module, GenericFirstAppointmentsMixin):
         """Look up the item codes that used in the HSI in the module"""
         get_item_codes = self.sim.modules['HealthSystem'].get_item_code_from_item_name
 
-        self.cons_item_codes = dict()
-        self.cons_item_codes['shock_treatment_child'] = {
-                get_item_codes("ringer's lactate (Hartmann's solution), 1000 ml_12_IDA"): 500,
-                get_item_codes("Dextrose (glucose) 5%, 1000ml_each_CMST"): 500,
-                get_item_codes('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-                get_item_codes('Blood, one unit'): 2,
-                get_item_codes("Oxygen, 1000 liters, primarily with oxygen cylinders"): 23_040
-            }
-        self.cons_item_codes['shock_treatment_adult'] = {
-                get_item_codes("ringer's lactate (Hartmann's solution), 1000 ml_12_IDA"): 2000,
-                get_item_codes('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-                get_item_codes('Blood, one unit'): 2,
-                get_item_codes("Oxygen, 1000 liters, primarily with oxygen cylinders"): 23_040
-            }
-        self.cons_item_codes['fracture_treatment_plaster'] = {
-            get_item_codes('Plaster of Paris (POP) 10cm x 7.5cm slab_12_CMST'): 1
-            # This is for one fracture.
-        }
-        self.cons_item_codes['fracture_treatment_bandage'] = {
-            get_item_codes('Bandage, crepe 7.5cm x 1.4m long , when stretched'): 200,
+        ringers = "ringer's lactate (Hartmann's solution), 1000 ml_12_IDA"
+        cannula = 'Cannula iv  (winged with injection pot) 18_each_CMST'
+        oxygen = "Oxygen, 1000 liters, primarily with oxygen cylinders"
+        cetrimide = 'Cetrimide 15% + chlorhexidine 1.5% solution.for dilution _5_CMST'
+        gauze = "Gauze, absorbent 90cm x 40m_each_CMST"
+        # The consumables (item name: quantity) used in each treatment
+        consumables = {
+            'shock_treatment_child': {ringers: 500, "Dextrose (glucose) 5%, 1000ml_each_CMST": 500, cannula: 1,
+                                      'Blood, one unit': 2, oxygen: 23_040},
+            'shock_treatment_adult': {ringers: 2000, cannula: 1, 'Blood, one unit': 2, oxygen: 23_040},
+            # (This is for one fracture.)
+            'fracture_treatment_plaster': {'Plaster of Paris (POP) 10cm x 7.5cm slab_12_CMST': 1},
             # (The 200 is a standard assumption for the amount of bandage needed, irrespective of the number of
             # fractures.)
+            'fracture_treatment_bandage': {'Bandage, crepe 7.5cm x 1.4m long , when stretched': 200},
+            'open_fracture_treatment': {'Ceftriaxone 1g, PFR_each_CMST': 2, cetrimide: 100, gauze: 100,
+                                        'Suture pack': 1},
+            "open_fracture_treatment_additional_if_contaminated": {
+                'Metronidazole, injection, 500 mg in 100 ml vial': 3},
+            'laceration_treatment_suture_pack': {'Suture pack': 1},
+            'laceration_treatment_cetrimide_chlorhexidine': {cetrimide: 100},
+            'burn_treatment_per_burn': {gauze: 100, cetrimide: 100},
+            'ringers lactate for multiple burns': {ringers: 4000},
+            'tetanus_treatment': {'Tetanus toxoid, injection': 1},
+            'pain_management_mild_under_16': {"Paracetamol 500mg_1000_CMST": 8000},
+            'pain_management_mild_above_16': {"diclofenac sodium 25 mg, enteric coated_1000_IDA": 300},
+            'pain_management_moderate': {"tramadol HCl 100 mg/2 ml, for injection_100_IDA": 3},
+            'pain_management_severe': {"morphine sulphate 10 mg/ml, 1 ml, injection (nt)_10_IDA": 12},
         }
-        self.cons_item_codes['open_fracture_treatment'] = {
-                get_item_codes('Ceftriaxone 1g, PFR_each_CMST'): 2,
-                get_item_codes('Cetrimide 15% + chlorhexidine 1.5% solution.for dilution _5_CMST'): 100,
-                get_item_codes("Gauze, absorbent 90cm x 40m_each_CMST"): 100,
-                get_item_codes('Suture pack'): 1,
-            }
-        self.cons_item_codes["open_fracture_treatment_additional_if_contaminated"] = {
-                get_item_codes('Metronidazole, injection, 500 mg in 100 ml vial'): 3
-            }
+        self.cons_item_codes = {key: {get_item_codes(name): quantity for name, quantity in items.items()}
+                                for key, items in consumables.items()}
 
-        self.cons_item_codes['laceration_treatment_suture_pack'] = {
-                get_item_codes('Suture pack'): 1,
-            }
-        self.cons_item_codes['laceration_treatment_cetrimide_chlorhexidine'] = {
-                get_item_codes('Cetrimide 15% + chlorhexidine 1.5% solution.for dilution _5_CMST'): 100,
-            }
-        self.cons_item_codes['burn_treatment_per_burn'] = {
-                get_item_codes("Gauze, absorbent 90cm x 40m_each_CMST"): 100,
-                get_item_codes('Cetrimide 15% + chlorhexidine 1.5% solution.for dilution _5_CMST'): 100,
-            }
-        self.cons_item_codes['ringers lactate for multiple burns'] = {
-                get_item_codes("ringer's lactate (Hartmann's solution), 1000 ml_12_IDA"): 4000
-        }
-        self.cons_item_codes['tetanus_treatment'] = {get_item_codes('Tetanus toxoid, injection'): 1}
-        self.cons_item_codes['pain_management_mild_under_16'] = {get_item_codes("Paracetamol 500mg_1000_CMST"): 8000}
-        self.cons_item_codes['pain_management_mild_above_16'] = {
-                    get_item_codes("diclofenac sodium 25 mg, enteric coated_1000_IDA"): 300
-                }
-        self.cons_item_codes['pain_management_moderate'] = {
-                get_item_codes("tramadol HCl 100 mg/2 ml, for injection_100_IDA"): 3
-            }
-        self.cons_item_codes['pain_management_severe'] = {
-                get_item_codes("morphine sulphate 10 mg/ml, 1 ml, injection (nt)_10_IDA"): 12
-            }
         def surgery_consumables(chlorhexidine_amount):
-            # The consumables used in major and minor surgeries, which differ in the amount of chlorhexidine used
-            return {
-                # request an anaesthetic
-                get_item_codes("Halothane (fluothane)_250ml_CMST"): 100,
-                # clean the site of the surgery
-                get_item_codes("Chlorhexidine 1.5% solution_5_CMST"): chlorhexidine_amount,
-                # tools to begin surgery
-                get_item_codes("Scalpel blade size 22 (individually wrapped)_100_CMST"): 1,
-                # administer an IV
-                get_item_codes('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-                get_item_codes("Giving set iv administration + needle 15 drops/ml_each_CMST"): 1,
-                get_item_codes("ringer's lactate (Hartmann's solution), 1000 ml_12_IDA"): 2000,
-                # repair incision made
-                get_item_codes("Suture pack"): 1,
-                get_item_codes("Gauze, absorbent 90cm x 40m_each_CMST"): 100,
-                # administer pain killer
-                get_item_codes('Pethidine, 50 mg/ml, 2 ml ampoule'): 6,
-                # administer antibiotic
-                get_item_codes("Ampicillin injection 500mg, PFR_each_CMST"): 2,
-                # equipment used by surgeon, gloves and facemask
-                get_item_codes('Disposables gloves, powder free, 100 pieces per box'): 1,
-                get_item_codes('surgical face mask, disp., with metal nose piece_50_IDA'): 1,
-                # request syringe
-                get_item_codes("Syringe, Autodisable SoloShot IX "): 1
-            }
+            # The consumables used in major and minor surgeries, which differ in the amount of chlorhexidine used: an
+            # anaesthetic, cleaning the site of the surgery, tools to begin surgery, administering an IV, repairing the
+            # incision made, a pain killer, an antibiotic, equipment used by surgeon (gloves and facemask) and a syringe
+            return {get_item_codes(name): quantity for name, quantity in {
+                "Halothane (fluothane)_250ml_CMST": 100, "Chlorhexidine 1.5% solution_5_CMST": chlorhexidine_amount,
+                "Scalpel blade size 22 (individually wrapped)_100_CMST": 1, cannula: 1,
+                "Giving set iv administration + needle 15 drops/ml_each_CMST": 1, ringers: 2000, "Suture pack": 1,
+                gauze: 100, 'Pethidine, 50 mg/ml, 2 ml ampoule': 6, "Ampicillin injection 500mg, PFR_each_CMST": 2,
+                'Disposables gloves, powder free, 100 pieces per box': 1,
+                'surgical face mask, disp., with metal nose piece_50_IDA': 1, "Syringe, Autodisable SoloShot IX ": 1,
+            }.items()}
 
         self.cons_item_codes['major_surgery'] = surgery_consumables(600)
         self.cons_item_codes['minor_surgery'] = surgery_consumables(300)
@@ -1568,23 +1523,15 @@ class RTI(Module, GenericFirstAppointmentsMixin):
             - Alcohol use (AOR 1.74 (1.11-2.74) compared to none)
         """
         p = self.parameters
-        # Import the fitted distribution of injured body regions
+        # The fitted distribution of the number of injured body regions and the probability distribution for the
+        # likelihood of a certain body region being injured.
         number_of_injured_body_regions_distribution = p['number_of_injured_body_regions_distribution']
-        # Get the probability distribution for the likelihood of a certain body region being injured.
         injlocdist = p['injury_location_distribution']
-        # Create an empty list to store information of each person's injuries (each item is a dict giving the injury
-        # codes, AIS scores, ISS score, polytrauma, MAIS score and number of injuries of a person)
-        rows = []
-        # Create empty lists to store information of each person's injuries to be used in logging:
-        # predicted injury location
-        predinjlocs = []
-        # predicted injury severity
-        predinjsev = []
-        # predicted injury category
-        predinjcat = []
-        # create empty lists to store the qualitative description of injury severity and the number of injuries
-        # each person has
-        severity_category = []
+        # Create empty lists to store information of each person's injuries (each item of `rows` is a dict giving the
+        # injury codes, AIS scores, ISS score, polytrauma, MAIS score and number of injuries of a person) and, to be
+        # used in logging, the predicted injury location, injury severity and injury category of each injury and the
+        # qualitative description of injury severity of each person
+        rows, predinjlocs, predinjsev, predinjcat, severity_category = [], [], [], [], []
         # The injuries that occur at each location and their probabilities (found once for each location)
         injuries_and_probabilities_at_location = {}
         # ============================= Begin assigning injuries to people =====================================
@@ -1593,12 +1540,8 @@ class RTI(Module, GenericFirstAppointmentsMixin):
             # Generate a random number which will decide how many injuries the person will have,
             ninj = self.rng.choice(number_of_injured_body_regions_distribution[0],
                                    p=number_of_injured_body_regions_distribution[1])
-            # create an empty list which stores the injury chosen for this person
-            injuries_chosen = []
-            # Create an empty vector which will store the severity of the injuries
-            injais = []
-            # Create an empty vector to store injury MAIS scores in
-            injmais = []
+            # Create empty lists to store the injuries chosen for this person, their severity and their MAIS scores
+            injuries_chosen, injais, injmais = [], [], []
             # generate the locations of the injuries for this person (chosed without replacement, meaning that each
             # injury corresponds to a single body region)
             injurylocation = self.rng.choice(injlocdist[0], ninj, p=injlocdist[1], replace=False)
@@ -1606,14 +1549,13 @@ class RTI(Module, GenericFirstAppointmentsMixin):
             for injlocs in injurylocation:
                 location = str(injlocs)
                 if location not in injuries_and_probabilities_at_location:
-                    # get a list of the injuries that occur at this location to filter the dictionary
-                    # self.ASSIGN_INJURIES_AND_DALY_CHANGES to the relevant injury information
+                    # filter the dictionary self.ASSIGN_INJURIES_AND_DALY_CHANGES to the injuries that occur at this
+                    # location and find the probability of each injury, making sure there are no rounding errors
+                    # (meaning all probabilities sum to one)
                     injuries_at_location = [injury for injury in self.ASSIGN_INJURIES_AND_DALY_CHANGES.keys() if
                                             injury.startswith(location)]
-                    # find the probability of each injury based on the above filter
                     prob_of_each_injury_at_location = [self.ASSIGN_INJURIES_AND_DALY_CHANGES[injury][0][0]
                                                        for injury in injuries_at_location]
-                    # make sure there are no rounding errors (meaning all probabilities sum to one)
                     injuries_and_probabilities_at_location[location] = (
                         injuries_at_location,
                         np.divide(prob_of_each_injury_at_location, sum(prob_of_each_injury_at_location))
@@ -1621,7 +1563,6 @@ class RTI(Module, GenericFirstAppointmentsMixin):
                 injuries_at_location, prob_of_each_injury_at_location = injuries_and_probabilities_at_location[location]
                 # chose an injury to occur at this location
                 injury_chosen = self.rng.choice(injuries_at_location, p=prob_of_each_injury_at_location)
-                # store this persons chosen injury at this location
                 injuries_chosen.append(injury_chosen)
                 # Store this person's injury location, the injury category chosen (both used in logging), the severity
                 # of the injury chosen and the MAIS score
@@ -1643,20 +1584,15 @@ class RTI(Module, GenericFirstAppointmentsMixin):
             rows.append(new_row)
             # If person has an ISS score less than 15 they have a mild injury, otherwise severe
             severity_category.append('mild' if new_row['ISS'] < 15 else 'severe')
-            # Store this person's injury information into the lists which house each individual person's injury
-            # information
             predinjsev.append(injais)
         # create a dataframe to store the injury persons information in
         inj_df = pd.DataFrame(rows, columns=['Injury_codes', 'AIS_scores', 'ISS', 'Polytrauma', 'MAIS',
                                              'Number_of_injuries'])
         # If there is at least one injured person, expand the returned dataframe so that each injury has it's own column
+        # (named rt_injury_1, rt_injury_2, ...)
         if len(inj_df) > 0:
-            # expand the injury codes into their own columns
             listed_injuries = pd.DataFrame(inj_df['Injury_codes'].to_list(), index=inj_df.index)
-            # rename the columns
-            listed_injuries = listed_injuries.rename(columns=lambda x: 'rt_injury_' + str(x + 1))
-            # join the expanded injuries to the injury df
-            inj_df = inj_df.join(listed_injuries)
+            inj_df = inj_df.join(listed_injuries.rename(columns=lambda x: 'rt_injury_' + str(x + 1)))
         # Fill dataframe entries where a person has not had an injury assigned with 'none'
         inj_df = inj_df.fillna("none")
 
@@ -1664,8 +1600,7 @@ class RTI(Module, GenericFirstAppointmentsMixin):
         # ============================ Injury category incidence ======================================================
         # log the incidence of each injury category: count the number of injuries that fall in each category and
         # calculate the incidence of this injury in the population
-        df = self.sim.population.props
-        n_alive = len(df.is_alive)
+        n_alive = len(self.sim.population.props.is_alive)
         injury_categories = {'inc_amputations': ['8'], 'inc_burns': ['11'], 'inc_fractures': ['1'], 'inc_tbi': ['3'],
                              'inc_sci': ['7'], 'inc_minor': ['10'], 'inc_other': ['2', '4', '5', '6', '9']}
         dict_to_output = {}
@@ -1674,152 +1609,88 @@ class RTI(Module, GenericFirstAppointmentsMixin):
             dict_to_output[key] = (counts / ((n_alive - counts) * 1 / p['incidence_rate_frequency']) *
                                    p['incidence_rate_per_population'])
         dict_to_output['tot_inc_injuries'] = sum(dict_to_output.values())
-        if number > 0:
-            number_of_injuries = int(inj_df['Number_of_injuries'].iloc[0])
-        else:
-            number_of_injuries = 0
+        number_of_injuries = int(inj_df['Number_of_injuries'].iloc[0]) if number > 0 else 0
         dict_to_output['number_of_injuries'] = number_of_injuries
-
         logger.info(key='Inj_category_incidence',
                     data=dict_to_output,
                     description='Incidence of each injury grouped as per the GBD definition')
-        # Log injury information
-        # Get injury severity information in an easily interpreted form to be logged.
-        # create a list of the predicted injury severity scores
-        flattened_injury_ais = [str(item) for sublist in predinjsev for item in sublist]
-
-        injury_info = {'Number_of_injuries': number_of_injuries,
-                       'Location_of_injuries': predinjlocs,
-                       'Injury_category': predinjcat,
-                       'Per_injury_severity': flattened_injury_ais,
-                       'Per_person_injury_severity': inj_df['ISS'].to_list(),
-                       'Per_person_MAIS_score': inj_df['MAIS'].to_list(),
-                       'Per_person_severity_category': severity_category
-                       }
+        # Log injury information (with the injury severity information in an easily interpreted form)
         logger.info(key='Injury_information',
-                    data=injury_info,
+                    data={'Number_of_injuries': number_of_injuries,
+                          'Location_of_injuries': predinjlocs,
+                          'Injury_category': predinjcat,
+                          'Per_injury_severity': [str(item) for sublist in predinjsev for item in sublist],
+                          'Per_person_injury_severity': inj_df['ISS'].to_list(),
+                          'Per_person_MAIS_score': inj_df['MAIS'].to_list(),
+                          'Per_person_severity_category': severity_category},
                     description='Relevant information on the injuries from road traffic accidents when they are '
                                 'assigned')
         # log the fraction of lower extremity fractions that are open
         flattened_injuries = [str(item) for sublist in inj_df['Injury_codes'].to_list() for item in sublist]
         lx_frac_codes = ['811', '813do', '812', '813eo', '813', '813a', '813b', '813bo', '813c', '813co']
-        lx_open_frac_codes = ['813do', '813eo', '813bo', '813co']
         n_lx_fracs = len([inj for inj in flattened_injuries if inj in lx_frac_codes])
-        n_open_lx_fracs = len([inj for inj in flattened_injuries if inj in lx_open_frac_codes])
-        if n_lx_fracs > 0:
-            proportion_lx_fracture_open = n_open_lx_fracs / n_lx_fracs
-        else:
-            proportion_lx_fracture_open = float("nan")
-        injury_info = {'Proportion_lx_fracture_open': proportion_lx_fracture_open}
+        n_open_lx_fracs = len([inj for inj in flattened_injuries if inj in _OPEN_FRACTURE_CODES])
         logger.info(key='Open_fracture_information',
-                    data=injury_info,
+                    data={'Proportion_lx_fracture_open': n_open_lx_fracs / n_lx_fracs if n_lx_fracs > 0 else
+                          float("nan")},
                     description='The proportion of fractures that are open in specific body regions')
         # Finally return the injury description information
         return inj_df
 
-    def _common_first_appt_steps(
-        self,
-        person_id: int,
-        individual_properties: IndividualProperties,
-        schedule_hsi_event: HSIEventScheduler,
-    ) -> None:
+    def _common_first_appt_steps(self, person_id: int, individual_properties: IndividualProperties,
+                                 schedule_hsi_event: HSIEventScheduler) -> None:
         """
         Shared logic steps that are used by the RTI module when a generic HSI
         event is to be scheduled.
         """
-        # Things to do upon a person presenting at a Non-Emergency Generic
-        # HSI if they have an injury.
+        # Things to do upon a person presenting at a Non-Emergency Generic HSI if they have an injury.
         p = self.parameters
-        persons_injuries = [
-            individual_properties[injury] for injury in RTI.INJURY_COLUMNS
-        ]
-        if (
-            pd.isnull(individual_properties["cause_of_death"])
-            and not individual_properties["rt_diagnosed"]
-        ):
-            if set(RTI.INJURIES_REQ_IMAGING).intersection(set(persons_injuries)):
-                if individual_properties["is_alive"]:
-                    event = HSI_RTI_Imaging_Event(module=self, person_id=person_id)
-                    schedule_hsi_event(
-                        event,
-                        priority=0,
-                        topen=self.sim.date + DateOffset(days=p['hsi_opening_delay_days']),
-                        tclose=self.sim.date + DateOffset(days=p['hsi_schedule_window_days']),
-                    )
+        persons_injuries = [individual_properties[injury] for injury in RTI.INJURY_COLUMNS]
+        if pd.isnull(individual_properties["cause_of_death"]) and not individual_properties["rt_diagnosed"]:
+
+            def schedule_from_tomorrow(event):
+                schedule_hsi_event(event, priority=0,
+                                   topen=self.sim.date + DateOffset(days=p['hsi_opening_delay_days']),
+                                   tclose=self.sim.date + DateOffset(days=p['hsi_schedule_window_days']))
+
+            if set(RTI.INJURIES_REQ_IMAGING).intersection(set(persons_injuries)) and individual_properties["is_alive"]:
+                schedule_from_tomorrow(HSI_RTI_Imaging_Event(module=self, person_id=person_id))
             individual_properties["rt_diagnosed"] = True
 
-            # The injured person has been diagnosed in A&E and needs to progress further
-            # through the health system.
-            # They will then me scheduled a generic "medical intervention" appointment,
-            # serving three purposes:
+            # The injured person has been diagnosed in A&E and needs to progress further through the health system.
+            # They will then me scheduled a generic "medical intervention" appointment, serving three purposes:
             # 1. Determine which treatments they require for their injuries to and shedule them,
             # 2. Contain them in the health care system with inpatient days,
-            # 3. The appointment treats injuries that heal over time without further need for
-            # resources in the health system.
+            # 3. The appointment treats injuries that heal over time without further need for resources in the health
+            # system.
 
             # Check this person is injured, search they have an injury code that isn't "none"
             counts = sum(injury in RTI.INJURY_CODES[1:] for injury in persons_injuries)
             # also test whether the regular injury symptom has been given to the person via spurious symptoms
-            assert (counts > 0) or self.sim.modules[
-                "SymptomManager"
-            ].spurious_symptoms, (
+            assert (counts > 0) or self.sim.modules["SymptomManager"].spurious_symptoms, \
                 "This person has asked for medical treatment despite not being injured"
-            )
 
             # If they meet the requirements, send them to HSI_RTI_MedicalIntervention for further treatment
             # Using counts condition to stop spurious symptoms progressing people through the model
             if counts > 0:
-                event = HSI_RTI_Medical_Intervention(module=self, person_id=person_id)
-                schedule_hsi_event(
-                    event,
-                    priority=0,
-                    topen=self.sim.date,
-                )
+                schedule_hsi_event(HSI_RTI_Medical_Intervention(module=self, person_id=person_id), priority=0,
+                                   topen=self.sim.date)
 
             # We now check if they need shock treatment
-            if (
-                individual_properties["rt_in_shock"]
-                and individual_properties["is_alive"]
-            ):
-                event = HSI_RTI_Shock_Treatment(module=self, person_id=person_id)
-                schedule_hsi_event(
-                    event,
-                    priority=0,
-                    topen=self.sim.date + DateOffset(days=p['hsi_opening_delay_days']),
-                    tclose=self.sim.date + DateOffset(days=p['hsi_schedule_window_days']),
-                )
+            if individual_properties["rt_in_shock"] and individual_properties["is_alive"]:
+                schedule_from_tomorrow(HSI_RTI_Shock_Treatment(module=self, person_id=person_id))
 
-    def do_at_generic_first_appt(
-        self,
-        person_id: int,
-        individual_properties: IndividualProperties,
-        symptoms: List[str],
-        schedule_hsi_event: HSIEventScheduler,
-        **kwargs
-    ) -> None:
+    def do_at_generic_first_appt(self, person_id: int, individual_properties: IndividualProperties,
+                                 symptoms: List[str], schedule_hsi_event: HSIEventScheduler, **kwargs) -> None:
         if "injury" in symptoms:
-            return self._common_first_appt_steps(
-                person_id=person_id,
-                individual_properties=individual_properties,
-                schedule_hsi_event=schedule_hsi_event,
-            )
+            return self._common_first_appt_steps(person_id, individual_properties, schedule_hsi_event)
 
-    def do_at_generic_first_appt_emergency(
-        self,
-        person_id: int,
-        individual_properties: IndividualProperties,
-        symptoms: List[str],
-        schedule_hsi_event: HSIEventScheduler,
-        **kwargs
-    ) -> None:
-        # Same process is followed for emergency and non emergency appointments, except the
-        # initial symptom check
+    def do_at_generic_first_appt_emergency(self, person_id: int, individual_properties: IndividualProperties,
+                                           symptoms: List[str], schedule_hsi_event: HSIEventScheduler,
+                                           **kwargs) -> None:
+        # Same process is followed for emergency and non emergency appointments, except the initial symptom check
         if "severe_trauma" in symptoms:
-            return self._common_first_appt_steps(
-                person_id=person_id,
-                individual_properties=individual_properties,
-                schedule_hsi_event=schedule_hsi_event,
-            )
+            return self._common_first_appt_steps(person_id, individual_properties, schedule_hsi_event)
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1965,16 +1836,11 @@ class RTIPollingEvent(RegularEvent, PopulationScopeEventMixin):
         # set the index of the description dataframe, so that we can join it to the selected_for_rti_inj dataframe
         description = description.set_index(selected_for_rti_inj.index)
         # copy over values from the assign injury dataframe to self.sim.population.props
-
-        df.loc[selected_for_rti_inj.index, 'rt_ISS_score'] = \
-            description.loc[selected_for_rti_inj.index, 'ISS'].astype(int)
-        df.loc[selected_for_rti_inj.index, 'rt_MAIS_military_score'] = \
-            description.loc[selected_for_rti_inj.index, 'MAIS'].astype(int)
+        for column, description_column in (('rt_ISS_score', 'ISS'), ('rt_MAIS_military_score', 'MAIS')):
+            df.loc[selected_for_rti_inj.index, column] = \
+                description.loc[selected_for_rti_inj.index, description_column].astype(int)
         # ======================== Apply the injuries to the population dataframe ======================================
-        # Find the corresponding column names
-        injury_columns = pd.Index(RTI.INJURY_COLUMNS)
-        matching_columns = description.columns.intersection(injury_columns)
-        for col in matching_columns:
+        for col in description.columns.intersection(pd.Index(RTI.INJURY_COLUMNS)):
             df.loc[selected_for_rti_inj.index, col] = description.loc[selected_for_rti_inj.index, col]
         # Run assert statements to make sure the model is behaving as it should
         # All those who are injured in a road traffic accident have this noted in the property 'rt_road_traffic_inc'
@@ -1986,14 +1852,8 @@ class RTIPollingEvent(RegularEvent, PopulationScopeEventMixin):
                len(df.loc[df.rt_road_traffic_inc & ~df.rt_imm_death])
         # ========================== Determine who will experience shock from blood loss ==============================
         internal_bleeding_codes = ['361', '363', '461', '463', '813bo', '813co', '813do', '813eo']
-        df = self.sim.population.props
-
-        potential_shock_index, _ = (
-            road_traffic_injuries.rti_find_and_count_injuries(
-                df.loc[df.rt_road_traffic_inc, RTI.INJURY_COLUMNS],
-                internal_bleeding_codes
-            )
-        )
+        potential_shock_index, _ = road_traffic_injuries.rti_find_and_count_injuries(
+            df[RTI.INJURY_COLUMNS].loc[df.rt_road_traffic_inc], internal_bleeding_codes)
         rand_for_shock = self.module.rng.random_sample(len(potential_shock_index))
         shock_index = potential_shock_index[self.prob_bleeding_leads_to_shock > rand_for_shock]
         df.loc[shock_index, 'rt_in_shock'] = True
@@ -2007,46 +1867,37 @@ class RTIPollingEvent(RegularEvent, PopulationScopeEventMixin):
         # todo: find better time for survival data without med int for ISS scores
         # Assign a date in the future for which when the simulation reaches that date, the person's mortality will be
         # checked if they haven't sought care
-        df.loc[selected_for_rti_inj.index, 'rt_date_death_no_med'] = (now +
-                                                            DateOffset(days = p['days_to_death_without_treatment']))
+        df.loc[selected_for_rti_inj.index, 'rt_date_death_no_med'] = \
+            now + DateOffset(days=p['days_to_death_without_treatment'])
         # ============================ Injury severity classification =================================================
-        # Find those with mild injuries and update the rt_inj_severity property so they have a mild injury
+        # Find those with mild (and those with severe) injuries and update the rt_inj_severity property
         injured_this_month = df.loc[selected_for_rti_inj.index]
         mild_rti_idx = injured_this_month.index[injured_this_month.is_alive & injured_this_month['rt_ISS_score'] < 15]
         df.loc[mild_rti_idx, 'rt_inj_severity'] = 'mild'
-        # Find those with severe injuries and update the rt_inj_severity property so they have a severe injury
         severe_rti_idx = injured_this_month.index[injured_this_month['rt_ISS_score'] >= 15]
         df.loc[severe_rti_idx, 'rt_inj_severity'] = 'severe'
         # check that everyone who has been assigned an injury this month has an associated injury severity
         assert sum(df.loc[df.rt_road_traffic_inc & ~df.rt_imm_death & (df.rt_date_inj == now), 'rt_inj_severity']
                    != 'none') == len(selected_for_rti_inj.index)
         # Find those with polytrauma and update the rt_polytrauma property so they have polytrauma
-        polytrauma_idx = description.loc[description.Polytrauma].index
-        df.loc[polytrauma_idx, 'rt_polytrauma'] = True
+        df.loc[description.loc[description.Polytrauma].index, 'rt_polytrauma'] = True
         # Assign daly weights for each person's injuries with the function rti_assign_daly_weights
         road_traffic_injuries.rti_assign_daly_weights(selected_for_rti_inj.index)
 
         # =============================== Health seeking behaviour set up =======================================
         # Set up health seeking behaviour. Two symptoms are used in the RTI module, the generic injury symptom and an
         # emergency symptom 'severe_trauma'.
-
         # The condition to be sent to the health care system: 1) They must be alive 2) They must have been involved in a
         # road traffic accident 3) they must have not died immediately in the accident 4) they must not have been to an
         # A and E department previously and been diagnosed
-
         # The symptom they are assigned depends injury severity, those with mild injuries will be assigned the generic
         # symptom, those with severe injuries will have the emergency injury symptom
-
-        # Create the logical conditions for each symptom
         condition_to_seek_care = \
             df.is_alive & df.rt_road_traffic_inc & ~df.rt_diagnosed & ~df.rt_imm_death & (df.rt_date_inj == now) & \
             (df.rt_injury_1 != "none")
-        condition_to_be_sent_to_em = \
-            condition_to_seek_care & (df.rt_ISS_score >= self.rt_emergency_care_ISS_score_cut_off)
-        condition_to_be_sent_to_begin_non_emergency = \
-            condition_to_seek_care & (df.rt_ISS_score < self.rt_emergency_care_ISS_score_cut_off)
-        symptoms_to_assign = {'severe_trauma': condition_to_be_sent_to_em,
-                              'injury': condition_to_be_sent_to_begin_non_emergency}
+        symptoms_to_assign = {
+            'severe_trauma': condition_to_seek_care & (df.rt_ISS_score >= self.rt_emergency_care_ISS_score_cut_off),
+            'injury': condition_to_seek_care & (df.rt_ISS_score < self.rt_emergency_care_ISS_score_cut_off)}
         # check that all those who meet the conditions to try and seek healthcare have at least one injury
         for condition in symptoms_to_assign.values():
             assert sum(df.loc[condition, 'rt_injury_1'] != "none") == len(df.loc[condition])
@@ -2248,7 +2099,7 @@ class RTI_Recovery_Event(RegularEvent, PopulationScopeEventMixin):
         df = population.props
         now = self.sim.date
         # Isolate the relevant population, the injured people who are having medical treatment
-        dates_to_remove_daly = df.loc[df.is_alive, RTI.DATE_TO_REMOVE_DALY_COLUMNS]
+        dates_to_remove_daly = df[RTI.DATE_TO_REMOVE_DALY_COLUMNS].loc[df.is_alive]
         relevant_population = dates_to_remove_daly.index[dates_to_remove_daly.notnull().any(axis=1)]
         # check that a recovery date hasn't been assigned to the past
         assert (dates_to_remove_daly.isnull() | (dates_to_remove_daly >= now)).values.all(), (
@@ -2286,8 +2137,12 @@ class _HSI_RTI_Event(HSI_Event, IndividualScopeEventMixin):
     """The base class of the RTI HSI events, which sets up the attributes they have in common and provides the steps
     they take when the treatment is not available."""
 
-    # The message logged (with the person_id) when the event does not run, if this is not overridden by `did_not_run`
+    # The message logged when the event does not run (formatted with the `person` and the `date`), if this is not
+    # overridden by `did_not_run`
     DID_NOT_RUN_MESSAGE = None
+    # How the injury profile of the person is also logged when the event does not run: not at all (None), in a message
+    # ('message') or with the key 'rti_injury_profile_of_untreated_person' ('profile')
+    DID_NOT_RUN_INJURY_PROFILE = None
 
     def __init__(self, module, person_id, treatment_id, appt_footprint, beddays_footprint=None):
         if type(self) is _HSI_RTI_Event:
@@ -2326,8 +2181,35 @@ class _HSI_RTI_Event(HSI_Event, IndividualScopeEventMixin):
         treated_elsewhere = sum((person[treatment] for treatment in treatment_plan_properties), [])
         return [code for code in RTI.SWAPPING_CODES if (code in codes) and (code not in treated_elsewhere)]
 
+    def _is_alive_on_run(self, person_id):
+        """Count this run of the event and return whether the person is alive"""
+        self._number_of_times_this_event_has_run += 1
+        return self.sim.population.props.at[person_id, 'is_alive']
+
+    def _check_person_is_being_treated(self, person_id):
+        """Check that the person sent here has been diagnosed (in A&E) and been through HSI_RTI_MedicalIntervention"""
+        df = self.sim.population.props
+        assert df.loc[person_id, 'rt_diagnosed'], 'This person has not been through a and e'
+        assert df.loc[person_id, 'rt_med_int'], 'This person has not been through rti med int'
+
+    def _add_casting_equipment(self, surgery_package):
+        self.add_equipment({
+            *self.healthcare_system.equipment.from_pkg_names(surgery_package),
+            *self.healthcare_system.equipment.from_pkg_names('Casting'),
+            'Crutches, Elbow',
+            'Crutches, Axillary',
+        })
+
     def did_not_run(self):
-        logger.debug(key='rti_general_message', data=self.DID_NOT_RUN_MESSAGE.format(self.target))
+        person_id = self.target
+        logger.debug(key='rti_general_message', data=self.DID_NOT_RUN_MESSAGE.format(person=person_id,
+                                                                                     date=self.sim.date))
+        if self.DID_NOT_RUN_INJURY_PROFILE == 'message':
+            logger.debug(key='rti_general_message', data=f"Injury profile of person {person_id}, "
+                                                         f"{_get_injury_profile(self.sim.population.props, person_id)}")
+        elif self.DID_NOT_RUN_INJURY_PROFILE == 'profile':
+            logger.debug(key='rti_injury_profile_of_untreated_person',
+                         data=_get_injury_profile(self.sim.population.props, person_id))
 
 
 class HSI_RTI_Imaging_Event(_HSI_RTI_Event):
@@ -2397,8 +2279,22 @@ class HSI_RTI_Medical_Intervention(_HSI_RTI_Event):
     rt_med_int - the bool property that shows whether a person has sought medical care or not
     """
 
+    DID_NOT_RUN_MESSAGE = ("RTIMedicalInterventionEvent did not run on date {date} (end of treatment) for person "
+                           "{person}")
+    DID_NOT_RUN_INJURY_PROFILE = 'profile'
+
     # TODO: include treatment or at least transfer between facilities, e.g. at KCH "Most patients transferred from
     #  either a health center, 2463 (47.2%), or district hospital, 1996 (38.3%)"
+
+    # The recovery times (in days) of the injuries that heal with time (other than TBIs), which are actually treated in
+    # this HSI. These are estimated placeholders: 6 weeks for neck dislocations, 12 weeks for dislocated shoulders, 2
+    # months for dislocated knees, 7 weeks for skull fractures, 5 weeks for rib fractures, 9 weeks for vertebrae
+    # fractures and for skeletal traction for tibia/fib, hip, pelvis and femur, 3 months for abdominal trauma, 1 week
+    # for surgical emphysema and 2 weeks for chest wall bruising.
+    HEAL_WITH_TIME_RECOVERY_DAYS = {
+        '322': 42, '323': 42, '722': 84, '822a': 60, '112': 49, '113': 49, '412': 35, '612': 63, '812': 63, '813a': 63,
+        '813b': 63, '813c': 63, '552': 90, '553': 90, '554': 90, '442': 7, '461': 14,
+    }
 
     def __init__(self, module, person_id):
         super().__init__(module, person_id, treatment_id='Rti_MedicalIntervention',
@@ -2504,7 +2400,7 @@ class HSI_RTI_Medical_Intervention(_HSI_RTI_Event):
         major_surgery_counts = 0
         minor_surgery_counts = 0
         # Isolate the relevant injury information
-        person_injuries = df.loc[[person_id], RTI.INJURY_COLUMNS]
+        person_injuries = df[RTI.INJURY_COLUMNS].loc[[person_id]]
         person_injury_codes = list(person_injuries.values[0])
 
         # todo: work out if the amputations need to be included as a swap or if they already exist
@@ -2540,42 +2436,25 @@ class HSI_RTI_Medical_Intervention(_HSI_RTI_Event):
         elif has_sci:
             # if no surgery assume that the person will be permanently disabled
             df.at[person_id, 'rt_perm_disability'] = True
-            # Find the column and code where the permanent injury is stored
+            # Find the column and code where the permanent injury is stored, make the injury permanent by adding a 'P'
+            # before the code and schedule the recovery date for beyond the end of the simulation
             column, code = road_traffic_injuries.rti_find_injury_column(person_id=person_id, codes=_SCI_CODES)
-            # make the injury permanent by adding a 'P' before the code
             df.loc[person_id, column] = "P" + code
-            code = df.loc[person_id, column]
-            # find which property the injury is stored in
-            columns, _ = road_traffic_injuries.rti_find_all_columns_of_treated_injuries(person_id, [code])
+            columns, _ = road_traffic_injuries.rti_find_all_columns_of_treated_injuries(person_id, ["P" + code])
             for col in columns:
-                # schedule the recovery date for the permanent injury for beyond the end of the simulation (making
-                # it permanent)
-                df.loc[person_id, RTI.INJURY_DATE_COLUMN_MAP[col]] = (
-                    self.sim.end_date + DateOffset(days=1)
-                )
-                assert df.loc[person_id, RTI.INJURY_DATE_COLUMN_MAP[col]] > self.sim.date
+                road_traffic_injuries._set_recovery_date(person_id, col, self.sim.end_date + DateOffset(days=1))
 
         if 'include_thoroscopy' in self.allowed_interventions:
-            # ----------------------------- Soft tissue injury in thorax/ lung injury ----------------------------------
-            # Check whether they have any soft tissue injuries in the thorax, if so schedule surgery if required else
-            # make the injuries heal over time without further medical care
+            # Check whether they have any soft tissue injuries in the thorax / lung injury, or internal bleeding in the
+            # thorax, if so schedule a major surgery (adding the injury to the injuries to be treated with major surgery
+            # so they aren't treated elsewhere)
             codes = ['441', '443', '453', '453a', '453b']
-            # check if they have chest traume
             if any(code in person_injury_codes for code in codes):
-                # work out the exact injury they have
-                actual_injury = np.intersect1d(codes, person_injuries.values)
-                # update the number of major surgeries required
                 major_surgery_counts += 1
-                # add the injury to the injuries to be treated with major surgery so they aren't treated elsewhere
-                df.loc[person_id, 'rt_injuries_for_major_surgery'].append(actual_injury[0])
-
-            # -------------------------------- Internal bleeding -------------------------------------------------------
-            # check if they have internal bleeding in the thorax, and if the surgery is available, schedule a major
-            # surgery
+                df.loc[person_id, 'rt_injuries_for_major_surgery'].append(
+                    np.intersect1d(codes, person_injuries.values)[0])
             if '463' in person_injury_codes:
-                # update the number of major surgeries needed
                 major_surgery_counts += 1
-                # add the injury to the injuries to be treated with major surgery.
                 df.loc[person_id, 'rt_injuries_for_major_surgery'].append('463')
         # ================ Determine how long the person will be in hospital based on their ISS score ==================
         inpatient_days = road_traffic_injuries.rti_determine_LOS(person_id)
@@ -2583,19 +2462,12 @@ class HSI_RTI_Medical_Intervention(_HSI_RTI_Event):
         # average length of stay for those with femur skeletal traction found from Kramer et al. 2016:
         # https://doi.org/10.1007/s00264-015-3081-3
         # todo: put in complications from femur fractures
-        femur_fracture_skeletal_traction_mean_los = p['femur_fracture_skeletal_traction_mean_los']
-        other_skeletal_traction_los = p['other_skeletal_traction_los']
-        min_los_for_traction = {
-            '813c': femur_fracture_skeletal_traction_mean_los,
-            '813b': other_skeletal_traction_los,
-            '813a': other_skeletal_traction_los,
-            '812': other_skeletal_traction_los,
-        }
+        min_los_for_traction = {'813c': p['femur_fracture_skeletal_traction_mean_los'],
+                                **dict.fromkeys(['813b', '813a', '812'], p['other_skeletal_traction_los'])}
         traction_injuries = [injury for injury in df.loc[person_id, 'rt_injuries_to_heal_with_time'] if injury in
                              min_los_for_traction.keys()]
         if len(traction_injuries) > 0:
-            if inpatient_days < min_los_for_traction[traction_injuries[0]]:
-                inpatient_days = min_los_for_traction[traction_injuries[0]]
+            inpatient_days = max(inpatient_days, min_los_for_traction[traction_injuries[0]])
 
         # Specify the type of bed days needed? not sure if necessary
         self.BEDDAYS_FOOTPRINT.update({'general_bed': inpatient_days})
@@ -2626,13 +2498,9 @@ class HSI_RTI_Medical_Intervention(_HSI_RTI_Event):
             # (NB. '133d' '134' is concatenated to '133d134' in this list, so that 133d and 134 injuries are not
             # considered here.)
             codes = ['133', '133a', '133b', '133c', '133d' '134', '134a', '134b', '135']
-            if any(code in person_injury_codes for code in codes):
-                self.icu_days = int(self.module.rng.normal(p['mean_tbi_icu_days'], p['sd_tbi_icu_days']))
-            else:
-                self.icu_days = int(self.module.rng.normal(p['mean_icu_days'], p['sd_icu_days']))
-            # if the number of ICU days is less than zero make it zero
-            if self.icu_days < 0:
-                self.icu_days = 0
+            tbi = 'tbi_' if any(code in person_injury_codes for code in codes) else ''
+            # (if the number of ICU days is less than zero make it zero)
+            self.icu_days = max(int(self.module.rng.normal(p[f'mean_{tbi}icu_days'], p[f'sd_{tbi}icu_days'])), 0)
             # update the property showing if a person is in ICU
             df.loc[person_id, 'rt_in_icu_or_hdu'] = True
             # update the bed days footprint
@@ -2642,8 +2510,7 @@ class HSI_RTI_Medical_Intervention(_HSI_RTI_Event):
                         data=person_injuries,
                         description='The injuries of ICU patients')
         # Check that each injury has only one treatment plan assigned to it
-        treatment_plan = sum((person[treatment] for treatment in _TREATMENT_PLAN_PROPERTIES), [])
-        treatment_plan += person['rt_injuries_for_major_surgery']
+        treatment_plan = sum((person[treatment] for treatment in _TREATMENT_PROPERTIES), [])
         assert len(treatment_plan) == len(set(treatment_plan))
 
         # Other test admission protocol. Basing ICU admission of whether they have a TBI
@@ -2664,7 +2531,7 @@ class HSI_RTI_Medical_Intervention(_HSI_RTI_Event):
         df.loc[person_id, 'rt_date_death_no_med'] = pd.NaT
         # Isolate relevant injury information
         person = df.loc[person_id]
-        person_injuries = df.loc[[person_id], RTI.INJURY_COLUMNS]
+        person_injuries = df[RTI.INJURY_COLUMNS].loc[[person_id]]
         non_empty_injuries = [df.at[person_id, col] for col in _get_non_empty_injury_columns(df, person_id)]
         # Check that those who arrive here are alive and have been through the first generic appointment, and didn't
         # die due to rti
@@ -2685,92 +2552,38 @@ class HSI_RTI_Medical_Intervention(_HSI_RTI_Event):
         # update the model's properties to reflect that this person has sought medical care
         df.at[person_id, 'rt_med_int'] = True
         # =============================== Make 'healed with time' injuries disappear ===================================
-        # these are the injuries actually treated in this HSI
-        heal_with_time_recovery_times_in_days = {
-            # using estimated 6 weeks PLACEHOLDER FOR neck dislocations
-            '322': 42,
-            '323': 42,
-            # using estimated 12 weeks placeholder for dislocated shoulders
-            '722': 84,
-            # using estimated 2 month placeholder for dislocated knees
-            '822a': 60,
-            # using estimated 7 weeks PLACEHOLDER FOR SKULL FRACTURE
-            '112': 49,
-            '113': 49,
-            # using estimated 5 weeks PLACEHOLDER FOR rib FRACTURE
-            '412': 35,
-            # using estimated 9 weeks PLACEHOLDER FOR Vertebrae FRACTURE
-            '612': 63,
-            # using estimated 9 weeks PLACEHOLDER FOR skeletal traction for tibia/fib, hip, pelvis and femur
-            '812': 63,
-            '813a': 63,
-            '813b': 63,
-            '813c': 63,
-            # using estimated 3 month PLACEHOLDER FOR abdominal trauma
-            '552': 90,
-            '553': 90,
-            '554': 90,
-            # using 1 week placeholder for surgical emphysema
-            '442': 7,
-            # 2 week placeholder for chest wall bruising
-            '461': 14
-        }
         if len(df.at[person_id, 'rt_injuries_to_heal_with_time']) > 0:
             # check whether the heal with time injuries include dislocations, which may have been sent to surgery
             for code in person['rt_injuries_to_heal_with_time']:
                 # temporarily dealing with TBI heal dates seporately
                 if code not in _TBI_CODES:
                     injury_column, _ = road_traffic_injuries.rti_find_injury_column(person_id, [code])
-                    date_to_remove_daly_column = RTI.INJURY_DATE_COLUMN_MAP[injury_column]
-                    df.loc[person_id, date_to_remove_daly_column] = (
-                        self.sim.date
-                        + DateOffset(days=heal_with_time_recovery_times_in_days[code])
-                    )
-                    assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date
-            heal_with_time_codes = []
+                    road_traffic_injuries._set_recovery_date(
+                        person_id, injury_column,
+                        self.sim.date + DateOffset(days=self.HEAL_WITH_TIME_RECOVERY_DAYS[code]))
             # Check whether the heal with time injury is a skull fracture, which may have been sent to surgery
             tbi_injury = [injury for injury in _TBI_CODES if injury in person['rt_injuries_to_heal_with_time']]
             if len(tbi_injury) > 0:
                 injury_column, code = road_traffic_injuries.rti_find_injury_column(
                     person_id=person_id, codes=tbi_injury
                 )
-                date_to_remove_daly_column = RTI.INJURY_DATE_COLUMN_MAP[injury_column]
                 # ask if this injury will be permanent
                 perm_injury = self.module.rng.random_sample(size=1)
                 if perm_injury < self.prob_perm_disability_with_treatment_severe_TBI:
-                    # injury is permanent
-                    # put a P in front of the code to show it will be a perm injury
-                    df.loc[person_id, injury_column] = "P" + code
-                    # store the heal with time injury in heal_with_time_codes
-                    heal_with_time_codes.append("P" + code)
-                    # update the property 'rt_injuries_to_heal_with_time' to contain the new code
+                    # injury is permanent: put a P in front of the code to show it will be a perm injury, update the
+                    # property 'rt_injuries_to_heal_with_time' to contain the new code and schedule a recover date
+                    # beyond this simulation's end
                     df.loc[person_id, 'rt_injuries_to_heal_with_time'].remove(code)
                     df.loc[person_id, 'rt_injuries_to_heal_with_time'].append("P" + code)
-                    # schedule a recover date beyond this simulation's end
-                    df.loc[person_id, date_to_remove_daly_column] = self.sim.end_date + DateOffset(days=1)
+                    road_traffic_injuries._make_injury_permanent(person_id, injury_column, code)
                 else:
-                    heal_with_time_codes.append(tbi_injury[0])
                     # using estimated 6 months PLACEHOLDER FOR TRAUMATIC BRAIN INJURY
-                    df.loc[person_id, date_to_remove_daly_column] = (self.sim.date +
-                                                DateOffset(months=p['non_permanent_tbi_recovery_months']))
-                assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date
-            # swap potentially swappable codes, removing codes that will be treated elsewhere
-            swapping_codes = self._get_swappable_codes_not_treated_elsewhere(
-                RTI.SWAPPING_CODES, ['rt_injuries_for_minor_surgery', 'rt_injuries_for_major_surgery',
-                                     'rt_injuries_to_cast', 'rt_injuries_for_open_fracture_treatment'])
-            # drop injuries potentially treated elsewhere
-            codes_to_swap = [code for code in heal_with_time_codes if code in swapping_codes]
-            if len(codes_to_swap) > 0:
-                road_traffic_injuries.rti_swap_injury_daly_upon_treatment(person_id, codes_to_swap)
+                    road_traffic_injuries._set_recovery_date(
+                        person_id, injury_column,
+                        self.sim.date + DateOffset(months=p['non_permanent_tbi_recovery_months']))
+            # (NB. none of the heal with time injuries have a daly weight that is swapped upon treatment)
             # check every heal with time injury has a recovery date associated with it
-            for code in person['rt_injuries_to_heal_with_time']:
-                injury_column, _ = road_traffic_injuries.rti_find_injury_column(person_id, [code])
-                date_to_remove_daly_column = RTI.INJURY_DATE_COLUMN_MAP[injury_column]
-                assert not pd.isnull(df.loc[person_id, date_to_remove_daly_column]), (
-                    'no recovery date given for this injury ' + code
-                )
-                # check injury heal time is in the future
-                assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date
+            road_traffic_injuries._check_recovery_dates(person_id, person['rt_injuries_to_heal_with_time'])
             # remove code from heal with time injury list
             df.loc[person_id, 'rt_injuries_to_heal_with_time'].clear()
         # schedule treatments of all injuries here
@@ -2824,11 +2637,8 @@ class HSI_RTI_Medical_Intervention(_HSI_RTI_Event):
             if any(injury in treated_codes for injury in person_untreated_injuries):
                 request_treatment(person_id=person_id)
 
-        treatment_plan = \
-            person['rt_injuries_for_minor_surgery'] + person['rt_injuries_for_major_surgery'] + \
-            person['rt_injuries_to_heal_with_time'] + person['rt_injuries_for_open_fracture_treatment'] + \
-            person['rt_injuries_to_cast']
         # make sure injuries are treated in one place only
+        treatment_plan = sum((person[treatment] for treatment in _TREATMENT_PROPERTIES), [])
         assert len(treatment_plan) == len(set(treatment_plan))
         # ============================== Ask if they die even with treatment ===========================================
         self.sim.schedule_event(RTI_Medical_Intervention_Death_Event(self.module, person_id), self.sim.date +
@@ -2839,16 +2649,10 @@ class HSI_RTI_Medical_Intervention(_HSI_RTI_Event):
                           f"{person_id}")
 
     def did_not_run(self):
-        person_id = self.target
-        df = self.sim.population.props
-        logger.debug(key='rti_general_message',
-                     data=f"RTIMedicalInterventionEvent did not run on date {self.sim.date} (end of treatment) for "
-                          f"person {person_id}")
-        logger.debug(key='rti_injury_profile_of_untreated_person', data=_get_injury_profile(df, person_id))
+        super().did_not_run()
         # reset the treatment plan
-        for treatment in ['rt_injuries_for_major_surgery', 'rt_injuries_for_minor_surgery', 'rt_injuries_to_cast',
-                          'rt_injuries_to_heal_with_time', 'rt_injuries_for_open_fracture_treatment']:
-            df.at[person_id, treatment] = []
+        for treatment in _TREATMENT_PROPERTIES:
+            self.sim.population.props.at[self.target, treatment] = []
 
 
 class HSI_RTI_Shock_Treatment(_HSI_RTI_Event):
@@ -2862,32 +2666,24 @@ class HSI_RTI_Shock_Treatment(_HSI_RTI_Event):
 
     def apply(self, person_id, squeeze_factor):
         df = self.sim.population.props
-        self._number_of_times_this_event_has_run += 1
-        # determine if this is a child
-        is_child = df.loc[person_id, 'age_years'] < 15
-        if not df.at[person_id, 'is_alive']:
+        if not self._is_alive_on_run(person_id):
             return self.make_appt_footprint({})
 
         # TODO: find a more complete list of required consumables for adults
-        is_cons_available = self.get_consumables(
-            self.module.cons_item_codes['shock_treatment_child' if is_child else 'shock_treatment_adult']
-        )
-
-        if is_cons_available:
-            logger.debug(key='rti_general_message',
-                         data=f"Hypovolemic shock treatment available for person {person_id}")
-            df.at[person_id, 'rt_in_shock'] = False
-            self.add_equipment({'Infusion pump',
-                                'Drip stand',
-                                'Oxygen cylinder, with regulator',
-                                'Nasal Prongs',
-                                'Anti-shock garment',
-                                *self.healthcare_system.equipment.from_pkg_names('Blood Transfusion')
-                                })
-        else:
+        if not self.get_consumables(self.module.cons_item_codes[
+                'shock_treatment_child' if df.loc[person_id, 'age_years'] < 15 else 'shock_treatment_adult']):
             self._reschedule_for_tomorrow()
             return self.make_appt_footprint({})
 
+        logger.debug(key='rti_general_message', data=f"Hypovolemic shock treatment available for person {person_id}")
+        df.at[person_id, 'rt_in_shock'] = False
+        self.add_equipment({'Infusion pump',
+                            'Drip stand',
+                            'Oxygen cylinder, with regulator',
+                            'Nasal Prongs',
+                            'Anti-shock garment',
+                            *self.healthcare_system.equipment.from_pkg_names('Blood Transfusion')
+                            })
     def did_not_run(self):
         # Assume that untreated shock leads to death for now
         # Schedule the death
@@ -2931,109 +2727,67 @@ class HSI_RTI_Fracture_Cast(_HSI_RTI_Event):
 
     """
 
-    DID_NOT_RUN_MESSAGE = "Fracture casts unavailable for person {}"
+    DID_NOT_RUN_MESSAGE = "Fracture casts unavailable for person {person}"
 
     def __init__(self, module, person_id):
         super().__init__(module, person_id, treatment_id='Rti_FractureCast', appt_footprint={'AccidentsandEmerg': 1})
 
     def apply(self, person_id, squeeze_factor):
-        # Get the population and health system
         df = self.sim.population.props
-        p = df.loc[person_id]
-        params = self.module.parameters
-        self._number_of_times_this_event_has_run += 1
-
-        # if the person isn't alive return a blank footprint
-        if not df.at[person_id, 'is_alive']:
+        if not self._is_alive_on_run(person_id):
             return self.make_appt_footprint({})
-        # get a shorthand reference to RTI and consumables modules
-        road_traffic_injuries = self.sim.modules['RTI']
-        # isolate the relevant injury information
-        # Find the untreated injuries
-        untreated_injury_cols = _get_untreated_injury_columns(person_id, df)
-        person_injuries = df.loc[[person_id], untreated_injury_cols]
-        # check if they have a fracture that requires a cast
-        codes = ['712b', '712c', '811', '812', '813a', '813b', '813c', '822a', '822b']
-        _, fracturecastcounts = road_traffic_injuries.rti_find_and_count_injuries(person_injuries, codes)
-        # check if they have a fracture that requires a sling
-        codes = ['712a']
-        _, slingcounts = road_traffic_injuries.rti_find_and_count_injuries(person_injuries, codes)
-        # Check the person sent here is alive, been through the generic first appointment,
-        # been through the RTI med intervention
-        assert p['rt_diagnosed'], 'person sent here has not been diagnosed'
-        assert p['rt_med_int'], 'person sent here has not been treated'
-        # Check that the person sent here has an injury treated by this module
+        road_traffic_injuries = self.module
+        # isolate the relevant (untreated) injury information
+        person_injuries = df[_get_untreated_injury_columns(person_id, df)].loc[[person_id]]
+        # check if they have a fracture that requires a cast, or a fracture that requires a sling ('712a')
+        _, fracturecastcounts = road_traffic_injuries.rti_find_and_count_injuries(person_injuries,
+                                                                                  _FRACTURE_CAST_CODES[1:])
+        _, slingcounts = road_traffic_injuries.rti_find_and_count_injuries(person_injuries, ['712a'])
+        injuries_to_cast = df.at[person_id, 'rt_injuries_to_cast']
+        self._check_person_is_being_treated(person_id)
+        # Check that the person sent here has an injury treated by this module, that this person has an injury intended
+        # to be treated here and that this injury is actually had by the person
         assert fracturecastcounts + slingcounts > 0
-        # Check this person has an injury intended to be treated here
-        assert len(p['rt_injuries_to_cast']) > 0
-        # Check this injury assigned to be treated here is actually had by the person
-        assert all(injuries in person_injuries.values for injuries in p['rt_injuries_to_cast'])
+        assert len(injuries_to_cast) > 0
+        assert all(injuries in person_injuries.values for injuries in injuries_to_cast)
 
-        # If they have a fracture that needs a cast, ask for consumables, updating to match the number of
-        # fractures).
-        is_cons_available = self.get_consumables(
-            self.module.cons_item_codes['fracture_treatment'](fracturecastcounts)
-        )
-
-        # if the consumables are available then the appointment can run
-        if is_cons_available:
-            logger.debug(key='rti_general_message',
-                         data=f"Fracture casts available for person %d's {fracturecastcounts + slingcounts} fractures, "
-                              f"{person_id}"
-                         )
-
-            self.add_equipment({
-                *self.healthcare_system.equipment.from_pkg_names('Minor Surgery'),
-                *self.healthcare_system.equipment.from_pkg_names('Casting'),
-                'Crutches, Elbow',
-                'Crutches, Axillary',
-            })
-
-            # update the property rt_med_int to indicate they are recieving treatment
-            df.at[person_id, 'rt_med_int'] = True
-            # Find the persons (untreated) injuries
-            non_empty_injuries = [code for code in person_injuries.values[0] if code != "none" and not pd.isnull(code)]
-            # Some TLO codes have daly weights associated with treated and non-treated injuries, find the relevant
-            # swapping codes for this treatment (the injury codes treated by fracture casts/slings), removing codes that
-            # are being treated elsewhere
-            swapping_codes = self._get_swappable_codes_not_treated_elsewhere(
-                _FRACTURE_CAST_CODES, ['rt_injuries_for_minor_surgery', 'rt_injuries_for_major_surgery',
-                                       'rt_injuries_to_heal_with_time', 'rt_injuries_for_open_fracture_treatment'])
-            # find any potential codes this person has that are due to be swapped and then swap with
-            # rti_swap_injury_daly_upon_treatment
-            relevant_codes = np.intersect1d(non_empty_injuries, swapping_codes)
-            if len(relevant_codes) > 0:
-                road_traffic_injuries.rti_swap_injury_daly_upon_treatment(person_id, relevant_codes)
-            # Find the injuries that have been treated and then schedule a recovery date
-            columns, codes = road_traffic_injuries.rti_find_all_columns_of_treated_injuries(
-                person_id, df.loc[person_id, 'rt_injuries_to_cast']
-            )
-            # check that for each injury to be treated by this event we have a corresponding column
-            assert len(columns) == len(df.loc[person_id, 'rt_injuries_to_cast'])
-            # iterate over the columns of injuries treated here and assign a recovery date
-            for injury_column in columns:
-                # todo: update this with recovery times for casted broken hips/pelvis/femurs
-                # todo: update this with recovery times for casted dislocated hip
-                date_to_remove_daly_column = RTI.INJURY_DATE_COLUMN_MAP[injury_column]
-                df.loc[person_id, date_to_remove_daly_column] = (
-                    self.sim.date + DateOffset(weeks=params['rti_fracture_cast_recovery_weeks'])
-                )
-                # make sure the assigned injury recovery date is in the future
-                assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date
-            for code in df.loc[person_id, 'rt_injuries_to_cast']:
-                injury_column, _ = road_traffic_injuries.rti_find_injury_column(person_id, [code])
-                assert not pd.isnull(
-                    df.loc[person_id, RTI.INJURY_DATE_COLUMN_MAP[injury_column]]
-                ), 'no recovery date given for this injury'
-            # remove codes from fracture cast list
-            df.loc[person_id, 'rt_injuries_to_cast'].clear()
-            df.loc[person_id, 'rt_date_death_no_med'] = pd.NaT
-        else:
+        # If they have a fracture that needs a cast, ask for consumables, updating to match the number of fractures
+        if not self.get_consumables(self.module.cons_item_codes['fracture_treatment'](fracturecastcounts)):
             self._treatment_not_available()
             logger.debug(key='rti_general_message',
-                         data=f"Person {person_id} has {fracturecastcounts + slingcounts} fractures without treatment"
-                         )
+                         data=f"Person {person_id} has {fracturecastcounts + slingcounts} fractures without treatment")
             return self.make_appt_footprint({})
+
+        logger.debug(key='rti_general_message',
+                     data=f"Fracture casts available for person %d's {fracturecastcounts + slingcounts} fractures, "
+                          f"{person_id}")
+        self._add_casting_equipment('Minor Surgery')
+        # update the property rt_med_int to indicate they are recieving treatment
+        df.at[person_id, 'rt_med_int'] = True
+        # Find the persons (untreated) injuries
+        non_empty_injuries = [code for code in person_injuries.values[0] if code != "none" and not pd.isnull(code)]
+        # Some TLO codes have daly weights associated with treated and non-treated injuries, find the relevant
+        # swapping codes for this treatment (the injury codes treated by fracture casts/slings), removing codes that
+        # are being treated elsewhere, and swap them
+        swapping_codes = self._get_swappable_codes_not_treated_elsewhere(
+            _FRACTURE_CAST_CODES, ['rt_injuries_for_minor_surgery', 'rt_injuries_for_major_surgery',
+                                   'rt_injuries_to_heal_with_time', 'rt_injuries_for_open_fracture_treatment'])
+        relevant_codes = np.intersect1d(non_empty_injuries, swapping_codes)
+        if len(relevant_codes) > 0:
+            road_traffic_injuries.rti_swap_injury_daly_upon_treatment(person_id, relevant_codes)
+        # Find the injuries that have been treated (checking that for each injury to be treated by this event we have a
+        # corresponding column) and then schedule a recovery date
+        columns, _ = road_traffic_injuries.rti_find_all_columns_of_treated_injuries(person_id, injuries_to_cast)
+        assert len(columns) == len(injuries_to_cast)
+        for injury_column in columns:
+            # todo: update this with recovery times for casted broken hips/pelvis/femurs and dislocated hip
+            road_traffic_injuries._set_recovery_date(
+                person_id, injury_column,
+                self.sim.date + DateOffset(weeks=self.module.parameters['rti_fracture_cast_recovery_weeks']))
+        road_traffic_injuries._check_recovery_dates(person_id, injuries_to_cast)
+        # remove codes from fracture cast list
+        injuries_to_cast.clear()
+        df.loc[person_id, 'rt_date_death_no_med'] = pd.NaT
 
 
 class HSI_RTI_Open_Fracture_Treatment(_HSI_RTI_Event):
@@ -3054,79 +2808,57 @@ class HSI_RTI_Open_Fracture_Treatment(_HSI_RTI_Event):
     rt_date_to_remove_daly - to schedule recovery dates for open fractures that have recieved treatment
     """
 
-    DID_NOT_RUN_MESSAGE = "Open fracture treatment unavailable for person {}"
+    DID_NOT_RUN_MESSAGE = "Open fracture treatment unavailable for person {person}"
 
     def __init__(self, module, person_id):
         super().__init__(module, person_id, treatment_id='Rti_OpenFractureTreatment', appt_footprint={'MinorSurg': 1})
 
     def apply(self, person_id, squeeze_factor):
         df = self.sim.population.props
-        params = self.module.parameters
-
-        self._number_of_times_this_event_has_run += 1
-        if not df.at[person_id, 'is_alive']:
+        if not self._is_alive_on_run(person_id):
             return self.make_appt_footprint({})
-        road_traffic_injuries = self.sim.modules['RTI']
+        road_traffic_injuries = self.module
         # check if they have an open fracture
         open_fracture_counts = road_traffic_injuries._count_injuries(person_id, _OPEN_FRACTURE_CODES)
         assert open_fracture_counts > 0
-        # Check the person sent here is alive, been through the generic first appointment,
-        # been through the RTI med intervention
-        assert df.loc[person_id, 'rt_diagnosed'], 'person sent here has not been diagnosed'
-        assert df.loc[person_id, 'rt_med_int'], 'person sent here has not been treated'
+        self._check_person_is_being_treated(person_id)
 
         # If they have an open fracture, ask for consumables to treat fracture
         wound_contaminated = (
             (open_fracture_counts > 0)
             and (self.module.parameters['prob_open_fracture_contaminated'] > self.module.rng.random_sample())
         )
-
         # Check that there are enough consumables to treat this person's fractures
         is_cons_available = self.get_consumables(self.module.cons_item_codes["open_fracture_treatment"]) and (
             # If wound is "grossly contaminated" administer Metronidazole, else ignore
             self.get_consumables(self.module.cons_item_codes["open_fracture_treatment_additional_if_contaminated"])
             if wound_contaminated else True)
-
-        if is_cons_available:
-            logger.debug(key='rti_general_message',
-                         data=f"Fracture casts available for person {person_id} {open_fracture_counts} open fractures"
-                         )
-
-            self.add_equipment({
-                *self.healthcare_system.equipment.from_pkg_names('Major Surgery'),
-                *self.healthcare_system.equipment.from_pkg_names('Casting'),
-                'Crutches, Elbow',
-                'Crutches, Axillary',
-            })
-
-            # update the dataframe to show this person is recieving treatment
-            df.loc[person_id, 'rt_med_int'] = True
-            # Find the persons injuries to be treated
-            columns, code = road_traffic_injuries.rti_find_all_columns_of_treated_injuries(
-                person_id, df.at[person_id, 'rt_injuries_for_open_fracture_treatment']
-            )
-            # Some TLO codes have daly weights associated with treated and non-treated injuries
-            if code[0] == '813bo':
-                road_traffic_injuries.rti_swap_injury_daly_upon_treatment(person_id, code[0])
-            # Schedule a recovery date for the injury
-            # estimated 6-9 months recovery times for open fractures
-            date_to_remove_daly_column = RTI.INJURY_DATE_COLUMN_MAP[columns[0]]
-            df.loc[person_id, date_to_remove_daly_column] = (
-                self.sim.date + DateOffset(months=params['rti_open_fracture_recovery_months'])
-            )
-            assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date
-            assert not pd.isnull(
-                df.loc[person_id, date_to_remove_daly_column]
-            ), 'no recovery date given for this injury'
-            df.loc[person_id, 'rt_date_death_no_med'] = pd.NaT
-            # remove code from open fracture list
-            if code[0] in df.loc[person_id, 'rt_injuries_for_open_fracture_treatment']:
-                df.loc[person_id, 'rt_injuries_for_open_fracture_treatment'].remove(code[0])
-        else:
+        if not is_cons_available:
             self._treatment_not_available()
             logger.debug(key='rti_general_message',
-                         data=f"Person {person_id}'s has {open_fracture_counts} open fractures without treatment",
-                         )
+                         data=f"Person {person_id}'s has {open_fracture_counts} open fractures without treatment")
+            return
+
+        logger.debug(key='rti_general_message',
+                     data=f"Fracture casts available for person {person_id} {open_fracture_counts} open fractures")
+        self._add_casting_equipment('Major Surgery')
+        # update the dataframe to show this person is recieving treatment
+        df.loc[person_id, 'rt_med_int'] = True
+        # Find the persons injuries to be treated
+        columns, code = road_traffic_injuries.rti_find_all_columns_of_treated_injuries(
+            person_id, df.at[person_id, 'rt_injuries_for_open_fracture_treatment']
+        )
+        # Some TLO codes have daly weights associated with treated and non-treated injuries
+        if code[0] == '813bo':
+            road_traffic_injuries.rti_swap_injury_daly_upon_treatment(person_id, code[0])
+        # Schedule a recovery date for the injury (estimated 6-9 months recovery times for open fractures)
+        road_traffic_injuries._set_recovery_date(
+            person_id, columns[0],
+            self.sim.date + DateOffset(months=self.module.parameters['rti_open_fracture_recovery_months']))
+        df.loc[person_id, 'rt_date_death_no_med'] = pd.NaT
+        # remove code from open fracture list
+        if code[0] in df.loc[person_id, 'rt_injuries_for_open_fracture_treatment']:
+            df.loc[person_id, 'rt_injuries_for_open_fracture_treatment'].remove(code[0])
 
 
 class HSI_RTI_Suture(_HSI_RTI_Event):
@@ -3150,7 +2882,7 @@ class HSI_RTI_Suture(_HSI_RTI_Event):
     rt_date_to_remove_daly - to schedule recovery dates for lacerations treated in this hsi
     """
 
-    DID_NOT_RUN_MESSAGE = "Suture kits unavailable for person {}"
+    DID_NOT_RUN_MESSAGE = "Suture kits unavailable for person {person}"
 
     def __init__(self, module, person_id):
         super().__init__(module, person_id, treatment_id='Rti_Suture', appt_footprint={
@@ -3158,47 +2890,34 @@ class HSI_RTI_Suture(_HSI_RTI_Event):
 
     def apply(self, person_id, squeeze_factor):
         df = self.sim.population.props
-        p = self.module.parameters
-        self._number_of_times_this_event_has_run += 1
-
-        if not df.at[person_id, 'is_alive']:
+        if not self._is_alive_on_run(person_id):
             return self.make_appt_footprint({})
-        road_traffic_injuries = self.sim.modules['RTI']
+        road_traffic_injuries = self.module
 
         lacerationcounts = road_traffic_injuries._count_injuries(person_id, _LACERATION_CODES)
-        # Check the person sent here didn't die due to rti, has been through A&E, through Med int
-        assert df.loc[person_id, 'rt_diagnosed'], 'person sent here has not been through A and E'
-        assert df.loc[person_id, 'rt_med_int'], 'person sent here has not been treated'
+        self._check_person_is_being_treated(person_id)
         # Check that the person sent here has an injury that is treated by this HSI event
         assert lacerationcounts > 0
-        # check the number of suture kits required and request them
-        is_cons_available = self.get_consumables(self.module.cons_item_codes['laceration_treatment'](lacerationcounts))
-
-        # Availability of consumables determines if the intervention is delivered...
-        if is_cons_available:
-            logger.debug(key='rti_general_message',
-                         data=f"This facility has open wound treatment available which has been used for person "
-                              f"{person_id}."
-                         )
-            logger.debug(key='rti_general_message',
-                         data=f"This facility treated their {lacerationcounts} open wounds")
-
-            columns, _ = road_traffic_injuries.rti_find_all_columns_of_treated_injuries(person_id, _LACERATION_CODES)
-            for injury_column in columns:
-                # heal time for lacerations is roughly two weeks according to:
-                # https://www.facs.org/~/media/files/education/patient%20ed/wound_lacerations.ashx#:~:text=of%20
-                # wound%20and%20your%20general,have%20a%20weakened%20immune%20system.
-                date_to_remove_daly_column = RTI.INJURY_DATE_COLUMN_MAP[injury_column]
-                df.loc[person_id, date_to_remove_daly_column] = (
-                    self.sim.date + DateOffset(days=p['laceration_recovery_days'])
-                )
-                assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date
-            df.loc[person_id, 'rt_date_death_no_med'] = pd.NaT
-        else:
+        # check the number of suture kits required and request them: availability of consumables determines if the
+        # intervention is delivered...
+        if not self.get_consumables(self.module.cons_item_codes['laceration_treatment'](lacerationcounts)):
             self._treatment_not_available()
-            logger.debug(key='rti_general_message',
-                         data="This facility has no treatment for open wounds available.")
+            logger.debug(key='rti_general_message', data="This facility has no treatment for open wounds available.")
             return self.make_appt_footprint({})
+
+        logger.debug(key='rti_general_message',
+                     data=f"This facility has open wound treatment available which has been used for person "
+                          f"{person_id}.")
+        logger.debug(key='rti_general_message', data=f"This facility treated their {lacerationcounts} open wounds")
+        columns, _ = road_traffic_injuries.rti_find_all_columns_of_treated_injuries(person_id, _LACERATION_CODES)
+        for injury_column in columns:
+            # heal time for lacerations is roughly two weeks according to:
+            # https://www.facs.org/~/media/files/education/patient%20ed/wound_lacerations.ashx#:~:text=of%20
+            # wound%20and%20your%20general,have%20a%20weakened%20immune%20system.
+            road_traffic_injuries._set_recovery_date(
+                person_id, injury_column,
+                self.sim.date + DateOffset(days=self.module.parameters['laceration_recovery_days']))
+        df.loc[person_id, 'rt_date_death_no_med'] = pd.NaT
 
 
 class HSI_RTI_Burn_Management(_HSI_RTI_Event):
@@ -3223,7 +2942,7 @@ class HSI_RTI_Burn_Management(_HSI_RTI_Event):
     rt_date_to_remove_daly - to schedule recovery dates for injuries treated here
     """
 
-    DID_NOT_RUN_MESSAGE = "Burn treatment unavailable for person {}"
+    DID_NOT_RUN_MESSAGE = "Burn treatment unavailable for person {person}"
 
     def __init__(self, module, person_id):
         super().__init__(module, person_id, treatment_id='Rti_BurnManagement', appt_footprint={'MinorSurg': 1},
@@ -3232,73 +2951,48 @@ class HSI_RTI_Burn_Management(_HSI_RTI_Event):
 
     def apply(self, person_id, squeeze_factor):
         df = self.sim.population.props
-        p = self.module.parameters
-        self._number_of_times_this_event_has_run += 1
-
-        if not df.at[person_id, 'is_alive']:
+        if not self._is_alive_on_run(person_id):
             return self.make_appt_footprint({})
-        road_traffic_injuries = self.sim.modules['RTI']
+        road_traffic_injuries = self.module
 
-        person_injuries = df.loc[[person_id], RTI.INJURY_COLUMNS]
-        codes = _BURN_CODES
-        _, burncounts = road_traffic_injuries.rti_find_and_count_injuries(person_injuries, codes)
+        person_injuries = df[RTI.INJURY_COLUMNS].loc[[person_id]]
+        _, burncounts = road_traffic_injuries.rti_find_and_count_injuries(person_injuries, _BURN_CODES)
         # check the person sent here has an injury treated by this module
         assert burncounts > 0
-        # check the person sent here didn't die due to rti, has been through A and E and had RTI_med_int
-        assert df.loc[person_id, 'rt_diagnosed'], 'this person has not been through a and e'
-        assert df.loc[person_id, 'rt_med_int'], 'this person has not been treated'
+        self._check_person_is_being_treated(person_id)
         # Request materials for burn treatment
         cons_needed = self.module.cons_item_codes['burn_treatment'](burncounts)
 
         possible_large_TBSA_burn_codes = ['7113', '8113', '4113', '5113']
-        idx2, bigburncounts = \
-            road_traffic_injuries.rti_find_and_count_injuries(person_injuries, possible_large_TBSA_burn_codes)
+        idx2, _ = road_traffic_injuries.rti_find_and_count_injuries(person_injuries, possible_large_TBSA_burn_codes)
         random_for_severe_burn = self.module.rng.random_sample(size=1)
-        # ======================== If burns severe enough then give IV fluid replacement ===========================
+        # If burns severe enough then give IV fluid replacement: multiple burns imply a higher burned total body surface
+        # area (TBSA), which will alter the treatment plan
         if (burncounts > 1) or ((len(idx2) > 0) & (random_for_severe_burn > self.prob_mild_burns)):
-            # check if they have multiple burns, which implies a higher burned total body surface area (TBSA) which
-            # will alter the treatment plan
-            cons_needed.update(
-                self.module.cons_item_codes['ringers lactate for multiple burns']
-            )
+            cons_needed.update(self.module.cons_item_codes['ringers lactate for multiple burns'])
 
-        is_cons_available = self.get_consumables(cons_needed)
-        if is_cons_available:
-            logger.debug(key='rti_general_message',
-                         data=f"This facility has burn treatment available which has been used for person "
-                              f"{person_id}")
-            logger.debug(key='rti_general_message',
-                         data=f"This facility treated their {burncounts} burns")
-
-            self.add_equipment({
-                'Cradle, burns',
-            })
-
-            df.at[person_id, 'rt_med_int'] = True
-            injury_column, _ = road_traffic_injuries.rti_find_injury_column(person_id, codes)
-            date_to_remove_daly_column = RTI.INJURY_DATE_COLUMN_MAP[injury_column]
-            # estimate burns take 4 weeks to heal
-            df.loc[person_id, date_to_remove_daly_column] = (
-                self.sim.date + DateOffset(weeks=p['rti_burn_recovery_weeks'])
-            )
-            assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date
-            non_empty_injuries = [df.at[person_id, col] for col in _get_non_empty_injury_columns(df, person_id)]
-            # remove codes that will be treated elsewhere
-            swapping_codes = self._get_swappable_codes_not_treated_elsewhere(
-                codes, ['rt_injuries_for_major_surgery', 'rt_injuries_for_minor_surgery', 'rt_injuries_to_cast',
-                        'rt_injuries_to_heal_with_time', 'rt_injuries_for_open_fracture_treatment'])
-            relevant_codes = np.intersect1d(non_empty_injuries, swapping_codes)
-            if len(relevant_codes) > 0:
-                road_traffic_injuries.rti_swap_injury_daly_upon_treatment(person_id, relevant_codes)
-
-            assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date, (
-                'recovery date assigned to past'
-            )
-            df.loc[person_id, 'rt_date_death_no_med'] = pd.NaT
-        else:
+        if not self.get_consumables(cons_needed):
             self._treatment_not_available()
-            logger.debug(key='rti_general_message',
-                         data="This facility has no treatment for burns available.")
+            logger.debug(key='rti_general_message', data="This facility has no treatment for burns available.")
+            return
+
+        logger.debug(key='rti_general_message',
+                     data=f"This facility has burn treatment available which has been used for person {person_id}")
+        logger.debug(key='rti_general_message', data=f"This facility treated their {burncounts} burns")
+        self.add_equipment({'Cradle, burns'})
+        df.at[person_id, 'rt_med_int'] = True
+        injury_column, _ = road_traffic_injuries.rti_find_injury_column(person_id, _BURN_CODES)
+        # estimate burns take 4 weeks to heal
+        road_traffic_injuries._set_recovery_date(
+            person_id, injury_column,
+            self.sim.date + DateOffset(weeks=self.module.parameters['rti_burn_recovery_weeks']))
+        non_empty_injuries = [df.at[person_id, col] for col in _get_non_empty_injury_columns(df, person_id)]
+        # swap the daly weights of the burns, removing codes that will be treated elsewhere
+        swapping_codes = self._get_swappable_codes_not_treated_elsewhere(_BURN_CODES, _TREATMENT_PROPERTIES)
+        relevant_codes = np.intersect1d(non_empty_injuries, swapping_codes)
+        if len(relevant_codes) > 0:
+            road_traffic_injuries.rti_swap_injury_daly_upon_treatment(person_id, relevant_codes)
+        df.loc[person_id, 'rt_date_death_no_med'] = pd.NaT
 
 
 class HSI_RTI_Tetanus_Vaccine(_HSI_RTI_Event):
@@ -3308,20 +3002,15 @@ class HSI_RTI_Tetanus_Vaccine(_HSI_RTI_Event):
 
     """
 
-    DID_NOT_RUN_MESSAGE = "Tetanus vaccine unavailable for person {}"
+    DID_NOT_RUN_MESSAGE = "Tetanus vaccine unavailable for person {person}"
 
     def __init__(self, module, person_id):
         super().__init__(module, person_id, treatment_id='Rti_TetanusVaccine', appt_footprint={'EPI': 1})
 
     def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        self._number_of_times_this_event_has_run += 1
-
-        if not df.at[person_id, 'is_alive']:
+        if not self._is_alive_on_run(person_id):
             return self.make_appt_footprint({})
-        # check the person sent here hasn't died due to rti, has been through A and E and had RTI_med_int
-        assert df.loc[person_id, 'rt_diagnosed'], 'This person has not been through a and e'
-        assert df.loc[person_id, 'rt_med_int'], 'This person has not been through rti med int'
+        self._check_person_is_being_treated(person_id)
         # check the person sent here has an injury treated by this module
         if self.module._count_injuries(person_id, _TETANUS_CODES) == 0:
             logger.debug(key='rti_general_message',
@@ -3330,8 +3019,7 @@ class HSI_RTI_Tetanus_Vaccine(_HSI_RTI_Event):
             return self.make_appt_footprint({})
         # If they have a laceration/burn ask request the tetanus vaccine
         if self.get_consumables(self.module.cons_item_codes['tetanus_treatment']):
-            logger.debug(key='rti_general_message',
-                         data=f"Tetanus vaccine requested for person {person_id} and given")
+            logger.debug(key='rti_general_message', data=f"Tetanus vaccine requested for person {person_id} and given")
         else:
             self._reschedule_for_tomorrow()
             logger.debug(key='rti_general_message',
@@ -3348,6 +3036,9 @@ class HSI_RTI_Acute_Pain_Management(_HSI_RTI_Event):
      and planning internationally that can be addressed with an integrated research and policy agenda."
      SEE doi: 10.2105/AJPH.2018.304747
     """
+
+    DID_NOT_RUN_MESSAGE = "Pain relief unavailable for person {person}"
+    DID_NOT_RUN_INJURY_PROFILE = 'message'
 
     # A dictionary to associate the level of pain to the codes, in order from highest pain to lowest pain
     PAIN_LEVEL_CODES = {
@@ -3389,13 +3080,9 @@ class HSI_RTI_Acute_Pain_Management(_HSI_RTI_Event):
 
     def apply(self, person_id, squeeze_factor):
         df = self.sim.population.props
-        self._number_of_times_this_event_has_run += 1
-
-        if not df.at[person_id, 'is_alive']:
+        if not self._is_alive_on_run(person_id):
             return self.make_appt_footprint({})
-        # Check that the person sent here is alive, has been through A&E and RTI_Med_int
-        assert df.loc[person_id, 'rt_diagnosed'], 'This person has not been through a and e'
-        assert df.loc[person_id, 'rt_med_int'], 'This person has not been through rti med int'
+        self._check_person_is_being_treated(person_id)
         # iterate over the dictionary to find the pain level, going from highest pain to lowest pain in a for loop,
         # then find the highest level of pain this person has by breaking the for loop
         pain_level = next((severity for severity, codes in self.PAIN_LEVEL_CODES.items()
@@ -3412,9 +3099,7 @@ class HSI_RTI_Acute_Pain_Management(_HSI_RTI_Event):
             # Give paracetamol
             # Give NSAIDS such as aspirin (unless they are under 16) for soft tissue pain, but not if they are pregnant
             if df.loc[person_id, 'age_years'] < 16:
-                cond = self.get_consumables(
-                    self.module.cons_item_codes['pain_management_mild_under_16']
-                )
+                cond = self.get_consumables(self.module.cons_item_codes['pain_management_mild_under_16'])
             else:
                 cond1 = self.get_consumables(self.module.cons_item_codes['pain_management_mild_above_16'])
                 cond2 = self.get_consumables(self.module.cons_item_codes['pain_management_mild_under_16'])
@@ -3445,15 +3130,6 @@ class HSI_RTI_Acute_Pain_Management(_HSI_RTI_Event):
             self._reschedule_for_tomorrow()
             logger.debug(key='rti_general_message', data=failure_message.format(person_id))
             return self.make_appt_footprint({})
-
-    def did_not_run(self):
-        person_id = self.target
-
-        df = self.sim.population.props
-        logger.debug(key='rti_general_message',
-                     data=f"Pain relief unavailable for person {person_id}")
-        logger.debug(key='rti_general_message',
-                     data=f"Injury profile of person {person_id}, {_get_injury_profile(df, person_id)}")
 
 
 class HSI_RTI_Major_Surgeries(_HSI_RTI_Event):
@@ -3552,6 +3228,9 @@ class HSI_RTI_Major_Surgeries(_HSI_RTI_Event):
                                         a treatment.
         """
 
+    DID_NOT_RUN_MESSAGE = "Major surgery not scheduled for person {person}"
+    DID_NOT_RUN_INJURY_PROFILE = 'message'
+
     # The recovery time (in days) for each injury treated by major surgery
     RECOVERY_TIME_IN_DAYS = {
         '112': 42, '552': 90, '553': 90, '554': 90, '822a': 270, '811': 63, '812': 63, '813a': 270, '813b': 70,
@@ -3591,26 +3270,16 @@ class HSI_RTI_Major_Surgeries(_HSI_RTI_Event):
     def _set_recovery_date_beyond_simulation_end(self, person_id):
         """Schedule the recovery date for the (permanent) treated injury for beyond the end of the simulation (making
         it permanent)"""
-        df = self.sim.population.props
         columns, _ = self.module.rti_find_all_columns_of_treated_injuries(person_id, [self.treated_code])
-        date_to_remove_daly_column = RTI.INJURY_DATE_COLUMN_MAP[columns[0]]
-        df.loc[person_id, date_to_remove_daly_column] = self.sim.end_date + DateOffset(days=1)
-        assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date
+        self.module._set_recovery_date(person_id, columns[0], self.sim.end_date + DateOffset(days=1))
 
     def apply(self, person_id, squeeze_factor):
-
-        self._number_of_times_this_event_has_run += 1
         df = self.sim.population.props
-        rng = self.module.rng
-
-        road_traffic_injuries = self.sim.modules['RTI']
+        road_traffic_injuries = self.module
 
         # Request first draft of consumables used in major surgery
-        request_outcome = self.get_consumables(
-            self.module.cons_item_codes['major_surgery']
-        )
-
-        if not df.at[person_id, 'is_alive']:
+        request_outcome = self.get_consumables(self.module.cons_item_codes['major_surgery'])
+        if not self._is_alive_on_run(person_id):
             return self.make_appt_footprint({})
         # todo: think about consequences of certain consumables not being available for major surgery and model health
         #  outcomes
@@ -3628,24 +3297,17 @@ class HSI_RTI_Major_Surgeries(_HSI_RTI_Event):
             return self.make_appt_footprint({})
 
         # People can be sent here for multiple surgeries, but only one injury can be treated at a time. Decide which
-        # injury is being treated in this surgery
-        # find untreated injury codes that are treated with major surgery
+        # injury is being treated in this surgery: choose at random one of the injury codes due to be treated with major
+        # surgery (checking that the person sent here has an appropriate code(s))
         relevant_codes = np.intersect1d(injuries_to_be_treated, surgically_treated_codes)
-
-        # check that the person sent here has an appropriate code(s)
         assert len(relevant_codes) > 0
-        # choose a code at random
-        self.treated_code = rng.choice(relevant_codes)
+        self.treated_code = self.module.rng.choice(relevant_codes)
 
         if not request_outcome:
             self._treatment_not_available()
             return self.make_appt_footprint({})
 
-        # check the people sent here hasn't died due to rti, have had their injuries diagnosed and been through
-        # RTI_Med
-        assert df.loc[person_id, 'rt_diagnosed'], 'This person has not been through a and e'
-        assert df.loc[person_id, 'rt_med_int'], 'This person has not been through rti med int'
-
+        self._check_person_is_being_treated(person_id)
         self.add_equipment(self.healthcare_system.equipment.from_pkg_names('Major Surgery'))
 
         # ------------------------ Track permanent disabilities with treatment -------------------------------------
@@ -3659,37 +3321,29 @@ class HSI_RTI_Major_Surgeries(_HSI_RTI_Event):
         if self.treated_code in _TBI_CODES:
             prob_perm_disability = self.module.rng.random_sample(size=1)
             if prob_perm_disability < self.prob_perm_disability_with_treatment_severe_TBI:
-                # Find the column and code where the permanent injury is stored
-                column, code = road_traffic_injuries.rti_find_injury_column(person_id=person_id, codes=_TBI_CODES)
+                # Find the column where the permanent injury is stored
+                column, _ = road_traffic_injuries.rti_find_injury_column(person_id=person_id, codes=_TBI_CODES)
                 self._make_treated_injury_permanent(person_id, column, injuries_to_be_treated, 'TBI')
             self._set_recovery_date_beyond_simulation_end(person_id)
-        # ------------------------------------- Perm disability from SCI -------------------------------------------
-        if ('include_spine_surgery' in self.allowed_interventions) and (self.treated_code in _SCI_CODES):
-            # Find the column and code where the permanent injury is stored
-            column, code = road_traffic_injuries.rti_find_injury_column(person_id=person_id,
-                                                                        codes=[self.treated_code])
-            self._make_treated_injury_permanent(person_id, column, injuries_to_be_treated, 'SCI',
-                                                remove_from_major_surgery_list=True)
-            self._set_recovery_date_beyond_simulation_end(person_id)
-        # ------------------------------------- Perm disability from amputation ------------------------------------
-        if self.treated_code in ['782', '782a', '782b', '782c', '783', '882', '883', '884']:
-            # Find the column and code where the permanent injury is stored
-            column, code = road_traffic_injuries.rti_find_injury_column(person_id=person_id,
-                                                                        codes=[self.treated_code])
-            self._make_treated_injury_permanent(person_id, column, injuries_to_be_treated, 'an amputation')
+        # ---------------------------- Perm disability from SCI or from an amputation ------------------------------
+        is_sci = ('include_spine_surgery' in self.allowed_interventions) and (self.treated_code in _SCI_CODES)
+        if is_sci or (self.treated_code in ['782', '782a', '782b', '782c', '783', '882', '883', '884']):
+            # Find the column where the permanent injury is stored
+            column, _ = road_traffic_injuries.rti_find_injury_column(person_id=person_id, codes=[self.treated_code])
+            self._make_treated_injury_permanent(person_id, column, injuries_to_be_treated,
+                                                'SCI' if is_sci else 'an amputation',
+                                                remove_from_major_surgery_list=is_sci)
             # Schedule recovery for the end of the simulation, thereby making the injury permanent
             self._set_recovery_date_beyond_simulation_end(person_id)
 
         # ============================== Schedule the recovery dates for the non-permanent injuries ================
-        # find the column of the treated injury
         if self.treated_code in self.RECOVERY_TIME_IN_DAYS:
+            # find the column of the treated injury
             injury_column, _ = road_traffic_injuries.rti_find_injury_column(person_id, [self.treated_code])
-            date_to_remove_daly_column = RTI.INJURY_DATE_COLUMN_MAP[injury_column]
-            if pd.isnull(df.loc[person_id, date_to_remove_daly_column]):
-                df.loc[person_id, date_to_remove_daly_column] = (
-                    self.sim.date + DateOffset(days=self.RECOVERY_TIME_IN_DAYS[self.treated_code])
-                )
-                assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date
+            if pd.isnull(df.loc[person_id, RTI.INJURY_DATE_COLUMN_MAP[injury_column]]):
+                road_traffic_injuries._set_recovery_date(
+                    person_id, injury_column,
+                    self.sim.date + DateOffset(days=self.RECOVERY_TIME_IN_DAYS[self.treated_code]))
 
         # some injuries have a daly weight that swaps upon treatment, get list of those codes that will be treated
         # here, removing codes that will be treated elsewhere
@@ -3700,12 +3354,7 @@ class HSI_RTI_Major_Surgeries(_HSI_RTI_Event):
         if self.treated_code in swapping_codes:
             road_traffic_injuries.rti_swap_injury_daly_upon_treatment(person_id, [self.treated_code])
         # Check that every injury treated has a recovery time
-        injury_column, _ = road_traffic_injuries.rti_find_injury_column(person_id, [self.treated_code])
-        date_to_remove_daly_column = RTI.INJURY_DATE_COLUMN_MAP[injury_column]
-        assert not pd.isnull(
-            df.loc[person_id, date_to_remove_daly_column]
-        ), 'no recovery date given for this injury'
-        assert df.loc[person_id, date_to_remove_daly_column] > self.sim.date
+        road_traffic_injuries._check_recovery_dates(person_id, [self.treated_code])
         logger.debug(key='rti_general_message',
                      data=f"This is RTI_Major_Surgeries supplying surgery for person {person_id} on date "
                           f"{self.sim.date}!!!!!!, removing code")
@@ -3715,15 +3364,6 @@ class HSI_RTI_Major_Surgeries(_HSI_RTI_Event):
         assert self.treated_code not in df.loc[person_id, 'rt_injuries_for_major_surgery'], \
             ['Treated injury code not removed', self.treated_code]
         df.loc[person_id, 'rt_date_death_no_med'] = pd.NaT
-
-    def did_not_run(self):
-        person_id = self.target
-
-        df = self.sim.population.props
-        logger.debug(key='rti_general_message',
-                     data=f"Major surgery not scheduled for person {person_id}")
-        logger.debug(key='rti_general_message',
-                     data=f"Injury profile of person {person_id}, {_get_injury_profile(df, person_id)}")
 
 
 class HSI_RTI_Minor_Surgeries(_HSI_RTI_Event):
@@ -3761,6 +3401,9 @@ class HSI_RTI_Minor_Surgeries(_HSI_RTI_Event):
                                         a treatment.
         """
 
+    DID_NOT_RUN_MESSAGE = "Minor surgery not scheduled for person {person}"
+    DID_NOT_RUN_INJURY_PROFILE = 'profile'
+
     # The recovery time (in days) for each injury treated by minor surgery
     RECOVERY_TIME_IN_DAYS = {'322': 180, '323': 180, '722': 49, '211': 49, '212': 49, '291': 7, '241': 7, '811': 63,
                              '812': 63, '813a': 63, '813b': 63, '813c': 63}
@@ -3769,36 +3412,25 @@ class HSI_RTI_Minor_Surgeries(_HSI_RTI_Event):
         super().__init__(module, person_id, treatment_id='Rti_MinorSurgeries', appt_footprint={'MinorSurg': 1})
 
     def apply(self, person_id, squeeze_factor):
-        self._number_of_times_this_event_has_run += 1
         df = self.sim.population.props
-        if not df.at[person_id, 'is_alive']:
+        if not self._is_alive_on_run(person_id):
             return self.make_appt_footprint({})
-
-        rng = self.module.rng
-        road_traffic_injuries = self.sim.modules['RTI']
-        person = df.loc[person_id]
-        # =========================================== Tests ============================================================
-        # check the people sent here hasn't died due to rti, have had their injuries diagnosed and been through RTI_Med
-        assert person['rt_diagnosed'], 'This person has not been through a and e'
-        assert person['rt_med_int'], 'This person has not been through rti med int'
+        road_traffic_injuries = self.module
+        self._check_person_is_being_treated(person_id)
         # check they have at least one injury treated by minor surgery
         if road_traffic_injuries._count_injuries(person_id, _MINOR_SURGERY_CODES) == 0:
             logger.debug(key='rti_general_message',
                          data=f"This is RTI minor surgery person {person_id} asked for treatment but doesn't"
                               f"need it.")
             return self.make_appt_footprint({})
-        # find the injuries which will be treated here
+        # find the injuries which will be treated here, check that a code has been selected to be treated and choose an
+        # injury to treat
         relevant_codes = np.intersect1d(df.loc[person_id, 'rt_injuries_for_minor_surgery'], _MINOR_SURGERY_CODES)
-        # Check that a code has been selected to be treated
         assert len(relevant_codes) > 0
-        # choose an injury to treat
-        treated_code = rng.choice(relevant_codes)
-        # need to determine whether this person has an injury which will treated with external fixation
-        # external_fixation_codes = ['811', '812', '813a', '813b', '813c']
-        request_outcome = self.get_consumables(self.module.cons_item_codes['minor_surgery'])
+        treated_code = self.module.rng.choice(relevant_codes)
         # todo: think about consequences of certain consumables not being available for minor surgery and model health
         #  outcomes
-        if not request_outcome:
+        if not self.get_consumables(self.module.cons_item_codes['minor_surgery']):
             self._treatment_not_available()
             logger.debug(key='rti_general_message',
                          data=f"This is RTI_Minor_Surgeries failing to provide minor surgeries for person {person_id} "
@@ -3806,15 +3438,10 @@ class HSI_RTI_Minor_Surgeries(_HSI_RTI_Event):
             return self.make_appt_footprint({})
 
         self.add_equipment(self.healthcare_system.equipment.from_pkg_names('Major Surgery'))
-        # assign a recovery time for the treated person from the dictionary, get the column which the injury is
-        # stored in
+        # assign a recovery time for the treated person from the dictionary
         injury_column, _ = road_traffic_injuries.rti_find_injury_column(person_id, [treated_code])
-        # assign a recovery date
-        df.loc[person_id, RTI.INJURY_DATE_COLUMN_MAP[injury_column]] = (
-            self.sim.date + DateOffset(days=self.RECOVERY_TIME_IN_DAYS[treated_code])
-        )
-        # make sure the injury recovery date is in the future
-        assert df.loc[person_id, RTI.INJURY_DATE_COLUMN_MAP[injury_column]] > self.sim.date
+        road_traffic_injuries._set_recovery_date(
+            person_id, injury_column, self.sim.date + DateOffset(days=self.RECOVERY_TIME_IN_DAYS[treated_code]))
 
         # some injuries have a change in daly weight if they are treated, find all possible swappable codes, excluding
         # any codes that could be swapped but are due to be treated elsewhere
@@ -3827,25 +3454,13 @@ class HSI_RTI_Minor_Surgeries(_HSI_RTI_Event):
         # update the dataframe to reflect that this person is recieving medical care
         df.at[person_id, 'rt_med_int'] = True
         # Check if the injury has been given a recovery date
-        injury_column, _ = road_traffic_injuries.rti_find_injury_column(person_id, [treated_code])
-        assert not pd.isnull(
-            df.loc[person_id, RTI.INJURY_DATE_COLUMN_MAP[injury_column]]
-        ), 'no recovery date given for this injury'
+        road_traffic_injuries._check_recovery_dates(person_id, [treated_code])
         # remove code from minor surgeries list as it has now been treated
         if treated_code in df.loc[person_id, 'rt_injuries_for_minor_surgery']:
             df.loc[person_id, 'rt_injuries_for_minor_surgery'].remove(treated_code)
         assert treated_code not in df.loc[person_id, 'rt_injuries_for_minor_surgery'], \
             ['Injury treated not removed', treated_code]
         df.loc[person_id, 'rt_date_death_no_med'] = pd.NaT
-
-    def did_not_run(self):
-        person_id = self.target
-
-        df = self.sim.population.props
-        logger.debug(key='rti_general_message',
-                     data=f"Minor surgery not scheduled for person {person_id}")
-        logger.debug(key='rti_injury_profile_of_untreated_person',
-                     data=_get_injury_profile(df, person_id))
 
 
 class RTI_Medical_Intervention_Death_Event(Event, IndividualScopeEventMixin):
@@ -3973,21 +3588,15 @@ class RTI_No_Lifesaving_Medical_Intervention_Death_Event(Event, IndividualScopeE
                 if injury in codes:
                     # Track whether they are permanently disabled
                     df.at[person_id, 'rt_perm_disability'] = True
-                    # Find the column and code where the permanent injury is stored
+                    # Find the column and code where the permanent injury is stored and make the injury permanent
                     col = self.module.rti_find_injury_column(person_id, injury)[0]
-                    df.loc[person_id, col] = "P" + injury
-                    # schedule the recovery date for the permanent injury for beyond the end of the simulation (making
-                    # it permanent)
-                    df.loc[person_id, RTI.INJURY_DATE_COLUMN_MAP[col]] = (
-                        self.sim.end_date + DateOffset(days=1)
-                    )
-                    assert df.loc[person_id, RTI.INJURY_DATE_COLUMN_MAP[col]] > self.sim.date
+                    self.module._make_injury_permanent(person_id, col, injury)
                     # all injuries are handled by major surgery here, remove the untreated injury code
                     df.loc[person_id, 'rt_injuries_for_major_surgery'].remove(injury)
                 # check if the injury has a heal time associated with no treamtent
                 elif injury in self.module.NO_TREATMENT_RECOVERY_TIMES_IN_DAYS.keys():
-                    df.loc[person_id, RTI.INJURY_DATE_COLUMN_MAP[col]] = \
-                        self.sim.end_date + DateOffset(days=self.module.NO_TREATMENT_RECOVERY_TIMES_IN_DAYS[injury])
+                    self.module._set_recovery_date(person_id, col, self.sim.end_date + DateOffset(
+                        days=self.module.NO_TREATMENT_RECOVERY_TIMES_IN_DAYS[injury]))
                     if injury in df.loc[person_id, 'rt_injuries_for_major_surgery']:
                         df.loc[person_id, 'rt_injuries_for_major_surgery'].remove(injury)
 
@@ -4011,24 +3620,12 @@ class RTI_Logging_Event(RegularEvent, PopulationScopeEventMixin):
         self.repeat = 1
         super().__init__(module, frequency=DateOffset(months=self.repeat))
         assert isinstance(module, RTI)
-        # Create variables used to store simulation data in
-        # Injury category data
-        self.totfracnumber = 0
-        # Injury severity data
-        self.totmild = 0
-        self.totsevere = 0
-        # More model progression data
-        self.totinjured = 0
-        self.deathonscene = 0
-        self.soughtmedcare = 0
-        self.deathaftermed = 0
-        self.deathwithoutmed = 0
-        # Create variables for averages over time in the model
-        self.numerator = 0
-        self.denominator = 0
-        self.death_inc_numerator = 0
-        self.death_in_denominator = 0
-        self.fracdenominator = 0
+        # Create variables used to store simulation data in: injury category data, injury severity data, more model
+        # progression data and variables for averages over time in the model
+        for name in ('totfracnumber', 'totmild', 'totsevere', 'totinjured', 'deathonscene', 'soughtmedcare',
+                     'deathaftermed', 'deathwithoutmed', 'numerator', 'denominator', 'death_inc_numerator',
+                     'death_in_denominator', 'fracdenominator'):
+            setattr(self, name, 0)
 
     def apply(self, population):
         # Make some summary statistics
@@ -4049,14 +3646,11 @@ class RTI_Logging_Event(RegularEvent, PopulationScopeEventMixin):
         }
         self.totmild += (population_with_injuries.rt_inj_severity == "mild").sum()
         self.totsevere += (population_with_injuries.rt_inj_severity == "severe").sum()
-        dict_to_output = {
-            'total_mild_injuries': self.totmild,
-            'total_severe_injuries': self.totsevere,
-            'proportion_severe_rural': proportion_severely_injured["rural"],
-            'proportion_severe_urban': proportion_severely_injured["urban"],
-        }
         logger.info(key='injury_severity',
-                    data=dict_to_output,
+                    data={'total_mild_injuries': self.totmild,
+                          'total_severe_injuries': self.totsevere,
+                          'proportion_severe_rural': proportion_severely_injured["rural"],
+                          'proportion_severe_urban': proportion_severely_injured["urban"]},
                     description='severity of injuries in simulation')
         # ==================================== Incidence ==============================================================
         # How many were involved in a RTI
@@ -4085,33 +3679,16 @@ class RTI_Logging_Event(RegularEvent, PopulationScopeEventMixin):
         self.deathwithoutmed += int(df.rt_no_med_death.sum())
         self.death_inc_numerator += n_immediate_death + n_death_post_med + n_no_med_death
         self.death_in_denominator += (n_alive - (n_immediate_death + n_death_post_med + n_no_med_death)) * (1 / 12)
-        if self.numerator > 0:
-            percent_accidents_result_in_death = \
-                (self.deathonscene + self.deathaftermed + self.deathwithoutmed) / self.numerator
-        else:
-            percent_accidents_result_in_death = float("nan")
         maleinrti = len(df.loc[df.rt_road_traffic_inc & (df['sex'] == 'M')])
         femaleinrti = len(df.loc[df.rt_road_traffic_inc & (df['sex'] == 'F')])
-
         divider = min(maleinrti, femaleinrti)
-        if divider > 0:
-            maleinrti = maleinrti / divider
-            femaleinrti = femaleinrti / divider
-        else:
-            maleinrti = 1.0
-            femaleinrti = 0.0
-        mfratio = [maleinrti, femaleinrti]
-        if (n_in_RTI - n_imm_death) > 0:
-            percent_sought_care = n_sought_care / (n_in_RTI - n_imm_death)
-        else:
-            percent_sought_care = float("nan")
+        # (for the case fatality ratio for those injured who don't seek healthcare)
+        did_not_seek_healthcare = len(df.loc[df.rt_road_traffic_inc & ~df.rt_med_int & ~df.rt_diagnosed])
+        died_no_healthcare = \
+            len(df.loc[df.rt_road_traffic_inc & df.rt_no_med_death & ~df.rt_med_int & ~df.rt_diagnosed])
 
-        if n_sought_care > 0:
-            percent_died_post_care = n_death_post_med / n_sought_care
-            percentage_admitted_to_ICU_or_HDU = len(df.loc[df.rt_med_int & df.rt_in_icu_or_hdu]) / n_sought_care
-        else:
-            percent_died_post_care = float("nan")
-            percentage_admitted_to_ICU_or_HDU = float("nan")
+        def ratio(numerator, denominator, default=float("nan")):
+            return numerator / denominator if denominator > 0 else default
 
         def incidence_per_100000(number, population_size=n_alive, default=0.0):
             # The (annual) incidence per 100,000 of the number of events that occurred in the last month
@@ -4119,86 +3696,60 @@ class RTI_Logging_Event(RegularEvent, PopulationScopeEventMixin):
                 return (number / ((population_size - number) * (1 / 12))) * 100000
             return default
 
-        inc_rti = incidence_per_100000(n_in_RTI)
-        inc_rti_in_children = incidence_per_100000(children_in_RTI, population_size=children_alive)
-        inc_rti_death = incidence_per_100000(len(diedfromrtiidx))
-        inc_post_med_death = incidence_per_100000(n_post_med_death, default=0)
-        inc_imm_death = incidence_per_100000(n_imm_death)
-        inc_death_no_med = incidence_per_100000(n_no_med_death)
-        inc_death_unavailable_med = incidence_per_100000(n_unavailable_med_death)
-        if self.fracdenominator > 0:
-            frac_incidence = (self.totfracnumber / self.fracdenominator) * 100000
-        else:
-            frac_incidence = 0.0
-        # calculate case fatality ratio for those injured who don't seek healthcare
-        did_not_seek_healthcare = len(df.loc[df.rt_road_traffic_inc & ~df.rt_med_int & ~df.rt_diagnosed])
-        died_no_healthcare = \
-            len(df.loc[df.rt_road_traffic_inc & df.rt_no_med_death & ~df.rt_med_int & ~df.rt_diagnosed])
-        if did_not_seek_healthcare > 0:
-            cfr_no_med = died_no_healthcare / did_not_seek_healthcare
-        else:
-            cfr_no_med = float("nan")
-        # calculate incidence rate per 100,000 of deaths on scene
-        if n_alive > 0:
-            inc_death_on_scene = (n_imm_death / n_alive) * 100000 * (1 / 12)
-        else:
-            inc_death_on_scene = 0.0
-        dict_to_output = {
-            'number involved in a rti': n_in_RTI,
-            'incidence of rti per 100,000': inc_rti,
-            'incidence of rti per 100,000 in children': inc_rti_in_children,
-            'incidence of rti death per 100,000': inc_rti_death,
-            'incidence of death post med per 100,000': inc_post_med_death,
-            'incidence of prehospital death per 100,000': inc_imm_death,
-            'incidence of death on scene per 100,000': inc_death_on_scene,
-            'incidence of death without med per 100,000': inc_death_no_med,
-            'incidence of death due to unavailable med per 100,000': inc_death_unavailable_med,
-            'incidence of fractures per 100,000': frac_incidence,
-            'number alive': n_alive,
-            'number immediate deaths': n_immediate_death,
-            'number deaths post med': n_death_post_med,
-            'number deaths without med': n_no_med_death,
-            'number deaths unavailable med': n_unavailable_med_death,
-            'number rti deaths': len(diedfromrtiidx),
-            'number permanently disabled': n_perm_disabled,
-            'percent of crashes that are fatal': percent_accidents_result_in_death,
-            'male:female ratio': mfratio,
-            'percent sought healthcare': percent_sought_care,
-            'percentage died after med': percent_died_post_care,
-            'percent admitted to ICU or HDU': percentage_admitted_to_ICU_or_HDU,
-            'cfr_no_med': cfr_no_med,
-        }
         logger.info(key='summary_1m',
-                    data=dict_to_output,
+                    data={
+                        'number involved in a rti': n_in_RTI,
+                        'incidence of rti per 100,000': incidence_per_100000(n_in_RTI),
+                        'incidence of rti per 100,000 in children': incidence_per_100000(
+                            children_in_RTI, population_size=children_alive),
+                        'incidence of rti death per 100,000': incidence_per_100000(len(diedfromrtiidx)),
+                        'incidence of death post med per 100,000': incidence_per_100000(n_post_med_death, default=0),
+                        'incidence of prehospital death per 100,000': incidence_per_100000(n_imm_death),
+                        # (the incidence rate per 100,000 of deaths on scene)
+                        'incidence of death on scene per 100,000':
+                            (n_imm_death / n_alive) * 100000 * (1 / 12) if n_alive > 0 else 0.0,
+                        'incidence of death without med per 100,000': incidence_per_100000(n_no_med_death),
+                        'incidence of death due to unavailable med per 100,000':
+                            incidence_per_100000(n_unavailable_med_death),
+                        'incidence of fractures per 100,000':
+                            (self.totfracnumber / self.fracdenominator) * 100000 if self.fracdenominator > 0 else 0.0,
+                        'number alive': n_alive,
+                        'number immediate deaths': n_immediate_death,
+                        'number deaths post med': n_death_post_med,
+                        'number deaths without med': n_no_med_death,
+                        'number deaths unavailable med': n_unavailable_med_death,
+                        'number rti deaths': len(diedfromrtiidx),
+                        'number permanently disabled': n_perm_disabled,
+                        'percent of crashes that are fatal': ratio(
+                            self.deathonscene + self.deathaftermed + self.deathwithoutmed, self.numerator),
+                        'male:female ratio':
+                            [maleinrti / divider, femaleinrti / divider] if divider > 0 else [1.0, 0.0],
+                        'percent sought healthcare': ratio(n_sought_care, n_in_RTI - n_imm_death),
+                        'percentage died after med': ratio(n_death_post_med, n_sought_care),
+                        'percent admitted to ICU or HDU': ratio(len(df.loc[df.rt_med_int & df.rt_in_icu_or_hdu]),
+                                                                n_sought_care),
+                        'cfr_no_med': ratio(died_no_healthcare, did_not_seek_healthcare),
+                    },
                     description='Summary of the rti injuries in the last month')
         # =========================== Get population demographics of those with RTIs ==================================
-        columnsOfInterest = ['sex', 'age_years', 'li_ex_alc']
-        injuredDemographics = df.loc[df.rt_road_traffic_inc]
-
-        injuredDemographics = injuredDemographics.loc[:, columnsOfInterest]
-        try:
-            percent_related_to_alcohol = len(injuredDemographics.loc[injuredDemographics.li_ex_alc]) / \
-                                         len(injuredDemographics)
-        except ZeroDivisionError:
-            percent_related_to_alcohol = 0.0
-        injured_demography_summary = {
-            'males_in_rti': injuredDemographics['sex'].value_counts()['M'],
-            'females_in_rti': injuredDemographics['sex'].value_counts()['F'],
-            'age': injuredDemographics['age_years'].values.tolist(),
-            'male_age': injuredDemographics.loc[injuredDemographics['sex'] == 'M', 'age_years'].values.tolist(),
-            'female_age': injuredDemographics.loc[injuredDemographics['sex'] == 'F', 'age_years'].values.tolist(),
-            'percent_related_to_alcohol': percent_related_to_alcohol,
-        }
+        injured = df.loc[df.rt_road_traffic_inc].loc[:, ['sex', 'age_years', 'li_ex_alc']]
         logger.info(key='rti_demography',
-                    data=injured_demography_summary,
+                    data={
+                        'males_in_rti': injured['sex'].value_counts()['M'],
+                        'females_in_rti': injured['sex'].value_counts()['F'],
+                        'age': injured['age_years'].values.tolist(),
+                        'male_age': injured.loc[injured['sex'] == 'M', 'age_years'].values.tolist(),
+                        'female_age': injured.loc[injured['sex'] == 'F', 'age_years'].values.tolist(),
+                        'percent_related_to_alcohol': ratio(len(injured.loc[injured.li_ex_alc]), len(injured),
+                                                            default=0.0),
+                    },
                     description='Demographics of those in rti')
 
         # =================================== Flows through the model ==================================================
-        dict_to_output = {'total_injured': self.totinjured,
+        logger.info(key='model_progression',
+                    data={'total_injured': self.totinjured,
                           'total_died_on_scene': self.deathonscene,
                           'total_sought_medical_care': self.soughtmedcare,
                           'total_died_after_medical_intervention': self.deathaftermed,
-                          'total_permanently_disabled': n_perm_disabled}
-        logger.info(key='model_progression',
-                    data=dict_to_output,
+                          'total_permanently_disabled': n_perm_disabled},
                     description='Flows through the rti module')

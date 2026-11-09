@@ -300,31 +300,52 @@ class _CompiledExpression:
 
 def _names_of_columns_used_by_function(function: Callable) -> Optional[set]:
     """The names of the columns used by a custom predict function of the form `f(self, df, ...)`, if the dataframe
-    argument is only used to access columns by name (as `df.name`, `df["name"]`) or the index (`df.index`); otherwise
-    (or if the source of the function is not available) ``None``."""
+    argument is only used to access columns by name (as `df.name`, `df["name"]`), the index (`df.index`) or its length
+    (`len(df)`), or to get the first row as a variable (`row = df.iloc[0]`) that is only used to access values by
+    column name (as `row.name`, `row["name"]`); otherwise (or if the source of the function is not available)
+    ``None``."""
     try:
         tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
         function_def = tree.body[0]
         df_name = function_def.args.args[1].arg
     except (OSError, TypeError, SyntaxError, IndexError, AttributeError):
         return None
-    names, allowed_uses = {'index'}, set()
+
+    def is_name(node, names):
+        return isinstance(node, ast.Name) and node.id in names
+
+    # Variables assigned (only) the first row of the dataframe
+    row_assignments = [
+        node for node in ast.walk(function_def)
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+        and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Attribute)
+        and is_name(node.value.value.value, {df_name}) and node.value.value.attr == 'iloc'
+        and isinstance(node.value.slice, ast.Constant) and node.value.slice.value == 0
+    ]
+    row_names = {node.targets[0].id for node in row_assignments}
+    names, allowed_uses = {'index'}, {id(node.targets[0]) for node in row_assignments}
+    allowed_uses.update(id(node.value.value.value) for node in row_assignments)
     for node in ast.walk(function_def):
-        if (
-            isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == df_name
-            and (node.attr == 'index' or not hasattr(pd.DataFrame, node.attr))  # e.g. `df.loc` is not a column
-        ):
+        if isinstance(node, ast.Attribute) and (
+            (is_name(node.value, {df_name}) and (node.attr == 'index' or not hasattr(pd.DataFrame, node.attr)))
+            or (is_name(node.value, row_names) and not hasattr(pd.Series, node.attr))
+        ):  # (e.g. `df.loc` is not a column)
             names.add(node.attr)
             allowed_uses.add(id(node.value))
         elif (
-            isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == df_name
+            isinstance(node, ast.Subscript) and is_name(node.value, {df_name} | row_names)
             and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)
         ):
             names.add(node.slice.value)
             allowed_uses.add(id(node.value))
+        elif (
+            isinstance(node, ast.Call) and is_name(node.func, {'len'}) and len(node.args) == 1
+            and is_name(node.args[0], {df_name})
+        ):
+            allowed_uses.add(id(node.args[0]))
     other_uses = [
         node for node in ast.walk(function_def)
-        if isinstance(node, ast.Name) and node.id == df_name and id(node) not in allowed_uses
+        if is_name(node, {df_name} | row_names) and id(node) not in allowed_uses
     ]
     return None if other_uses else names
 

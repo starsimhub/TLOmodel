@@ -1,4 +1,14 @@
+import numpy as np
 import pandas as pd
+
+
+def _abortion_death(self, df, intercept):
+    """Returns the probability of death (the parameter `intercept`) following an abortion for the (single) individual
+    in `df`, modified by the treatment effect of post abortion care"""
+    result = self.parameters[intercept]
+    if df.iloc[0]['ac_received_post_abortion_care']:
+        result *= self.parameters['treatment_effect_post_abortion_care']
+    return pd.Series(data=[result], index=df.index)
 
 
 def preterm_labour(self, df, rng=None, **externals):
@@ -9,12 +19,10 @@ def preterm_labour(self, df, rng=None, **externals):
     and malaria all increase risk of preterm labour.
     """
     params = self.module.current_parameters
-    result = pd.Series(data=1, index=df.index)
+    result = np.full(len(df), 1, dtype=float)
 
-    result[df.ps_gestational_age_in_weeks == 22] *= params['baseline_prob_early_labour_onset'][0]
-    result[df.ps_gestational_age_in_weeks == 27] *= params['baseline_prob_early_labour_onset'][1]
-    result[df.ps_gestational_age_in_weeks == 31] *= params['baseline_prob_early_labour_onset'][2]
-    result[df.ps_gestational_age_in_weeks == 35] *= params['baseline_prob_early_labour_onset'][3]
+    for i, week in enumerate((22, 27, 31, 35)):
+        result[df.ps_gestational_age_in_weeks == week] *= params['baseline_prob_early_labour_onset'][i]
 
     result[df.ps_premature_rupture_of_membranes] *= params['rr_preterm_labour_post_prom']
     result[df.ps_anaemia_in_pregnancy != 'none'] *= params['rr_preterm_labour_anaemia']
@@ -24,7 +32,7 @@ def preterm_labour(self, df, rng=None, **externals):
     if 'Malaria' in self.module.sim.modules:
         result[df.ma_is_infected] *= params['rr_preterm_labour_malaria']
 
-    return result
+    return pd.Series(result, index=df.index)
 
 
 def placenta_praevia(self, df, rng=None, **externals):
@@ -34,11 +42,11 @@ def placenta_praevia(self, df, rng=None, **externals):
     conception
     """
     params = self.parameters
-    result = pd.Series(data=params['prob_placenta_praevia'], index=df.index)
+    result = np.full(len(df), params['prob_placenta_praevia'], dtype=float)
 
     result[df.la_previous_cs_delivery > 0] *= params['rr_placenta_praevia_previous_cs']
 
-    return result
+    return pd.Series(result, index=df.index)
 
 
 def antepartum_haem(self, df, rng=None, **externals):
@@ -49,12 +57,12 @@ def antepartum_haem(self, df, rng=None, **externals):
     presence of either placental abruption or placenta praevia
     """
     params = self.parameters
-    result = pd.Series(data=0, index=df.index)
+    result = np.full(len(df), 0, dtype=float)
 
     result[df.ps_placenta_praevia] += params['prob_aph_placenta_praevia']
     result[df.ps_placental_abruption] += params['prob_aph_placental_abruption']
 
-    return result
+    return pd.Series(result, index=df.index)
 
 
 def ectopic_pregnancy_death(self, df, rng=None, **externals):
@@ -64,11 +72,11 @@ def ectopic_pregnancy_death(self, df, rng=None, **externals):
     the presence of treatment
     """
     params = self.parameters
-    result = pd.Series(data=params['prob_ectopic_pregnancy_death'], index=df.index)
+    result = np.full(len(df), params['prob_ectopic_pregnancy_death'], dtype=float)
 
     result[df.ac_ectopic_pregnancy_treated] *= params['treatment_effect_ectopic_pregnancy_treatment']
 
-    return result
+    return pd.Series(result, index=df.index)
 
 
 def induced_abortion_death(self, df, rng=None, **externals):
@@ -77,14 +85,7 @@ def induced_abortion_death(self, df, rng=None, **externals):
     for a subset of the population following onset of disease and potential treatment. Risk of death is only modified in
     the presence of treatment
     """
-    person = df.iloc[0]
-    params = self.parameters
-    result = params['prob_induced_abortion_death']
-
-    if person['ac_received_post_abortion_care']:
-        result *= params['treatment_effect_post_abortion_care']
-
-    return pd.Series(data=[result], index=df.index)
+    return _abortion_death(self, df, 'prob_induced_abortion_death')
 
 
 def spontaneous_abortion(self, df, rng=None, **externals):
@@ -95,20 +96,17 @@ def spontaneous_abortion(self, df, rng=None, **externals):
      and older maternal age increase risk of spontaneous abortion
     """
     params = self.parameters
-    result = pd.Series(data=1, index=df.index)
+    result = np.full(len(df), 1, dtype=float)
 
-    result[df.ps_gestational_age_in_weeks == 4] *= params['prob_spontaneous_abortion_per_month'][0]
-    result[df.ps_gestational_age_in_weeks == 8] *= params['prob_spontaneous_abortion_per_month'][1]
-    result[df.ps_gestational_age_in_weeks == 13] *= params['prob_spontaneous_abortion_per_month'][2]
-    result[df.ps_gestational_age_in_weeks == 17] *= params['prob_spontaneous_abortion_per_month'][3]
-    result[df.ps_gestational_age_in_weeks == 22] *= params['prob_spontaneous_abortion_per_month'][4]
+    for i, week in enumerate((4, 8, 13, 17, 22)):
+        result[df.ps_gestational_age_in_weeks == week] *= params['prob_spontaneous_abortion_per_month'][i]
 
     result[df.ps_prev_spont_abortion] *= params['rr_spont_abortion_prev_sa']
 
     result[(df.age_years > 29) & (df.age_years < 35)] *= params['rr_spont_abortion_age_31_34']
     result[df.age_years > 34] *= params['rr_spont_abortion_age_35']
 
-    return result
+    return pd.Series(result, index=df.index)
 
 
 def spontaneous_abortion_death(self, df, rng=None, **externals):
@@ -117,14 +115,7 @@ def spontaneous_abortion_death(self, df, rng=None, **externals):
     for a subset of the population following onset of disease and potential treatment. Risk of death is only modified in
     the presence of treatment
     """
-    person = df.iloc[0]
-    params = self.parameters
-    result = params['prob_spontaneous_abortion_death']
-
-    if person['ac_received_post_abortion_care']:
-        result *= params['treatment_effect_post_abortion_care']
-
-    return pd.Series(data=[result], index=df.index)
+    return _abortion_death(self, df, 'prob_spontaneous_abortion_death')
 
 
 def maternal_anaemia(self, df, rng=None, **externals):
@@ -134,7 +125,7 @@ def maternal_anaemia(self, df, rng=None, **externals):
     and increased in the presence of malaria infection and untreated HIV infection
     """
     params = self.module.current_parameters
-    result = pd.Series(data=params['baseline_prob_anaemia_per_month'], index=df.index)
+    result = np.full(len(df), params['baseline_prob_anaemia_per_month'], dtype=float)
 
     result[df.ac_receiving_iron_folic_acid] *= params['treatment_effect_iron_folic_acid_anaemia']
 
@@ -144,7 +135,7 @@ def maternal_anaemia(self, df, rng=None, **externals):
     if 'Hiv' in self.module.sim.modules:
         result[df.hv_inf & (df.hv_art != 'not')] *= params['rr_anaemia_maternal_malaria']
 
-    return result
+    return pd.Series(result, index=df.index)
 
 
 def gest_diab(self, df, rng=None, **externals):
@@ -153,11 +144,11 @@ def gest_diab(self, df, rng=None, **externals):
     of the population during set months of pregnancy. Obesity increases risk of gestational diabetes
     """
     params = self.parameters
-    result = pd.Series(data=params['prob_gest_diab_per_month'], index=df.index)
+    result = np.full(len(df), params['prob_gest_diab_per_month'], dtype=float)
 
     result[df.li_bmi > 3] *= params['rr_gest_diab_obesity']
 
-    return result
+    return pd.Series(result, index=df.index)
 
 
 def gest_htn(self, df, rng=None, **externals):
@@ -167,12 +158,12 @@ def gest_htn(self, df, rng=None, **externals):
     supplementation in pregnancy but increased in obese women
     """
     params = self.parameters
-    result = pd.Series(data=params['prob_gest_htn_per_month'], index=df.index)
+    result = np.full(len(df), params['prob_gest_htn_per_month'], dtype=float)
 
     result[df.ac_receiving_calcium_supplements] *= params['treatment_effect_gest_htn_calcium']
     result[df.li_bmi > 3] *= params['rr_gest_htn_obesity']
 
-    return result
+    return pd.Series(result, index=df.index)
 
 
 def pre_eclampsia(self, df, rng=None, **externals):
@@ -182,7 +173,7 @@ def pre_eclampsia(self, df, rng=None, **externals):
     and increased in presence of obesity, twin pregnancy, hypertension and diabetes mellitus
     """
     params = self.module.current_parameters
-    result = pd.Series(data=params['prob_pre_eclampsia_per_month'], index=df.index)
+    result = np.full(len(df), params['prob_pre_eclampsia_per_month'], dtype=float)
 
     result[df.ac_receiving_calcium_supplements] *= params['treatment_effect_calcium_pre_eclamp']
     result[df.li_bmi > 3] *= params['rr_pre_eclampsia_obesity']
@@ -193,7 +184,7 @@ def pre_eclampsia(self, df, rng=None, **externals):
         result[df.nc_hypertension] *= params['rr_pre_eclampsia_chronic_htn']
         result[df.nc_diabetes] *= params['rr_pre_eclampsia_diabetes_mellitus']
 
-    return result
+    return pd.Series(result, index=df.index)
 
 
 def placental_abruption(self, df, rng=None, **externals):
@@ -203,12 +194,12 @@ def placental_abruption(self, df, rng=None, **externals):
     via caesarean section and in women with gestational hypertension
     """
     params = self.parameters
-    result = pd.Series(data=params['prob_placental_abruption_per_month'], index=df.index)
+    result = np.full(len(df), params['prob_placental_abruption_per_month'], dtype=float)
 
     result[df.la_previous_cs_delivery > 0] *= params['rr_placental_abruption_previous_cs']
     result[df.ps_htn_disorders != 'none'] *= params['rr_placental_abruption_hypertension']
 
-    return result
+    return pd.Series(result, index=df.index)
 
 
 def antenatal_stillbirth(self, df, rng=None, **externals):
@@ -219,7 +210,7 @@ def antenatal_stillbirth(self, df, rng=None, **externals):
     syphilis, malaria, non-gestational hypertension and diabetes mellitus
     """
     params = self.module.current_parameters
-    result = pd.Series(data=params['prob_still_birth_per_month'], index=df.index)
+    result = np.full(len(df), params['prob_still_birth_per_month'], dtype=float)
 
     result[df.ac_receiving_bep_supplements] *= params['treatment_effect_still_birth_food_sups']
 
@@ -227,10 +218,9 @@ def antenatal_stillbirth(self, df, rng=None, **externals):
     result[df.ps_gestational_age_in_weeks == 42] *= params['rr_still_birth_ga_42']
     result[df.ps_gestational_age_in_weeks > 42] *= params['rr_still_birth_ga_>42']
 
-    result[df.ps_htn_disorders == 'mild_pre_eclamp'] *= params['rr_still_birth_pre_eclampsia']
-    result[df.ps_htn_disorders == 'severe_pre_eclamp'] *= params['rr_still_birth_pre_eclampsia']
-    result[df.ps_htn_disorders == 'gest_htn'] *= params['rr_still_birth_gest_htn']
-    result[df.ps_htn_disorders == 'severe_gest_htn'] *= params['rr_still_birth_gest_htn']
+    for disorder, parameter in (('mild_pre_eclamp', 'pre_eclampsia'), ('severe_pre_eclamp', 'pre_eclampsia'),
+                                ('gest_htn', 'gest_htn'), ('severe_gest_htn', 'gest_htn')):
+        result[df.ps_htn_disorders == disorder] *= params[f'rr_still_birth_{parameter}']
 
     result[df.ps_antepartum_haemorrhage != 'none'] *= params['rr_still_birth_aph']
     result[df.ps_chorioamnionitis] *= params['rr_still_birth_chorio']
@@ -246,7 +236,7 @@ def antenatal_stillbirth(self, df, rng=None, **externals):
         result[df.nc_hypertension] *= params['rr_still_birth_chronic_htn']
         result[df.nc_diabetes] *= params['rr_still_birth_diab_mellitus']
 
-    return result
+    return pd.Series(result, index=df.index)
 
 
 def early_initiation_anc4(self, df, rng=None, **externals):
@@ -258,19 +248,12 @@ def early_initiation_anc4(self, df, rng=None, **externals):
     educated, become richer, are married or were previously married
     """
     params = self.parameters
-    result = pd.Series(data=params['odds_early_init_anc4'], index=df.index)
+    result = np.full(len(df), params['odds_early_init_anc4'], dtype=float)
 
-    result[(df.age_years > 19) & (df.age_years < 25)] *= params['aor_early_anc4_20_24']
-    result[(df.age_years > 24) & (df.age_years < 30)] *= params['aor_early_anc4_25_29']
-    result[(df.age_years > 29) & (df.age_years < 35)] *= params['aor_early_anc4_30_34']
-    result[(df.age_years > 34) & (df.age_years < 40)] *= params['aor_early_anc4_35_39']
-    result[(df.age_years > 39) & (df.age_years < 45)] *= params['aor_early_anc4_40_44']
-    result[(df.age_years > 44) & (df.age_years < 50)] *= params['aor_early_anc4_45_49']
+    for age in range(20, 50, 5):
+        result[(df.age_years > age - 1) & (df.age_years < age + 5)] *= params[f'aor_early_anc4_{age}_{age + 4}']
 
-    if externals['year'] < 2015:
-        result *= params['aor_early_anc4_2010']
-    else:
-        result *= params['aor_early_anc4_2015']
+    result *= params['aor_early_anc4_2010' if externals['year'] < 2015 else 'aor_early_anc4_2015']
 
     result[(df.la_parity > 1) & (df.la_parity < 4)] *= params['aor_early_anc4_parity_2_3']
     result[(df.la_parity > 3) & (df.la_parity < 6)] *= params['aor_early_anc4_parity_4_5']
@@ -281,4 +264,4 @@ def early_initiation_anc4(self, df, rng=None, **externals):
     result[df.li_wealth == 1] *= params['aor_early_anc4_richest_wealth']
 
     result = result / (1 + result)
-    return result
+    return pd.Series(result, index=df.index)

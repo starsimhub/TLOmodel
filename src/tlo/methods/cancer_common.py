@@ -503,7 +503,7 @@ class CancerMainPollingEvent(RegularEvent, PopulationScopeEventMixin):
         # NB: people can move through more than one stage per polling period in rare cases
         # (this is due to the looping through the stages)
         for stage, lm in m.progression_lms.items():
-            gets_new_stage = lm.predict(df.loc[df.is_alive], rng,
+            gets_new_stage = lm.predict(df[lm.columns_used(df)].loc[df.is_alive], rng,
                                         had_treatment_during_this_stage=had_treatment_during_this_stage)
             idx_gets_new_stage = gets_new_stage[gets_new_stage].index
             df.loc[idx_gets_new_stage, status] = stage
@@ -514,7 +514,7 @@ class CancerMainPollingEvent(RegularEvent, PopulationScopeEventMixin):
         # Each time this event is called individuals may develop the symptoms.
         # Once a symptom is developed it never resolves naturally. It may trigger health-care-seeking behaviour.
         for symptom, lm in m.onset_lms.items():
-            onset = lm.predict(df.loc[df.is_alive], rng)
+            onset = lm.predict(df[lm.columns_used(df)].loc[df.is_alive], rng)
             self.sim.modules['SymptomManager'].change_symptom(
                 person_id=onset[onset].index.tolist(),
                 symptom_string=symptom,

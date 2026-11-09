@@ -27,6 +27,36 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+# conditions on 'age_exact_years' for the age groups <0.5, 0.5-1, 1-2, 2-3, 3-4, 4-5 years used in the linear models
+_AGE_CONDITIONS = ['<0.5'] + [f'.between({lo},{hi}, inclusive="left")' for lo, hi in
+                              [(0.5, 1), (1, 2), (2, 3), (3, 4), (4, 5)]]
+# age groups (in months) used for logging the prevalence
+_AGE_GROUPS_MO = [(0, 5), (6, 11), (12, 23), (24, 35), (36, 47), (48, 59)]
+# age groups (in whole years) used for the trackers
+_AGE_GRP_KEYS = ['0y', '1y', '2y', '3y', '4y', '5+y']
+# wasting severities (moderate, severe) and corresponding WHZ categories
+_WASTED = (('mod', '-3<=WHZ<-2'), ('sev', 'WHZ<-3'))
+# default values of properties for those alive at initiation and newborns
+_DEFAULT_PROPERTIES = {'un_ever_wasted': False, 'un_WHZ_category': 'WHZ>=-2', 'un_clinical_acute_malnutrition': 'well',
+                       'un_am_nutritional_oedema': False, 'un_am_MUAC_category': '>=125mm',
+                       'un_am_treatment_type': 'not_applicable'}
+
+
+def _set_props(df, person_id, **props):
+    """Sets the given property values (in the given order) for the person."""
+    for col, val in props.items():
+        df.at[person_id, col] = val
+
+
+def _age_predictor(values, exhaustive):
+    """Predictor on 'age_exact_years' with the values for the age groups of `_AGE_CONDITIONS` (and 0 for 5+ years if
+    `exhaustive`)."""
+    predictor = Predictor('age_exact_years', conditions_are_mutually_exclusive=True,
+                          conditions_are_exhaustive=exhaustive)
+    for condition, value in zip(_AGE_CONDITIONS, values):
+        predictor.when(condition, value)
+    return predictor.when('>=5', 0) if exhaustive else predictor
+
 
 # ---------------------------------------------------------------------------
 #   MODULE DEFINITIONS
@@ -48,14 +78,12 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
 
     # Declare Causes of Death
     CAUSES_OF_DEATH = {
-        'Severe Acute Malnutrition': Cause(gbd_causes='Protein-energy malnutrition',
-                                           label='Childhood Undernutrition')
+        'Severe Acute Malnutrition': Cause(gbd_causes='Protein-energy malnutrition', label='Childhood Undernutrition')
     }
 
     # Declare Causes of Death and Disability
     CAUSES_OF_DISABILITY = {
-        'Severe Acute Malnutrition': Cause(gbd_causes='Protein-energy malnutrition',
-                                           label='Childhood Undernutrition')
+        'Severe Acute Malnutrition': Cause(gbd_causes='Protein-energy malnutrition', label='Childhood Undernutrition')
     }
 
     PARAMETERS = {
@@ -64,11 +92,9 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
             Types.LIST, 'initial any wasting (WHZ < -2) prevalence in 2010 by age groups'),
         'prev_init_sev_by_agegp': Parameter(
             Types.LIST, 'initial severe wasting (WHZ < -3) prevalence in 2010 by age groups'),
-        'max_age_child_wasting': Parameter(
-            Types.INT, 'Max age child treated for wasting'),
+        'max_age_child_wasting': Parameter(Types.INT, 'Max age child treated for wasting'),
         # incidence
-        'wasting_incidence_polling_freq_months': Parameter(
-            Types.INT, 'Wasting incidence polling frequency in months'),
+        'wasting_incidence_polling_freq_months': Parameter(Types.INT, 'Wasting incidence polling frequency in months'),
         'min_days_to_relapse':  Parameter(
             Types.REAL, 'minimum days to relapse: the incidence of another wasting episode in the previous '
                         'month cannot occur if recovery happened fewer than this number of days before the start of '
@@ -80,27 +106,21 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
             Types.LIST, 'relative risk of monthly moderate wasting incidence rate by age group '
                         '(reference age group: <0.5 years)'),
         'rr_wasting_AGA_and_preterm': Parameter(
-            Types.REAL, 'relative risk of moderate wasting incidence if born adequate for gestational age '
-                        'and preterm'),
+            Types.REAL, 'relative risk of moderate wasting incidence if born adequate for gestational age and preterm'),
         'rr_wasting_SGA_and_term': Parameter(
-            Types.REAL, 'relative risk of moderate wasting incidence if born small for gestational age '
-                        'and term'),
+            Types.REAL, 'relative risk of moderate wasting incidence if born small for gestational age and term'),
         'rr_wasting_SGA_and_preterm': Parameter(
-            Types.REAL, 'relative risk of moderate wasting incidence if born small for gestational age '
-                        'and preterm'),
+            Types.REAL, 'relative risk of moderate wasting incidence if born small for gestational age and preterm'),
         'rr_wasting_wealth_level': Parameter(
             Types.REAL, 'relative risk of moderate wasting incidence per 1 unit decrease in wealth level'),
         # progression
         'min_days_duration_of_wasting': Parameter(
             Types.REAL, 'minimum limit for moderate and severe wasting duration episode (days)'),
-        'duration_of_untreated_mod_wasting': Parameter(
-            Types.REAL, 'duration of untreated moderate wasting (days)'),
-        'duration_of_untreated_sev_wasting': Parameter(
-            Types.REAL, 'duration of untreated severe wasting (days)'),
+        'duration_of_untreated_mod_wasting': Parameter(Types.REAL, 'duration of untreated moderate wasting (days)'),
+        'duration_of_untreated_sev_wasting': Parameter(Types.REAL, 'duration of untreated severe wasting (days)'),
         'progression_severe_wasting_monthly_by_agegp': Parameter(
             Types.LIST, 'monthly progression rate to severe wasting by age group'),
-        'prob_complications_in_SAM': Parameter(
-            Types.REAL, 'probability of medical complications in a SAM episode'),
+        'prob_complications_in_SAM': Parameter(Types.REAL, 'probability of medical complications in a SAM episode'),
         'duration_sam_to_death': Parameter(
             Types.REAL, 'duration of SAM till death if supposed to die due to untreated SAM (days)'),
         'base_death_rate_untreated_SAM': Parameter(
@@ -116,25 +136,20 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         'proportion_-3<=WHZ<-2_with_MUAC_[115-125)mm': Parameter(
             Types.REAL, 'proportion of individuals with moderate wasting who have 115 mm ≤ MUAC < 125 mm'),
         'proportion_mam_with_MUAC_[115-125)mm_and_normal_whz': Parameter(
-            Types.REAL, 'proportion of individuals with MAM who have 115 mm ≤ MUAC < 125 mm and normal/mild'
-                        ' WHZ'),
+            Types.REAL, 'proportion of individuals with MAM who have 115 mm ≤ MUAC < 125 mm and normal/mild WHZ'),
         'proportion_mam_with_MUAC_[115-125)mm_and_-3<=WHZ<-2': Parameter(
             Types.REAL, 'proportion of individuals with MAM who have both 115 mm ≤ MUAC < 125 mm and moderate'
                         ' wasting'),
         'proportion_mam_with_-3<=WHZ<-2_and_normal_MUAC': Parameter(
             Types.REAL, 'proportion of individuals with MAM who have moderate wasting and normal MUAC'),
         'MUAC_distribution_WHZ<-3': Parameter(
-            Types.LIST,
-            'mean and standard deviation of a normal distribution of MUAC measurements for WHZ < -3'),
+            Types.LIST, 'mean and standard deviation of a normal distribution of MUAC measurements for WHZ < -3'),
         'MUAC_distribution_-3<=WHZ<-2': Parameter(
-            Types.LIST,
-            'mean and standard deviation of a normal distribution of MUAC measurements for -3 <= WHZ < -2'),
+            Types.LIST, 'mean and standard deviation of a normal distribution of MUAC measurements for -3 <= WHZ < -2'),
         'MUAC_distribution_WHZ>=-2': Parameter(
-            Types.LIST,
-            'mean and standard deviation of a normal distribution of MUAC measurements for WHZ >= -2'),
+            Types.LIST, 'mean and standard deviation of a normal distribution of MUAC measurements for WHZ >= -2'),
         # nutritional oedema
-        'prevalence_nutritional_oedema': Parameter(
-            Types.REAL, 'prevalence of nutritional oedema'),
+        'prevalence_nutritional_oedema': Parameter(Types.REAL, 'prevalence of nutritional oedema'),
         'proportion_WHZ<-2_with_oedema': Parameter(
             Types.REAL, 'proportion of individuals with wasting (moderate or severe) who have oedema'),
         'proportion_oedema_with_WHZ<-2': Parameter(
@@ -159,8 +174,7 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
             Types.REAL, 'probability of recovery from uncomplicated SAM following treatment with standard'
                         'RUTF'),
         'recovery_rate_with_inpatient_care': Parameter(
-            Types.REAL, 'probability of recovery from complicated SAM following treatment via inpatient '
-                        'care'),
+            Types.REAL, 'probability of recovery from complicated SAM following treatment via inpatient care'),
         'tx_length_weeks_SuppFeedingMAM': Parameter(
             Types.REAL, 'number of weeks the patient receives treatment in the Supplementary Feeding '
                         'Programme (SFP) for MAM, including the final supply provided at discharge'),
@@ -188,14 +202,11 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         # - severe acute malnutrition (SAM): severe wasting (WHZ < -3) and/or MUAC < 115 mm and/or nutritional oedema
         # - moderate acute malnutrition (MAM): moderate wasting (-3 <= WHZ < -2) and/or 115 mm <= MUAC < 125 mm
         # - well-nourished (well): no wasting (WHZ >= -2) and MUAC >= 125 mm
-        'un_clinical_acute_malnutrition': Property(Types.CATEGORICAL, 'clinical acute malnutrition state '
-                                                                      'based on WHZ and/or MUAC and/or nutritional '
-                                                                      'oedema',
-                                                   categories=['SAM', 'MAM', 'well']),
-        'un_am_nutritional_oedema': Property(Types.BOOL, 'nutritional oedema present in acute malnutrition'
-                                                         ' episode'),
-        'un_am_MUAC_category': Property(Types.CATEGORICAL, 'MUAC measurement categories, based on WHO '
-                                                           'cut-offs',
+        'un_clinical_acute_malnutrition': Property(
+            Types.CATEGORICAL, 'clinical acute malnutrition state based on WHZ and/or MUAC and/or nutritional oedema',
+            categories=['SAM', 'MAM', 'well']),
+        'un_am_nutritional_oedema': Property(Types.BOOL, 'nutritional oedema present in acute malnutrition episode'),
+        'un_am_MUAC_category': Property(Types.CATEGORICAL, 'MUAC measurement categories, based on WHO cut-offs',
                                         categories=['<115mm', '[115-125)mm', '>=125mm']),
         'un_sam_with_complications': Property(Types.BOOL, 'medical complications in SAM episode'),
         'un_sam_death_date': Property(Types.DATE, 'if alive, scheduled death date from SAM if not recovers '
@@ -212,15 +223,12 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         # Dates on which the events should occur
         'un_recov_to_mam_date': Property(Types.DATE, 'date on which recovery from severe to moderate acute '
                                                      'malnutrition (SAM to MAM) should occur'),
-        'un_full_recov_date': Property(Types.DATE, 'date on which the full recovery for the person should '
-                                                     'occur'),
+        'un_full_recov_date': Property(Types.DATE, 'date on which the full recovery for the person should occur'),
         'un_progression_date': Property(Types.DATE, 'date on which the progression from moderate to severe '
                                                     'wasting for the person should occur'),
         # Properties to avoid double acute malnutrition assessment
-        'un_last_nonemergency_appt_date': Property(Types.DATE, 'last date of generic non-emergency first '
-                                                               'appointment'),
-        'un_last_growth_monitoring_appt_date': Property(Types.DATE, 'last date of growth-monitoring '
-                                                               'appointment'),
+        'un_last_nonemergency_appt_date': Property(Types.DATE, 'last date of generic non-emergency first appointment'),
+        'un_last_growth_monitoring_appt_date': Property(Types.DATE, 'last date of growth-monitoring appointment'),
     }
 
     def __init__(self, name=None):
@@ -233,12 +241,11 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         self.wasting_symptom = 'weight_loss'
 
         # dict to hold counters for the number of episodes by wasting-type and age-group
-        blank_inc_counter = dict(
-            zip(self.wasting_states, [list() for _ in self.wasting_states]))
         self.wasting_incident_case_tracker_blank = {
-            _agrp: copy.deepcopy(blank_inc_counter) for _agrp in ['0y', '1y', '2y', '3y', '4y', '5+y']}
+            _agrp: {state: list() for state in self.wasting_states} for _agrp in _AGE_GRP_KEYS}
         self.wasting_incident_case_tracker = copy.deepcopy(self.wasting_incident_case_tracker_blank)
 
+        # dict to hold the lengths of wasting episodes by recovery option and age-group
         self.recovery_options = ['mod_MAM_nat_full_recov',
                                  'mod_SAM_nat_recov_to_MAM',
                                  'sev_SAM_nat_recov_to_MAM',
@@ -247,18 +254,14 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
                                  'sev_SAM_tx_full_recov', 'sev_SAM_tx_recov_to_MAM',
                                  'mod_not_yet_recovered',
                                  'sev_not_yet_recovered']
-        blank_length_counter = dict(
-            zip(self.recovery_options, [list() for _ in self.recovery_options]))
         self.wasting_length_tracker_blank = {
-            _agrp: copy.deepcopy(blank_length_counter) for _agrp in ['0y', '1y', '2y', '3y', '4y', '5+y']}
+            _agrp: {opt: list() for opt in self.recovery_options} for _agrp in _AGE_GRP_KEYS}
         self.wasting_length_tracker = copy.deepcopy(self.wasting_length_tracker_blank)
 
         # define age groups
         self.age_grps = {0: '0y', 1: '1y', 2: '2y', 3: '3y', 4: '4y'}
-        self.age_gps_range_mo = []
-        for low_bound_mos, high_bound_mos in [(0, 5), (6, 11), (12, 23), (24, 35), (36, 47), (48, 59)]:  # in months
-            agegp_i = f'{low_bound_mos}_{high_bound_mos}mo'
-            self.age_gps_range_mo.append(agegp_i)
+        self.age_gps_range_mo = [f'{low_bound_mos}_{high_bound_mos}mo' for low_bound_mos, high_bound_mos in
+                                 _AGE_GROUPS_MO]  # in months
 
     def read_parameters(self, resourcefilepath: Optional[Path] = None):
         """
@@ -266,7 +269,6 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         * 2) Declares the DALY weights
         * 3) Registers the Symptom
         """
-
         # 1) Read parameters from the resource file
         self.load_parameters_from_dataframe(
             read_csv_files(resourcefilepath / 'ResourceFile_Wasting', files='parameter_values')
@@ -274,17 +276,15 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
 
         # 2) Get the DALY weights
         get_daly_weight = self.sim.modules['HealthBurden'].get_daly_weight
-
-        self.daly_wts['mod_wasting_with_oedema'] = get_daly_weight(sequlae_code=461)
-        self.daly_wts['sev_wasting_w/o_oedema'] = get_daly_weight(sequlae_code=462)
-        self.daly_wts['sev_wasting_with_oedema'] = get_daly_weight(sequlae_code=463)
+        for daly_wt_name, sequlae_code in [('mod_wasting_with_oedema', 461), ('sev_wasting_w/o_oedema', 462),
+                                           ('sev_wasting_with_oedema', 463)]:
+            self.daly_wts[daly_wt_name] = get_daly_weight(sequlae_code=sequlae_code)
 
         # 3) Register wasting symptom (weight loss) in Symptoms Manager with high odds of seeking care
-        p = self.parameters
         self.sim.modules["SymptomManager"].register_symptom(
             Symptom(
                 name=self.wasting_symptom,
-                odds_ratio_health_seeking_in_children=p['odds_ratio_health_seeking_wasting_children'],
+                odds_ratio_health_seeking_in_children=self.parameters['odds_ratio_health_seeking_wasting_children'],
             )
         )
 
@@ -314,30 +314,15 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
                  f" {p['progression_severe_wasting_by_agegp']}"
         )
 
-        # Set initial properties
-        df.loc[df.is_alive, 'un_ever_wasted'] = False
-        df.loc[df.is_alive, 'un_WHZ_category'] = 'WHZ>=-2'  # not undernourished
-        # df.loc[df.is_alive, 'un_last_wasting_date_of_onset'] = pd.NaT
-        df.loc[df.is_alive, 'un_clinical_acute_malnutrition'] = 'well'
-        df.loc[df.is_alive, 'un_am_nutritional_oedema'] = False
-        df.loc[df.is_alive, 'un_am_MUAC_category'] = '>=125mm'
-        # df.loc[df.is_alive, 'un_sam_death_date'] = pd.NaT
-        # df.loc[df.is_alive, 'un_am_recovery_date'] = pd.NaT
-        # df.loc[df.is_alive, 'un_am_discharge_date'] = pd.NaT
-        # df.loc[df.is_alive, 'un_am_tx_start_date'] = pd.NaT
-        df.loc[df.is_alive, 'un_am_treatment_type'] = 'not_applicable'
-        # df.loc[df.is_alive, 'un_recov_to_mam_date'] = pd.NaT
-        # df.loc[df.is_alive, 'un_full_recov_date'] = pd.NaT
-        # df.loc[df.is_alive, 'un_progression_date'] = pd.NaT
-        # df.loc[df.is_alive, 'un_last_nonemergency_appt_date']= pd.NaT
-        # df.loc[df.is_alive, 'un_last_growth_monitoring_appt_date']= pd.NaT
+        # Set initial properties (the date properties remain NaT)
+        for col, val in _DEFAULT_PROPERTIES.items():
+            df.loc[df.is_alive, col] = val
 
         # initialise wasting linear models.
         self.wasting_models = WastingModels(self)
 
         # Assign wasting categories in children under 5 at initiation
         under5s = df.loc[df.is_alive & (df.age_exact_years < 5)]
-        under5s_index = under5s.index
         # apply prevalence of wasting
         init_wasting_bool = self.wasting_models.init_wasting_prevalence_lm.predict(
             under5s, rng=rng, squeeze_single_row_output=False
@@ -356,27 +341,16 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
             f"Not all wasted individuals have 'un_WHZ_category' set as 'WHZ<-3' or '-3<=WHZ<-2'. " \
             f"Invalid indices: {wasted_severity[~wasted_severity.isin(['WHZ<-3', '-3<=WHZ<-2'])].index.tolist()}"
 
-        # set date of wasting onset
+        # set date of wasting onset: a random day within the duration of untreated moderate wasting for moderate
+        # wasting; a random day after the moderate wasting period, within the duration of untreated severe wasting,
+        # for severe wasting
+        mod_length = self.length_of_untreated_wasting('-3<=WHZ<-2')
+        sev_length = self.length_of_untreated_wasting('WHZ<-3')
+
         def get_onset_day(whz_category: str):
-            """
-            Returns the onset day for a wasting episode based on the WHZ category.
-
-            For moderate wasting ('-3<=WHZ<-2'), returns a random onset day within the duration of untreated moderate
-            wasting. For severe wasting ('WHZ<-3'), returns a random onset day after the moderate wasting period, within
-            the duration of untreated severe wasting.
-
-            :param whz_category:
-            """
-            if whz_category == '-3<=WHZ<-2':
-                min_days_onset = 0
-                max_days_onset = self.length_of_untreated_wasting('-3<=WHZ<-2')
-                return self.sim.date - DateOffset(days=rng.randint(min_days_onset, max_days_onset - 1))
-            elif whz_category == 'WHZ<-3':
-                min_days_onset = self.length_of_untreated_wasting('-3<=WHZ<-2')
-                max_days_onset = min_days_onset + self.length_of_untreated_wasting('WHZ<-3')
-                return self.sim.date - DateOffset(days=rng.randint(min_days_onset, max_days_onset - 1))
-            else:
-                return None
+            min_days_onset, max_days_onset = \
+                (0, mod_length) if whz_category == '-3<=WHZ<-2' else (mod_length, mod_length + sev_length)
+            return self.sim.date - DateOffset(days=rng.randint(min_days_onset, max_days_onset - 1))
 
         df.loc[wasted_index, 'un_last_wasting_date_of_onset'] = [get_onset_day(whz) for whz in wasted_severity]
         df.loc[wasted_index, 'un_ever_wasted'] = True
@@ -384,7 +358,7 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         # ----------------------------------------------------------------------------------------------------- #
         # # # #    Give MUAC category, presence of oedema, and determine acute malnutrition state         # # # #
         # # # #    and, in SAM cases, determine presence of complications and eventually schedule death   # # # #
-        self.clinical_signs_acute_malnutrition(under5s_index)
+        self.clinical_signs_acute_malnutrition(under5s.index)
 
     def initialise_simulation(self, sim):
         """
@@ -395,10 +369,9 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
 
         :param sim:
         """
-        p = self.parameters
         sim.schedule_event(Wasting_LoggingEvent(self), sim.date)
         sim.schedule_event(Wasting_IncidencePoll(self), sim.date +
-                           DateOffset(months=p['wasting_incidence_polling_freq_months']))
+                           DateOffset(months=self.parameters['wasting_incidence_polling_freq_months']))
         # Schedule growth monitoring for all children under 5
         self.schedule_growth_monitoring_on_initiation()
 
@@ -412,32 +385,18 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         :param mother_id: the mother's id of this child
         :param child_id: the id of the newborn child
         """
-        df = self.sim.population.props
-        p = self.parameters
-
-        # Set initial properties
-        df.at[child_id, 'un_ever_wasted'] = False
-        df.at[child_id, 'un_WHZ_category'] = 'WHZ>=-2'  # not undernourished
-        # df.at[child_id, 'un_last_wasting_date_of_onset'] = pd.NaT
-        df.at[child_id, 'un_clinical_acute_malnutrition'] = 'well'
-        df.at[child_id, 'un_am_nutritional_oedema'] = False
-        df.at[child_id, 'un_am_MUAC_category'] = '>=125mm'
-        # df.at[child_id, 'un_sam_death_date'] = pd.NaT
-        # df.at[child_id, 'un_am_recovery_date'] = pd.NaT
-        # df.at[child_id, 'un_am_discharge_date'] = pd.NaT
-        # df.at[child_id, 'un_am_tx_start_date'] = pd.NaT
-        df.at[child_id, 'un_am_treatment_type'] = 'not_applicable'
-        # df.at[child_id, 'un_recov_to_mam_date'] = pd.NaT
-        # df.at[child_id, 'un_full_recov_date'] = pd.NaT
-        # df.at[child_id, 'un_progression_date'] = pd.NaT
-        # df.at[child_id, 'un_last_nonemergency_appt_date']= pd.NaT
-        # df.at[child_id, 'un_last_growth_monitoring_appt_date']= pd.NaT
+        _set_props(self.sim.population.props, child_id, **_DEFAULT_PROPERTIES)
 
         # initiate growth monitoring
         self.sim.modules['HealthSystem'].schedule_hsi_event(
             hsi_event=HSI_Wasting_GrowthMonitoring(module=self, person_id=child_id),
-            priority=2, topen=self.sim.date + pd.DateOffset(days=p['growth_monitoring_first'])
+            priority=2, topen=self.sim.date + pd.DateOffset(days=self.parameters['growth_monitoring_first'])
         )
+
+    def value_by_age_category(self, param_name, age):
+        """Returns the element of the list parameter `param_name` that applies for `age` (categories: under 1 year,
+        1 to 2 years, and 2 years and older)."""
+        return self.parameters[param_name][0 if age < 1 else (1 if age < 2 else 2)]
 
     def schedule_growth_monitoring_on_initiation(self):
         """
@@ -446,24 +405,14 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         """
         df = self.sim.population.props
         p = self.parameters
-        rng = self.rng
-
-        under5_idx = df.index[df.is_alive & (df.age_exact_years < 5)]
-
-        def get_monitoring_frequency_days(age):
-            if age < 1:
-                return p["growth_monitoring_frequency_days_agecat"][0]
-            elif age < 2:
-                return p["growth_monitoring_frequency_days_agecat"][1]
-            else:
-                return p["growth_monitoring_frequency_days_agecat"][2]
 
         # schedule monitoring within age-dependent frequency
-        for person_id in under5_idx:
-            next_event_days = rng.randint(
-                0, max(0, (get_monitoring_frequency_days(df.at[person_id, "age_exact_years"]) - 2))
+        for person_id in df.index[df.is_alive & (df.age_exact_years < 5)]:
+            age = df.at[person_id, "age_exact_years"]
+            next_event_days = self.rng.randint(
+                0, max(0, (self.value_by_age_category("growth_monitoring_frequency_days_agecat", age) - 2))
             )
-            if (df.at[person_id, "age_exact_years"] + (next_event_days / 365.25)) < p['max_age_child_wasting']:
+            if (age + (next_event_days / 365.25)) < p['max_age_child_wasting']:
                 self.sim.modules["HealthSystem"].schedule_hsi_event(
                     hsi_event=HSI_Wasting_GrowthMonitoring(module=self, person_id=person_id),
                     priority=2,
@@ -482,55 +431,34 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         :param idx: Indices of individuals in the population DataFrame to assess for MUAC category.
         :param whz: WHZ category shared by the individuals ('WHZ<-3', '-3<=WHZ<-2', 'WHZ>=-2').
         """
-        df = self.sim.population.props
         p = self.parameters
-        rng = self.rng
 
-        # ----- MUAC distribution among severely wasted (WHZ < -3) ------
         if whz == 'WHZ<-3':
             # for severe wasting assumed no MUAC >= 125mm
-            prop_severe_wasting_with_muac_between_115and125mm = 1 - p['proportion_WHZ<-3_with_MUAC<115mm']
-
-            df.loc[idx, 'un_am_MUAC_category'] = df.loc[idx].apply(
-                lambda x: rng.choice(['<115mm', '[115-125)mm'],
-                                     p=[p['proportion_WHZ<-3_with_MUAC<115mm'],
-                                        prop_severe_wasting_with_muac_between_115and125mm]),
-                axis=1
-            )
-
-        # ----- MUAC distribution among moderately wasted (-3 <= WHZ < -2) ------
-        if whz == '-3<=WHZ<-2':
-            prop_moderate_wasting_with_muac_over_125mm = \
-                1 - p['proportion_-3<=WHZ<-2_with_MUAC<115mm'] - p['proportion_-3<=WHZ<-2_with_MUAC_[115-125)mm']
-
-            df.loc[idx, 'un_am_MUAC_category'] = df.loc[idx].apply(
-                lambda x: rng.choice(['<115mm', '[115-125)mm', '>=125mm'],
-                                     p=[p['proportion_-3<=WHZ<-2_with_MUAC<115mm'],
-                                        p['proportion_-3<=WHZ<-2_with_MUAC_[115-125)mm'],
-                                        prop_moderate_wasting_with_muac_over_125mm]),
-                axis=1
-            )
-
-        # ----- MUAC distribution among non-wasted WHZ >= -2 -----
-        if whz == 'WHZ>=-2':
-
+            probs = [p['proportion_WHZ<-3_with_MUAC<115mm'], 1 - p['proportion_WHZ<-3_with_MUAC<115mm']]
+        elif whz == '-3<=WHZ<-2':
+            probs = [p['proportion_-3<=WHZ<-2_with_MUAC<115mm'], p['proportion_-3<=WHZ<-2_with_MUAC_[115-125)mm'],
+                     1 - p['proportion_-3<=WHZ<-2_with_MUAC<115mm'] - p['proportion_-3<=WHZ<-2_with_MUAC_[115-125)mm']]
+        elif whz == 'WHZ>=-2':
             muac_distribution_in_well_group = norm(loc=p['MUAC_distribution_WHZ>=-2'][0],
                                                    scale=p['MUAC_distribution_WHZ>=-2'][1])
             # get probabilities of MUAC
-            prob_normal_whz_with_muac_over_115mm = muac_distribution_in_well_group.sf(11.5)
-            prob_normal_whz_with_muac_over_125mm = muac_distribution_in_well_group.sf(12.5)
+            prob_over_115mm = muac_distribution_in_well_group.sf(11.5)
+            prob_over_125mm = muac_distribution_in_well_group.sf(12.5)
+            probs = [1 - prob_over_115mm, prob_over_115mm - prob_over_125mm, prob_over_125mm]
+        else:
+            return
+        categories = ['<115mm', '[115-125)mm', '>=125mm'][:len(probs)]
 
-            prob_normal_whz_with_muac_less_than_115mm = 1 - prob_normal_whz_with_muac_over_115mm
-            prob_normal_whz_with_muac_between_115and125mm = \
-                prob_normal_whz_with_muac_over_115mm - prob_normal_whz_with_muac_over_125mm
-
-            df.loc[idx, 'un_am_MUAC_category'] = df.loc[idx].apply(
-                lambda x: rng.choice(['<115mm', '[115-125)mm', '>=125mm'],
-                                     p=[prob_normal_whz_with_muac_less_than_115mm,
-                                        prob_normal_whz_with_muac_between_115and125mm,
-                                        prob_normal_whz_with_muac_over_125mm]),
-                axis=1
-            )
+        if len(idx) == 0:
+            # (a random draw is used even if no one is assessed, as by `DataFrame.apply` used previously)
+            try:
+                self.rng.choice(categories, p=probs)
+            except Exception:
+                pass
+            return
+        self.sim.population.props.loc[idx, 'un_am_MUAC_category'] = \
+            [self.rng.choice(categories, p=probs) for _ in idx]
 
     def nutritional_oedema_present(self, idx):
         """
@@ -550,14 +478,12 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
 
         # Knowing the prevalence of nutritional oedema in under 5 population,
         # apply the probability of oedema in WHZ < -2
-        # get those children with wasting
         children_with_wasting = idx.intersection(df.index[df.un_WHZ_category != 'WHZ>=-2'])
         children_without_wasting = idx.intersection(df.index[df.un_WHZ_category == 'WHZ>=-2'])
 
         # oedema among wasted children
-        oedema_in_wasted_children = \
+        df.loc[children_with_wasting, 'un_am_nutritional_oedema'] = \
             rng.random_sample(size=len(children_with_wasting)) < p['proportion_WHZ<-2_with_oedema']
-        df.loc[children_with_wasting, 'un_am_nutritional_oedema'] = oedema_in_wasted_children
 
         # oedema among non-wasted children
         if len(children_without_wasting) == 0:
@@ -566,9 +492,8 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         # P(oedema & WHZ>=-2) / P(WHZ>=-2) = P(oedema) * [1 - P(WHZ<-2|oedema)] / P(WHZ>=-2)
         proportion_normal_whz_with_oedema = \
             p['prevalence_nutritional_oedema'] * (1 - p['proportion_oedema_with_WHZ<-2']) / p['proportion_normal_whz']
-        oedema_in_non_wasted = \
-            rng.random_sample(size=len( children_without_wasting)) < proportion_normal_whz_with_oedema
-        df.loc[children_without_wasting, 'un_am_nutritional_oedema'] = oedema_in_non_wasted
+        df.loc[children_without_wasting, 'un_am_nutritional_oedema'] = \
+            rng.random_sample(size=len(children_without_wasting)) < proportion_normal_whz_with_oedema
 
     def clinical_acute_malnutrition_state(self, person_id, pop_dataframe):
         """
@@ -601,59 +526,45 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         :param pop_dataframe: population DataFrame
         """
         df = pop_dataframe
-        p = self.parameters
         rng = self.rng
 
         whz = df.at[person_id, 'un_WHZ_category']
         muac = df.at[person_id, 'un_am_MUAC_category']
         oedema_presence = df.at[person_id, 'un_am_nutritional_oedema']
 
-        # if person well
         if (whz == 'WHZ>=-2') and (muac == '>=125mm') and (not oedema_presence):
             df.at[person_id, 'un_clinical_acute_malnutrition'] = 'well'
-        # if person not well
         else:
-            # start without treatment
-            df.at[person_id, 'un_am_treatment_type'] = 'none'
-            # reset recovery date
-            df.at[person_id, 'un_am_recovery_date'] = pd.NaT
+            # start without treatment, reset recovery date
+            _set_props(df, person_id, un_am_treatment_type='none', un_am_recovery_date=pd.NaT)
 
             # severe acute malnutrition (SAM): MUAC < 115 mm and/or WHZ < -3 and/or nutritional oedema
             if (muac == '<115mm') or (whz == 'WHZ<-3') or oedema_presence:
                 df.at[person_id, 'un_clinical_acute_malnutrition'] = 'SAM'
                 # apply symptoms to the SAM case
                 self.wasting_clinical_symptoms(person_id=person_id)
-
             # otherwise moderate acute malnutrition (MAM)
             else:
                 df.at[person_id, 'un_clinical_acute_malnutrition'] = 'MAM'
 
         if df.at[person_id, 'un_clinical_acute_malnutrition'] == 'SAM':
             # Determine if SAM episode has complications
-            if rng.random_sample() < p['prob_complications_in_SAM']:
-                df.at[person_id, 'un_sam_with_complications'] = True
-            else:
-                df.at[person_id, 'un_sam_with_complications'] = False
+            df.at[person_id, 'un_sam_with_complications'] = \
+                bool(rng.random_sample() < self.parameters['prob_complications_in_SAM'])
             # Determine whether the SAM leads to death
             death_due_to_sam_lm = self.wasting_models.death_due_to_sam_lm
-            death_due_to_sam = death_due_to_sam_lm.predict(
-                df.loc[[person_id], death_due_to_sam_lm.columns_used(df)], rng=rng
-            )
-            if death_due_to_sam:
+            if death_due_to_sam_lm.predict(df[death_due_to_sam_lm.columns_used(df)].loc[[person_id]], rng=rng):
                 outcome_date = self.date_of_death_for_untreated_sam()
                 self.sim.schedule_event(
                     event=Wasting_SevereAcuteMalnutritionDeath_Event(module=self, person_id=person_id),
                     date=outcome_date
                 )
-                df.at[person_id, 'un_sam_death_date'] = outcome_date
-                df.at[person_id, 'un_progression_date'] = pd.NaT
+                _set_props(df, person_id, un_sam_death_date=outcome_date, un_progression_date=pd.NaT)
 
         else:
             df.at[person_id, 'un_sam_with_complications'] = False
             # clear all wasting symptoms
-            self.sim.modules["SymptomManager"].clear_symptoms(
-                person_id=person_id, disease_module=self
-            )
+            self.sim.modules["SymptomManager"].clear_symptoms(person_id=person_id, disease_module=self)
 
         assert not ((df.at[person_id, 'un_clinical_acute_malnutrition'] == 'MAM')
                     and (df.at[person_id, 'un_sam_with_complications'])), f'{person_id=} has MAM with complications.'
@@ -662,19 +573,15 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         """
         Get the item_code and amount administrated for all consumables for each treatment.
         """
-
-        # ### Get item codes from item names and define number of units per case here
         get_item_code = self.sim.modules['HealthSystem'].get_item_code_from_item_name
-
-        _cons_codes = dict()
-        _cons_codes['SFP'] = {get_item_code("Corn Soya Blend (or Supercereal - CSB++)"): 3000 * 3}
-        _cons_codes['OTP'] = {get_item_code("Therapeutic spread, sachet 92g/CAR-150"): 20 * 7}
-        _cons_codes['OTP_opt'] = {get_item_code("SAM medicines"): 1}
-        _cons_codes['ITC'] = {get_item_code("F-75 therapeutic milk, 102.5 g"): 102.5 * 24,
-                              get_item_code("Therapeutic spread, sachet 92g/CAR-150"): 3 * 4}
-        _cons_codes['ITC_opt'] = {get_item_code("Therapeutic spread, sachet 92g/CAR-150"): 20 * 7,
-                                  get_item_code("SAM medicines"): 1}
-        return _cons_codes
+        rutf = get_item_code("Therapeutic spread, sachet 92g/CAR-150")
+        return {
+            'SFP': {get_item_code("Corn Soya Blend (or Supercereal - CSB++)"): 3000 * 3},
+            'OTP': {rutf: 20 * 7},
+            'OTP_opt': {get_item_code("SAM medicines"): 1},
+            'ITC': {get_item_code("F-75 therapeutic milk, 102.5 g"): 102.5 * 24, rutf: 3 * 4},
+            'ITC_opt': {rutf: 20 * 7, get_item_code("SAM medicines"): 1},
+        }
 
     def length_of_untreated_wasting(self, whz_category):
         """
@@ -686,17 +593,9 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
             wasting
         """
         p = self.parameters
-
-        if whz_category == '-3<=WHZ<-2':
-            # return the duration of moderate wasting episode
-            return int(max(p['min_days_duration_of_wasting'], p['duration_of_untreated_mod_wasting']))
-
-        elif whz_category == 'WHZ<-3':
-            # return the duration of severe wasting episode
-            return int(max(p['min_days_duration_of_wasting'], p['duration_of_untreated_sev_wasting']))
-
-        else:
-            return None
+        duration = {'-3<=WHZ<-2': 'duration_of_untreated_mod_wasting',
+                    'WHZ<-3': 'duration_of_untreated_sev_wasting'}.get(whz_category)
+        return None if duration is None else int(max(p['min_days_duration_of_wasting'], p[duration]))
 
     def date_of_death_for_untreated_sam(self):
         """
@@ -706,12 +605,10 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         :return: date of death
         """
         p = self.parameters
-
         duration_sam_to_death = int(min(p['duration_of_untreated_mod_wasting'] - 1,
                                         p['duration_of_untreated_sev_wasting'] - 1,
                                         p['duration_sam_to_death']))
-        date_of_death = self.sim.date + DateOffset(days=duration_sam_to_death)
-        return date_of_death
+        return self.sim.date + DateOffset(days=duration_sam_to_death)
 
     def clinical_signs_acute_malnutrition(self, idx):
         """
@@ -750,13 +647,11 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         :return: current daly values for everyone alive
         """
         df = self.sim.population.props
+        severe = df.is_alive & (df.un_WHZ_category == 'WHZ<-3')
 
-        total_daly_values = pd.Series(data=0.0,
-                                      index=df.index[df.is_alive])
-        total_daly_values.loc[df.is_alive & (df.un_WHZ_category == 'WHZ<-3') &
-                              df.un_am_nutritional_oedema] = self.daly_wts['sev_wasting_with_oedema']
-        total_daly_values.loc[df.is_alive & (df.un_WHZ_category == 'WHZ<-3') &
-                              (~df.un_am_nutritional_oedema)] = self.daly_wts['sev_wasting_w/o_oedema']
+        total_daly_values = pd.Series(data=0.0, index=df.index[df.is_alive])
+        total_daly_values.loc[severe & df.un_am_nutritional_oedema] = self.daly_wts['sev_wasting_with_oedema']
+        total_daly_values.loc[severe & (~df.un_am_nutritional_oedema)] = self.daly_wts['sev_wasting_w/o_oedema']
         total_daly_values.loc[df.is_alive & (df.un_WHZ_category == '-3<=WHZ<-2') &
                               df.un_am_nutritional_oedema] = self.daly_wts['mod_wasting_with_oedema']
         return total_daly_values
@@ -767,42 +662,24 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         Returns prevalence proportions for moderate and severe wasting.
         """
         df = self.sim.population.props
-        p = self.parameters
-        number_by_age_group_sex_dict = {}
         # Select (alive) children under 5
-        alive_under5 = df.loc[df.is_alive & (df.age_exact_years < p['max_age_child_wasting'])]
-        total_under5 = len(alive_under5)
+        alive_under5 = df.loc[df.is_alive & (df.age_exact_years < self.parameters['max_age_child_wasting'])]
 
-        if total_under5 == 0:
+        if len(alive_under5) == 0:
             return {'number_moderate': 0.0, 'number_severe': 0.0}
 
         # Get counts by sex and age group for each wasting category
-        mod_counts = get_counts_by_sex_and_age_group(
-            alive_under5,
-            'un_WHZ_category',
-            targets='-3<=WHZ<-2'
-        )
-        sev_counts = get_counts_by_sex_and_age_group(
-            alive_under5,
-            'un_WHZ_category',
-            targets='WHZ<-3'
-        )
+        return {'number_under_5_with_wasting_by_category': {
+            f'{sev}_wasted': get_counts_by_sex_and_age_group(alive_under5, 'un_WHZ_category', targets=whz)
+            for sev, whz in _WASTED}}
 
-        # Sum across all age groups and sexes
-        number_by_age_group_sex_dict['mod_wasted'] = mod_counts
-        number_by_age_group_sex_dict['sev_wasted'] = sev_counts
-        return {
-            'number_under_5_with_wasting_by_category': number_by_age_group_sex_dict,
-        }
     def wasting_clinical_symptoms(self, person_id) -> None:
         """
         Assigns clinical symptoms to the new acute malnutrition case
 
         :param person_id:
         """
-        df = self.sim.population.props
-
-        if df.at[person_id, 'un_clinical_acute_malnutrition'] != 'SAM':
+        if self.sim.population.props.at[person_id, 'un_clinical_acute_malnutrition'] != 'SAM':
             return
 
         # apply wasting symptoms to the new SAM case
@@ -812,6 +689,16 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
             add_or_remove="+",
             disease_module=self
         )
+
+    def treatment_hsi_for(self, clinical_am, complications):
+        """Returns the HSI class of the treatment appropriate for the diagnosed clinical acute malnutrition state and
+        presence of complications (None if well): SFP for MAM, OTP for uncomplicated SAM, ITC for complicated SAM."""
+        if clinical_am == 'MAM':
+            return HSI_Wasting_SupplementaryFeedingProgramme_MAM
+        if clinical_am == 'SAM':
+            return HSI_Wasting_InpatientTherapeuticCare_ComplicatedSAM if complications else \
+                HSI_Wasting_OutpatientTherapeuticProgramme_SAM
+        return None
 
     def do_at_generic_first_appt(
         self,
@@ -836,12 +723,9 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         :param schedule_hsi_event: scheduler for health system interaction events
         :param kwargs: additional keyword arguments
         """
-        df = self.sim.population.props
-        p = self.parameters
-
         # if person not under 5, or currently treated, or acute malnutrition already assessed,
         # it will not be assessed (again)
-        if (individual_properties['age_years'] >= p['max_age_child_wasting']) or \
+        if (individual_properties['age_years'] >= self.parameters['max_age_child_wasting']) or \
             (individual_properties['un_last_wasting_date_of_onset'] < individual_properties['un_am_tx_start_date'] <
              self.sim.date) or \
             (self.sim.date == individual_properties['un_last_nonemergency_appt_date']) or \
@@ -855,38 +739,14 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
             return
 
         # track the date of the last non-emergency appt
-        df.at[person_id, 'un_last_nonemergency_appt_date'] = self.sim.date
+        self.sim.population.props.at[person_id, 'un_last_nonemergency_appt_date'] = self.sim.date
 
-        # get the clinical states
-        clinical_am = individual_properties['un_clinical_acute_malnutrition']
-        complications = individual_properties['un_sam_with_complications']
-
-        # No treatment if well
-        if clinical_am == 'well':
-            return
-
-        # SFP if diagnosed as MAM
-        elif clinical_am == 'MAM':
-            # schedule HSI for supplementary feeding program for MAM
-            schedule_hsi_event(
-                hsi_event=HSI_Wasting_SupplementaryFeedingProgramme_MAM(module=self, person_id=person_id),
-                priority=0, topen=self.sim.date)
-
-        elif clinical_am == 'SAM':
-
-            # OTP if diagnosed as uncomplicated SAM
-            if not complications:
-                # schedule HSI for supplementary feeding program for MAM
-                schedule_hsi_event(
-                    hsi_event=HSI_Wasting_OutpatientTherapeuticProgramme_SAM(module=self, person_id=person_id),
-                    priority=0, topen=self.sim.date)
-
-            # ITC if diagnosed as complicated SAM
-            if complications:
-                # schedule HSI for supplementary feeding program for MAM
-                schedule_hsi_event(
-                    hsi_event=HSI_Wasting_InpatientTherapeuticCare_ComplicatedSAM(module=self, person_id=person_id),
-                    priority=0, topen=self.sim.date)
+        # schedule HSI for the treatment appropriate for the clinical state (no treatment if well)
+        treatment_hsi = self.treatment_hsi_for(individual_properties['un_clinical_acute_malnutrition'],
+                                               individual_properties['un_sam_with_complications'])
+        if treatment_hsi is not None:
+            schedule_hsi_event(hsi_event=treatment_hsi(module=self, person_id=person_id), priority=0,
+                               topen=self.sim.date)
 
     def do_when_am_treatment(self, person_id, treatment) -> None:
         """
@@ -906,87 +766,78 @@ class Wasting(Module, GenericFirstAppointmentsMixin):
         p = self.parameters
         rng = self.rng
 
-        # Cancel any scheduled natural outcome (natural recovery, progression, or death) with treatment,
-        # the outcome will be determined by treatment
-        df.at[person_id, 'un_recov_to_mam_date'] = pd.NaT
-        df.at[person_id, 'un_full_recov_date'] = pd.NaT
-        df.at[person_id, 'un_progression_date'] = pd.NaT
-        df.at[person_id, 'un_sam_death_date'] = pd.NaT
-        # Reset treatment discharge date
-        df.at[person_id, 'un_am_discharge_date'] = pd.NaT
+        # Cancel any scheduled natural outcome (natural recovery, progression, or death) with treatment, the outcome
+        # will be determined by treatment; reset treatment discharge date; set the date when the treatment is provided
+        _set_props(df, person_id, un_recov_to_mam_date=pd.NaT, un_full_recov_date=pd.NaT, un_progression_date=pd.NaT,
+                   un_sam_death_date=pd.NaT, un_am_discharge_date=pd.NaT, un_am_tx_start_date=self.sim.date)
 
-        # Set the date when the treatment is provided:
-        df.at[person_id, 'un_am_tx_start_date'] = self.sim.date
+        tx_length = {'SFP': 'tx_length_weeks_SuppFeedingMAM', 'OTP': 'tx_length_weeks_OutpatientSAM',
+                     'ITC': 'tx_length_weeks_InpatientSAM'}.get(treatment)
+        if tx_length is None:
+            return
+        outcome_date = self.sim.date + DateOffset(weeks=p[tx_length])
+
+        def send_for_sfp():
+            self.sim.modules['HealthSystem'].schedule_hsi_event(
+                hsi_event=HSI_Wasting_SupplementaryFeedingProgramme_MAM(module=self, person_id=person_id),
+                priority=0, topen=outcome_date)
 
         if treatment == 'SFP':
-            outcome_date = self.sim.date + DateOffset(weeks=p['tx_length_weeks_SuppFeedingMAM'])
-            # follow-up SFP in a recovered person leads to discharge through "full recovery"
-            if df.at[person_id, 'un_clinical_acute_malnutrition'] == 'well':
-                mam_full_recovery = True
-            # otherwise, it is decided probabilistically whether the person fully recovers or remains MAM
-            else:
-                mam_full_recovery = self.wasting_models.acute_malnutrition_recovery_mam_lm.predict(
-                    df.loc[[person_id]], rng
-                )
+            # follow-up SFP in a recovered person leads to discharge through "full recovery", otherwise, it is decided
+            # probabilistically whether the person fully recovers or remains MAM
+            full_recovery = (df.at[person_id, 'un_clinical_acute_malnutrition'] == 'well') or \
+                self.wasting_models.acute_malnutrition_recovery_mam_lm.predict(df.loc[[person_id]], rng)
+        else:
+            full_recovery = self.wasting_models.acute_malnutrition_recovery_sam_lm.predict(df.loc[[person_id]], rng)
 
-            if mam_full_recovery:
-                # set discharge date and schedule full recovery for that day
-                df.at[person_id, 'un_am_discharge_date'] = outcome_date
-                self.sim.schedule_event(
-                    event=Wasting_FullRecovery_Event(module=self, person_id=person_id),
-                    date=outcome_date
-                )
-                df.at[person_id, "un_full_recov_date"] = outcome_date
-            else:
-                # remained MAM, send for another SFP
-                self.sim.modules['HealthSystem'].schedule_hsi_event(
-                    hsi_event=HSI_Wasting_SupplementaryFeedingProgramme_MAM(module=self, person_id=person_id),
-                    priority=0, topen=outcome_date)
-                return
-
-        elif treatment in ['OTP', 'ITC']:
-            if treatment == 'OTP':
-                outcome_date = (self.sim.date + DateOffset(weeks=p['tx_length_weeks_OutpatientSAM']))
-            else:
-                outcome_date = (self.sim.date + DateOffset(weeks=p['tx_length_weeks_InpatientSAM']))
-
-            sam_full_recovery = self.wasting_models.acute_malnutrition_recovery_sam_lm.predict(
-                df.loc[[person_id]], rng
-            )
-            if sam_full_recovery:
-                # set discharge date and schedule full recovery for that day
-                df.at[person_id, 'un_am_discharge_date'] = outcome_date
-                self.sim.schedule_event(
-                    event=Wasting_FullRecovery_Event(module=self, person_id=person_id),
-                    date=outcome_date
-                )
-                df.at[person_id, "un_full_recov_date"] = outcome_date
+        if full_recovery:
+            # set discharge date and schedule full recovery for that day
+            df.at[person_id, 'un_am_discharge_date'] = outcome_date
+            self.sim.schedule_event(event=Wasting_FullRecovery_Event(module=self, person_id=person_id),
+                                    date=outcome_date)
+            df.at[person_id, "un_full_recov_date"] = outcome_date
+            if treatment != 'SFP':
                 # send for follow-up treatment for MAM
-                self.sim.modules['HealthSystem'].schedule_hsi_event(
-                    hsi_event=HSI_Wasting_SupplementaryFeedingProgramme_MAM(module=self, person_id=person_id),
-                    priority=0, topen=outcome_date
-                )
+                send_for_sfp()
+        elif treatment == 'SFP':
+            # remained MAM, send for another SFP
+            send_for_sfp()
+        elif rng.choice(['recovery_to_mam', 'death'],
+                        p=[1 - p['prob_death_after_SAMcare'], p['prob_death_after_SAMcare']]) == 'death':
+            self.sim.schedule_event(
+                event=Wasting_SevereAcuteMalnutritionDeath_Event(module=self, person_id=person_id), date=outcome_date
+            )
+            df.at[person_id, 'un_sam_death_date'] = outcome_date
+        else:  # schedule recovery to MAM and send for follow-up SFP
+            df.at[person_id, 'un_am_discharge_date'] = outcome_date
+            self.sim.schedule_event(event=Wasting_RecoveryToMAM_Event(module=self, person_id=person_id),
+                                    date=outcome_date)
+            df.at[person_id, "un_recov_to_mam_date"] = outcome_date
+            send_for_sfp()
 
+    def track_wasting_length(self, person_id, recov_how, recov_opt):
+        """Checks the length of the person's wasting episode at recovery against the minimal expected length (which
+        depends on whether recovering naturally or due to treatment), and adds it to the length tracker."""
+        df = self.sim.population.props
+        p = self.parameters
+        whz = df.at[person_id, 'un_WHZ_category']
+        if recov_how == 'tx':
+            if df.at[person_id, 'un_clinical_acute_malnutrition'] == 'MAM':
+                min_length = p['tx_length_weeks_SuppFeedingMAM'] * 7
+            elif df.at[person_id, 'un_sam_with_complications']:
+                min_length = p['tx_length_weeks_InpatientSAM'] * 7
             else:
-                outcome = rng.choice(['recovery_to_mam', 'death'],
-                                     p=[
-                                         1-self.parameters['prob_death_after_SAMcare'],
-                                         self.parameters['prob_death_after_SAMcare']
-                                     ])
-                if outcome == 'death':
-                    self.sim.schedule_event(
-                        event=Wasting_SevereAcuteMalnutritionDeath_Event(module=self, person_id=person_id),
-                        date=outcome_date
-                    )
-                    df.at[person_id, 'un_sam_death_date'] = outcome_date
-                else:  # schedule recovery to MAM and send for follow-up SFP
-                    df.at[person_id, 'un_am_discharge_date'] = outcome_date
-                    self.sim.schedule_event(event=Wasting_RecoveryToMAM_Event(module=self, person_id=person_id),
-                                            date=outcome_date)
-                    df.at[person_id, "un_recov_to_mam_date"] = outcome_date
-                    self.sim.modules['HealthSystem'].schedule_hsi_event(
-                        hsi_event=HSI_Wasting_SupplementaryFeedingProgramme_MAM(module=self, person_id=person_id),
-                        priority=0, topen=outcome_date)
+                min_length = p['tx_length_weeks_OutpatientSAM'] * 7
+        elif whz == '-3<=WHZ<-2':
+            min_length = p['duration_of_untreated_mod_wasting']
+        else:
+            min_length = p['duration_of_untreated_mod_wasting'] + p['duration_of_untreated_sev_wasting'] - 1
+        wasted_days = (self.sim.date - df.at[person_id, 'un_last_wasting_date_of_onset']).days
+        assert wasted_days >= min_length - 1, \
+            f" The {person_id=} is {wasted_days=} < minimal expected length= {min_length - 1} days when {recov_opt=}."
+        self.wasting_length_tracker[self.age_grps.get(df.at[person_id, 'age_years'], '5+y')][recov_opt].append(
+            wasted_days)
+
 
 class Wasting_IncidencePoll(RegularEvent, PopulationScopeEventMixin):
     """
@@ -1001,8 +852,7 @@ class Wasting_IncidencePoll(RegularEvent, PopulationScopeEventMixin):
         """schedule to run every month
         :param module: the module that created this event
         """
-        p = module.parameters
-        super().__init__(module, frequency=DateOffset(months=p['wasting_incidence_polling_freq_months']))
+        super().__init__(module, frequency=DateOffset(months=module.parameters['wasting_incidence_polling_freq_months']))
         assert isinstance(module, Wasting)
 
     def apply(self, population):
@@ -1028,8 +878,7 @@ class Wasting_IncidencePoll(RegularEvent, PopulationScopeEventMixin):
 
         incidence_of_wasting_bool = \
             self.module.wasting_models.wasting_incidence_lm.predict(not_am_or_treated_or_recently_recovered, rng=rng)
-        mod_wasting_new_cases = not_am_or_treated_or_recently_recovered.loc[incidence_of_wasting_bool]
-        mod_wasting_new_cases_idx = mod_wasting_new_cases.index
+        mod_wasting_new_cases_idx = not_am_or_treated_or_recently_recovered.loc[incidence_of_wasting_bool].index
         # update the properties for new cases of wasted children
         df.loc[mod_wasting_new_cases_idx, 'un_ever_wasted'] = True
         df.loc[mod_wasting_new_cases_idx, 'un_last_wasting_date_of_onset'] = (
@@ -1038,17 +887,15 @@ class Wasting_IncidencePoll(RegularEvent, PopulationScopeEventMixin):
         )
         # initiate moderate wasting
         df.loc[mod_wasting_new_cases_idx, 'un_WHZ_category'] = '-3<=WHZ<-2'
-        # -------------------------------------------------------------------------------------------
         # Add these incident cases to the tracker
         for person_id in mod_wasting_new_cases_idx:
-            age_group = Wasting_IncidencePoll.AGE_GROUPS.get(df.loc[person_id].age_years, '5+y')
+            age_group = Wasting_IncidencePoll.AGE_GROUPS.get(df.at[person_id, 'age_years'], '5+y')
             self.module.wasting_incident_case_tracker[age_group]['-3<=WHZ<-2'].append(self.sim.date)
         # Update properties related to clinical acute malnutrition
         # (MUAC, oedema, clinical state of acute malnutrition and if SAM complications and death;
         # clear symptoms if not SAM)
         self.module.clinical_signs_acute_malnutrition(mod_wasting_new_cases_idx)
-        # -------------------------------------------------------------------------------------------
-        duration_of_untreated_mod_wasting = self.module.length_of_untreated_wasting('-3<=WHZ<-2')
+        duration_of_untreated_mod_wasting = DateOffset(days=self.module.length_of_untreated_wasting('-3<=WHZ<-2'))
 
         # # # PROGRESSION TO SEVERE WASTING # # # # # # # # # # # # # # # # # #
         # Determine those that will progress to severe wasting (WHZ < -3) and schedule progression event ---------
@@ -1058,28 +905,24 @@ class Wasting_IncidencePoll(RegularEvent, PopulationScopeEventMixin):
 
         for person_id in mod_wasting_new_cases_idx[progression_severe_wasting_bool]:
             # schedule severe wasting WHZ < -3 onset after duration of untreated moderate wasting
-            outcome_date = \
-                df.at[person_id, 'un_last_wasting_date_of_onset'] + DateOffset(days=duration_of_untreated_mod_wasting)
+            outcome_date = df.at[person_id, 'un_last_wasting_date_of_onset'] + duration_of_untreated_mod_wasting
             self.sim.schedule_event(
                 event=Wasting_ProgressionToSevere_Event(module=self.module, person_id=person_id), date=outcome_date
             )
             df.at[person_id, "un_progression_date"] = outcome_date
 
         # # # MODERATE WASTING NATURAL RECOVERY # # # # # # # # # # # # # #
-        # Schedule recovery for those not progressing to severe wasting ---------
+        # Schedule recovery for those not progressing to severe wasting: full recovery if MAM, recovery to MAM if SAM,
+        # after duration of moderate wasting
         for person_id in mod_wasting_new_cases_idx[~progression_severe_wasting_bool]:
-            outcome_date = \
-                df.at[person_id, 'un_last_wasting_date_of_onset'] + DateOffset(days=duration_of_untreated_mod_wasting)
+            outcome_date = df.at[person_id, 'un_last_wasting_date_of_onset'] + duration_of_untreated_mod_wasting
             if df.at[person_id, 'un_clinical_acute_malnutrition'] == 'MAM':
-                # schedule full recovery after duration of moderate wasting
-                self.sim.schedule_event(event=Wasting_FullRecovery_Event(
-                    module=self.module, person_id=person_id), date=outcome_date)
-                df.at[person_id, "un_full_recov_date"] = outcome_date
-            else: # == SAM
-                # schedule recovery to MAM after duration of moderate wasting
-                self.sim.schedule_event(event=Wasting_RecoveryToMAM_Event(
-                    module=self.module, person_id=person_id), date=outcome_date)
-                df.at[person_id, "un_recov_to_mam_date"] = outcome_date
+                event, date_property = Wasting_FullRecovery_Event, "un_full_recov_date"
+            else:
+                event, date_property = Wasting_RecoveryToMAM_Event, "un_recov_to_mam_date"
+            self.sim.schedule_event(event=event(module=self.module, person_id=person_id), date=outcome_date)
+            df.at[person_id, date_property] = outcome_date
+
 
 class Wasting_ProgressionToSevere_Event(Event, IndividualScopeEventMixin):
     """
@@ -1094,14 +937,12 @@ class Wasting_ProgressionToSevere_Event(Event, IndividualScopeEventMixin):
 
     def apply(self, person_id):
         df = self.sim.population.props  # shortcut to the dataframe
-        p = self.module.parameters
 
         # if the person is already dead, or not under 5, or not moderately wasted, or is currently treated,
-        # or progression should not occur today;
-        # the progression will NOT happen
+        # or progression should not occur today; the progression will NOT happen
         if (
             (not df.at[person_id, 'is_alive']) or
-            (df.at[person_id, 'age_exact_years'] >= p['max_age_child_wasting']) or
+            (df.at[person_id, 'age_exact_years'] >= self.module.parameters['max_age_child_wasting']) or
             (df.at[person_id, 'un_WHZ_category'] != '-3<=WHZ<-2') or
             (df.at[person_id, 'un_last_wasting_date_of_onset'] < df.at[person_id, 'un_am_tx_start_date'] <
                 self.sim.date) or
@@ -1109,31 +950,25 @@ class Wasting_ProgressionToSevere_Event(Event, IndividualScopeEventMixin):
         ):
             return
 
-        # Reset the progression date
-        df.at[person_id, "un_progression_date"] = pd.NaT
-
         # # # INCIDENCE OF SEVERE WASTING # # # # # # # # # # # # # # # # # # # # #
-        # Continue with progression to severe if not treated/recovered
-        # update properties
-        # - WHZ
-        df.at[person_id, 'un_WHZ_category'] = 'WHZ<-3'
+        # Reset the progression date and continue with progression to severe if not treated/recovered
+        _set_props(df, person_id, un_progression_date=pd.NaT, un_WHZ_category='WHZ<-3')
         # - MUAC, oedema, clinical state of acute malnutrition, complications, death
         self.module.clinical_signs_acute_malnutrition(person_id)
 
-        # -------------------------------------------------------------------------------------------
         # Add this severe wasting incident case to the tracker
-        age_group = Wasting_IncidencePoll.AGE_GROUPS.get(df.loc[person_id].age_years, '5+y')
+        age_group = Wasting_IncidencePoll.AGE_GROUPS.get(df.at[person_id, 'age_years'], '5+y')
         self.module.wasting_incident_case_tracker[age_group]['WHZ<-3'].append(self.sim.date)
 
         if pd.isnull(df.at[person_id, 'un_sam_death_date']):
             # # # SEVERE WASTING NATURAL RECOVERY # # # # # # # # # # # # # # # #
             # Schedule recovery tom MAM from SAM for those not dying due to SAM
-            duration_of_untreated_sev_wasting = self.module.length_of_untreated_wasting('WHZ<-3')
-            outcome_date = self.sim.date + DateOffset(days=duration_of_untreated_sev_wasting)
+            outcome_date = self.sim.date + DateOffset(days=self.module.length_of_untreated_wasting('WHZ<-3'))
             self.sim.schedule_event(event=Wasting_RecoveryToMAM_Event(
                 module=self.module, person_id=person_id), date=outcome_date)
             df.at[person_id, "un_recov_to_mam_date"] = outcome_date
         # else: death due to SAM scheduled earlier, i.e. natural progression
+
 
 class Wasting_SevereAcuteMalnutritionDeath_Event(Event, IndividualScopeEventMixin):
     """
@@ -1151,7 +986,9 @@ class Wasting_SevereAcuteMalnutritionDeath_Event(Event, IndividualScopeEventMixi
         if not df.at[person_id, 'is_alive']:
             return
 
-        # # Check if this person should still die from SAM and that it should happen now not in the future:
+        # Check if this person should still die from SAM and that it should happen now not in the future (death does
+        # not occur if the person has already recovered and has not become wasted again, or a discharge date is set
+        # (indicating recovery due to treatment), or the death event was canceled or rescheduled due to treatment)
         if (
             pd.isnull(df.at[person_id, 'un_am_recovery_date']) and
             not (df.at[person_id, 'un_am_discharge_date'] > df.at[person_id, 'un_am_tx_start_date']) and
@@ -1167,10 +1004,7 @@ class Wasting_SevereAcuteMalnutritionDeath_Event(Event, IndividualScopeEventMixi
                 individual_id=person_id,
                 cause='Severe Acute Malnutrition',
                 originating_module=self.module)
-        # else:
-            # Death does not occur because the person has already recovered and has not become wasted again,
-            # or a discharge date is set (indicating recovery due to treatment),
-            # or the death event was canceled or rescheduled due to treatment.
+
 
 class Wasting_FullRecovery_Event(Event, IndividualScopeEventMixin):
     """
@@ -1184,80 +1018,38 @@ class Wasting_FullRecovery_Event(Event, IndividualScopeEventMixin):
 
     def apply(self, person_id):
         df = self.sim.population.props  # shortcut to the dataframe
-        p = self.module.parameters
+        recov_how = 'nat' if pd.isnull(df.at[person_id, 'un_am_tx_start_date']) else 'tx'
 
-        if pd.isnull(df.at[person_id, 'un_am_tx_start_date']):
-            recov_how = 'nat'
-        else:
-            recov_how = 'tx'
-
-        # if the person is already dead, or full recovery should not occur today;
-        # the recovery will NOT happen
-        if (
-            (not df.at[person_id, 'is_alive']) or
-            (df.at[person_id, "un_full_recov_date"] != self.sim.date)
-        ):
+        # if the person is already dead, or full recovery should not occur today; the recovery will NOT happen
+        if (not df.at[person_id, 'is_alive']) or (df.at[person_id, "un_full_recov_date"] != self.sim.date):
             return
 
-        # if not well (i.e. occurs as result of OTP/ITC, not a follow-up SFP)
-        if df.at[person_id, 'un_WHZ_category'] != 'WHZ>=-2':
-            if df.at[person_id, 'un_WHZ_category'] == '-3<=WHZ<-2':
-                recov_opt = f"mod_{df.at[person_id, 'un_clinical_acute_malnutrition']}_{recov_how}_full_recov"
-            else: # df.at[person_id, 'un_WHZ_category'] == 'WHZ<-3':
-                recov_opt = f"sev_{df.at[person_id, 'un_clinical_acute_malnutrition']}_{recov_how}_full_recov"
-            age_group = self.module.age_grps.get(df.loc[person_id].age_years, '5+y')
-            wasted_days = (self.sim.date - df.at[person_id, 'un_last_wasting_date_of_onset']).days
+        # if not well (i.e. occurs as result of OTP/ITC, not a follow-up SFP), track the length of wasting
+        whz = df.at[person_id, 'un_WHZ_category']
+        if whz != 'WHZ>=-2':
+            self.module.track_wasting_length(
+                person_id, recov_how, f"{'mod' if whz == '-3<=WHZ<-2' else 'sev'}_"
+                                      f"{df.at[person_id, 'un_clinical_acute_malnutrition']}_{recov_how}_full_recov")
 
-            def get_min_length(in_recov_how, in_person_id, in_whz):
-                if in_whz == '-3<=WHZ<-2':
-                    min_length_nat = p['duration_of_untreated_mod_wasting']
-                else:  # in_whz == 'WHZ<=-3'
-                    min_length_nat = p['duration_of_untreated_mod_wasting'] + p['duration_of_untreated_sev_wasting'] - 1
-
-                # MAM
-                if df.at[in_person_id, 'un_clinical_acute_malnutrition'] == 'MAM':
-                    min_length_tx =  p['tx_length_weeks_SuppFeedingMAM'] * 7
-                # SAM with complications
-                elif df.at[in_person_id, 'un_sam_with_complications']:
-                    min_length_tx = p['tx_length_weeks_InpatientSAM'] * 7
-                # SAM without complications
-                else:
-                    min_length_tx = p['tx_length_weeks_OutpatientSAM'] * 7
-
-                if in_recov_how == 'tx':
-                    min_length = min_length_tx
-                else:  # in_recov_how == 'nat'
-                    min_length = min_length_nat
-                return min_length - 1
-
-            whz = df.at[person_id, 'un_WHZ_category']
-            assert wasted_days >= get_min_length(recov_how, person_id, whz),\
-                (f" The {person_id=} is {wasted_days=} < minimal expected length= "
-                 f"{get_min_length(recov_how, person_id, whz)} days "
-                 f"when {recov_opt=}.")
-            self.module.wasting_length_tracker[age_group][recov_opt].append(wasted_days)
-
-        df.at[person_id, 'un_am_recovery_date'] = self.sim.date
-        df.at[person_id, 'un_WHZ_category'] = 'WHZ>=-2'  # normal WHZ
-        df.at[person_id, 'un_clinical_acute_malnutrition'] = 'well' # well-nourished
-        df.at[person_id, 'un_am_nutritional_oedema'] = False # no oedema
-        df.at[person_id, 'un_am_MUAC_category'] = '>=125mm' # normal MUAC
-        df.at[person_id, 'un_sam_with_complications'] = False
-        df.at[person_id, "un_full_recov_date"] = pd.NaT
-        df.at[person_id, 'un_sam_death_date'] = pd.NaT
-        df.at[person_id, 'un_am_tx_start_date'] = pd.NaT
-        df.at[person_id, 'un_am_treatment_type'] = 'not_applicable'
+        # normal WHZ, well-nourished, no oedema, normal MUAC
+        _set_props(df, person_id, un_am_recovery_date=self.sim.date, un_WHZ_category='WHZ>=-2',
+                   un_clinical_acute_malnutrition='well', un_am_nutritional_oedema=False,
+                   un_am_MUAC_category='>=125mm', un_sam_with_complications=False, un_full_recov_date=pd.NaT,
+                   un_sam_death_date=pd.NaT, un_am_tx_start_date=pd.NaT, un_am_treatment_type='not_applicable')
 
         # this will clear all wasting symptoms
-        self.sim.modules["SymptomManager"].clear_symptoms(
-            person_id=person_id, disease_module=self.module
-        )
+        self.sim.modules["SymptomManager"].clear_symptoms(person_id=person_id, disease_module=self.module)
+
 
 class Wasting_RecoveryToMAM_Event(Event, IndividualScopeEventMixin):
     """
     This event updates the clinical signs of acute malnutrition and removes SAM symptoms for those cases that improved
     from SAM to MAM.
     """
+    # WHZ category and MUAC category by the classification of MAM by anthropometric indices
+    MAM_CLASSIFICATIONS = {'mam_by_muac_only': ('WHZ>=-2', '[115-125)mm'),
+                           'mam_by_muac_and_whz': ('-3<=WHZ<-2', '[115-125)mm'),
+                           'mam_by_whz_only': ('-3<=WHZ<-2', '>=125mm')}
 
     def __init__(self, module, person_id):
         super().__init__(module, person_id=person_id)
@@ -1267,15 +1059,7 @@ class Wasting_RecoveryToMAM_Event(Event, IndividualScopeEventMixin):
         df = self.sim.population.props  # shortcut to the dataframe
         rng = self.module.rng
         p = self.module.parameters
-
-        if pd.isnull(df.at[person_id, 'un_am_tx_start_date']):
-            recov_how = 'nat'
-        else:
-            recov_how = 'tx'
-
-        # if died or recovered in between, should not update to MAM
-        if (not df.at[person_id, 'is_alive']) or (df.at[person_id, 'un_clinical_acute_malnutrition'] != 'SAM'):
-            return
+        recov_how = 'nat' if pd.isnull(df.at[person_id, 'un_am_tx_start_date']) else 'tx'
 
         # if the person is already dead, or recovered, or recovery to MAM should not occur today;
         # the recovery will NOT happen
@@ -1300,60 +1084,22 @@ class Wasting_RecoveryToMAM_Event(Event, IndividualScopeEventMixin):
                                             p=[p['proportion_mam_with_MUAC_[115-125)mm_and_normal_whz'],
                                                p['proportion_mam_with_MUAC_[115-125)mm_and_-3<=WHZ<-2'],
                                                p['proportion_mam_with_-3<=WHZ<-2_and_normal_MUAC']])
-
             if mam_classification == 'mam_by_muac_only':
-                if whz == '-3<=WHZ<-2':
-                    recov_opt = f"mod_SAM_{recov_how}_recov_to_MAM"
-                else: # whz == 'WHZ<-3':
-                    recov_opt = f"sev_SAM_{recov_how}_recov_to_MAM"
-                age_group = self.module.age_grps.get(df.loc[person_id].age_years, '5+y')
-                wasted_days = (self.sim.date - df.at[person_id, 'un_last_wasting_date_of_onset']).days
+                self.module.track_wasting_length(
+                    person_id, recov_how, f"{'mod' if whz == '-3<=WHZ<-2' else 'sev'}_SAM_{recov_how}_recov_to_MAM")
+            new_whz, new_muac = self.MAM_CLASSIFICATIONS[mam_classification]
+            _set_props(df, person_id, un_WHZ_category=new_whz, un_am_MUAC_category=new_muac)
 
-                def get_min_length(in_recov_how, in_person_id, in_whz):
-                    if in_recov_how == 'tx':
-                        if df.at[in_person_id, 'un_sam_with_complications']:
-                            return (p['tx_length_weeks_InpatientSAM'] * 7) - 1
-                        else:  # SAM without complications
-                            return (p['tx_length_weeks_OutpatientSAM'] * 7) - 1
-                    else: # in_recov_how == 'nat'
-                        if in_whz == '-3<=WHZ<-2':
-                            return p['duration_of_untreated_mod_wasting'] - 1
-                        else:  # in_whz == 'WHZ<=-3'
-                            return p['duration_of_untreated_mod_wasting'] + p['duration_of_untreated_sev_wasting'] - 2
-
-                assert wasted_days >= get_min_length(recov_how, person_id, whz), \
-                    (f" The {person_id=} is wasted {wasted_days=} < minimal expected length= "
-                     f"{get_min_length(recov_how, person_id, whz)} days when {recov_opt=}.")
-                self.module.wasting_length_tracker[age_group][recov_opt].append(wasted_days)
-
-                df.at[person_id, 'un_WHZ_category'] = 'WHZ>=-2'
-                df.at[person_id, 'un_am_MUAC_category'] = '[115-125)mm'
-
-            if mam_classification == 'mam_by_muac_and_whz':
-                df.at[person_id, 'un_WHZ_category'] = '-3<=WHZ<-2'
-                df.at[person_id, 'un_am_MUAC_category'] = '[115-125)mm'
-
-            if mam_classification == 'mam_by_whz_only':
-                df.at[person_id, 'un_WHZ_category'] = '-3<=WHZ<-2'
-                df.at[person_id, 'un_am_MUAC_category'] = '>=125mm'
-
-        # Update all other properties equally
-        df.at[person_id, 'un_clinical_acute_malnutrition'] = 'MAM'
-        df.at[person_id, 'un_am_nutritional_oedema'] = False
-        df.at[person_id, 'un_sam_with_complications'] = False
-        df.at[person_id, "un_recov_to_mam_date"] = pd.NaT
-        df.at[person_id, 'un_sam_death_date'] = pd.NaT # death is cancelled if was scheduled
-        # Start without treatment, treatment will be applied with HSI if care sought
-        df.at[person_id, 'un_am_tx_start_date'] = pd.NaT
-        df.at[person_id, 'un_am_treatment_type'] = 'none'
+        # Update all other properties equally; death is cancelled if was scheduled; start without treatment, treatment
+        # will be applied with HSI if care sought
+        _set_props(df, person_id, un_clinical_acute_malnutrition='MAM', un_am_nutritional_oedema=False,
+                   un_sam_with_complications=False, un_recov_to_mam_date=pd.NaT, un_sam_death_date=pd.NaT,
+                   un_am_tx_start_date=pd.NaT, un_am_treatment_type='none')
 
         # this will clear all wasting symptoms (applicable for SAM, not MAM)
-        self.sim.modules["SymptomManager"].clear_symptoms(
-            person_id=person_id, disease_module=self.module
-        )
+        self.sim.modules["SymptomManager"].clear_symptoms(person_id=person_id, disease_module=self.module)
 
-        duration_of_untreated_mod_wasting = self.module.length_of_untreated_wasting('-3<=WHZ<-2')
-        outcome_date = self.sim.date + DateOffset(days=duration_of_untreated_mod_wasting)
+        outcome_date = self.sim.date + DateOffset(days=self.module.length_of_untreated_wasting('-3<=WHZ<-2'))
         progression_severe_wasting_bool = self.module.wasting_models.severe_wasting_progression_lm.predict(
             df.loc[[person_id]], rng=rng
         )
@@ -1365,6 +1111,7 @@ class Wasting_RecoveryToMAM_Event(Event, IndividualScopeEventMixin):
         else:
             self.sim.schedule_event(Wasting_FullRecovery_Event(self.module, person_id), outcome_date)
             df.at[person_id, "un_full_recov_date"] = outcome_date
+
 
 class HSI_Wasting_GrowthMonitoring(HSI_Event, IndividualScopeEventMixin):
     """ Attendance is determined for the HSI. If the child attends, measurements with available equipment are performed
@@ -1381,15 +1128,8 @@ class HSI_Wasting_GrowthMonitoring(HSI_Event, IndividualScopeEventMixin):
         self.ACCEPTED_FACILITY_LEVEL = '1a'
 
         person_age = self.sim.population.props.at[self.target, 'age_exact_years']
-
-        p = self.module.parameters
-        if person_age < 1:
-            prob = p["growth_monitoring_attendance_prob_agecat"][0]
-        elif person_age < 2:
-            prob = p["growth_monitoring_attendance_prob_agecat"][1]
-        else:
-            prob = p["growth_monitoring_attendance_prob_agecat"][2]
-        self.attendance = self.module.rng.random_sample() < prob
+        self.attendance = self.module.rng.random_sample() < \
+            self.module.value_by_age_category("growth_monitoring_attendance_prob_agecat", person_age)
         self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'Under5OPD': 1})
 
     def apply(self, person_id, squeeze_factor):
@@ -1407,37 +1147,22 @@ class HSI_Wasting_GrowthMonitoring(HSI_Event, IndividualScopeEventMixin):
         #  a child 2-5 old, if they were sent for treatment via growth monitoring, they will be on tx for adequate nmb
         #  of weeks, but next monitoring will be done in ~5 months after the treatment. - Or we could schedule for the
         #  treated children a monitoring sooner after the treatment.
-        # no
         # if person already dead or not under 5, the growth monitoring is no performed
         if (not df.at[person_id, 'is_alive']) or (df.at[person_id, 'age_exact_years'] >= p['max_age_child_wasting']):
-            # or
-            # df.at[person_id, 'un_am_treatment_type'].isin(['standard_RUTF', 'soy_RUSF', 'CSB++', 'inpatient_care']):
             return self.make_appt_footprint({})
 
-        def schedule_next_monitoring():
-            def get_monitoring_frequency_days(age):
-                # TODO: in future maybe 0-1 to be dealt with within epi module
-                if age < 1:
-                    return p['growth_monitoring_frequency_days_agecat'][0]
-                elif age < 2:
-                    return p['growth_monitoring_frequency_days_agecat'][1]
-                else:
-                    return p['growth_monitoring_frequency_days_agecat'][2]
-
-            person_monitoring_frequency = get_monitoring_frequency_days(df.at[person_id, 'age_exact_years'])
-            if ((df.at[person_id, 'age_exact_years'] + (person_monitoring_frequency / 365.25)) <
-                p['max_age_child_wasting']):
-                # schedule next growth monitoring
-                self.sim.modules['HealthSystem'].schedule_hsi_event(
-                    hsi_event=HSI_Wasting_GrowthMonitoring(module=self.module, person_id=person_id),
-                    topen=self.sim.date + pd.DateOffset(days=person_monitoring_frequency),
-                    tclose=None,
-                    priority=2
-                )
-            # else: no more growth monitoring scheduled as the age will be above 5 at the time
-
         # TODO: as stated above, for now we schedule next monitoring for all children, even those sent for treatment
-        schedule_next_monitoring()
+        # (in future maybe 0-1 to be dealt with within epi module); no more growth monitoring scheduled if the age will
+        # be above 5 at the time
+        person_monitoring_frequency = self.module.value_by_age_category('growth_monitoring_frequency_days_agecat',
+                                                                        df.at[person_id, 'age_exact_years'])
+        if (df.at[person_id, 'age_exact_years'] + (person_monitoring_frequency / 365.25)) < p['max_age_child_wasting']:
+            self.sim.modules['HealthSystem'].schedule_hsi_event(
+                hsi_event=HSI_Wasting_GrowthMonitoring(module=self.module, person_id=person_id),
+                topen=self.sim.date + pd.DateOffset(days=person_monitoring_frequency),
+                tclose=None,
+                priority=2
+            )
 
         # the person may not attend the appt
         if not self.attendance:
@@ -1451,21 +1176,9 @@ class HSI_Wasting_GrowthMonitoring(HSI_Event, IndividualScopeEventMixin):
             (self.sim.date == df.at[person_id, 'un_last_nonemergency_appt_date']):
             return
 
-        # Acute malnutrition assessment
-        # ###
-        # track the date of the last growth-monitoring appt
+        # Acute malnutrition assessment: track the date of the last growth-monitoring appt, add required equipment
         df.at[person_id, 'un_last_growth_monitoring_appt_date'] = self.sim.date
-
-        # Add required equipment
         self.add_equipment({"Height Pole (Stadiometer)", "Weighing scale", "MUAC tape", "Development milestone charts"})
-
-        def schedule_tx_by_diagnosis(hsi_event):
-            self.sim.modules['HealthSystem'].schedule_hsi_event(
-                hsi_event=hsi_event(module=self.module, person_id=person_id),
-                priority=0, topen=self.sim.date
-            )
-
-        complications = df.at[person_id, 'un_sam_with_complications']
 
         # DIAGNOSIS
         # in future this is the place where misdiagnosing due to equipment unavailability will be happening (but should
@@ -1473,161 +1186,93 @@ class HSI_Wasting_GrowthMonitoring(HSI_Event, IndividualScopeEventMixin):
         # available, hence they will need to be adjusted, see issue #1612
         # oedema is assumed to be quite obvious if present
         # in addition, based on performed measurements (depending on what equipment is available)
-
-        # for now, perfect diagnosing is assumed
-        diagnosis = df.at[person_id, 'un_clinical_acute_malnutrition']
-
-        # No treatment if diagnosed as well
-        if diagnosis == 'well':
-            return
-        # SFP if diagnosed as MAM
-        elif diagnosis == 'MAM':
-             schedule_tx_by_diagnosis(HSI_Wasting_SupplementaryFeedingProgramme_MAM)
-        elif (diagnosis == 'SAM') and (not complications):
-            # OTP if diagnosed as uncomplicated SAM
-            schedule_tx_by_diagnosis(HSI_Wasting_OutpatientTherapeuticProgramme_SAM)
-        else:  # (diagnosis == 'SAM') and complications:
-            # ITC if diagnosed as complicated SAM
-            schedule_tx_by_diagnosis(HSI_Wasting_InpatientTherapeuticCare_ComplicatedSAM)
+        # for now, perfect diagnosing is assumed; no treatment if diagnosed as well
+        treatment_hsi = self.module.treatment_hsi_for(df.at[person_id, 'un_clinical_acute_malnutrition'],
+                                                      df.at[person_id, 'un_sam_with_complications'])
+        if treatment_hsi is not None:
+            self.sim.modules['HealthSystem'].schedule_hsi_event(
+                hsi_event=treatment_hsi(module=self.module, person_id=person_id), priority=0, topen=self.sim.date
+            )
 
     def did_not_run(self):
-        logger.debug(key="HSI_Wasting_GrowthMonitoring",
-                     data="HSI_Wasting_GrowthMonitoring: did not run"
-                     )
+        logger.debug(key="HSI_Wasting_GrowthMonitoring", data="HSI_Wasting_GrowthMonitoring: did not run")
 
 
-class HSI_Wasting_SupplementaryFeedingProgramme_MAM(HSI_Event, IndividualScopeEventMixin):
+class HSI_Wasting_Treatment_Base(HSI_Event, IndividualScopeEventMixin):
+    """
+    Base class for the treatments of acute malnutrition (not to be instantiated itself). The subclasses define the
+    `TX_DETAILS`: (TREATMENT_ID, appointment type, facility level, treatment (key for the consumables), treatment type
+    recorded), `TX_EQUIPMENT`, and `TX_BEDDAYS`.
+    """
+    TX_DETAILS = None
+    TX_EQUIPMENT = {"Height Pole (Stadiometer)", "Weighing scale", "MUAC tape", "Development milestone charts"}
+    TX_BEDDAYS = None
+
+    def __init__(self, module, person_id):
+        if type(self) is HSI_Wasting_Treatment_Base:
+            raise NotImplementedError
+        super().__init__(module, person_id=person_id)
+
+        # Define the necessary information for an HSI
+        self.TREATMENT_ID, appt_type, facility_level, self.treatment, self.treatment_type = self.TX_DETAILS
+        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({appt_type: 1})
+        self.ACCEPTED_FACILITY_LEVEL = facility_level
+        if self.TX_BEDDAYS is not None:
+            self.BEDDAYS_FOOTPRINT = self.make_beddays_footprint(self.TX_BEDDAYS)
+
+    def apply(self, person_id, squeeze_factor):
+        assert isinstance(self.module, Wasting)
+
+        df = self.sim.population.props
+
+        # no treatment if already dead
+        if not df.at[person_id, 'is_alive']:
+            return
+
+        # Check and log availability of consumables
+        cons_codes = self.module.cons_codes
+        if self.get_consumables(item_codes=cons_codes[self.treatment],
+                                optional_item_codes=cons_codes.get(f'{self.treatment}_opt')):
+            if self.treatment == 'SFP':
+                logger.debug(key='debug', data='consumables are available')
+            # Admission for the treatment: perform measurements (height/length), weight, MUAC and log equipment
+            # required for the treatment
+            self.add_equipment(self.TX_EQUIPMENT)
+            # Record that the treatment is provided:
+            df.at[person_id, 'un_am_treatment_type'] = self.treatment_type
+            # Perform the treatment: cancel natural recovery/progression,
+            # then determine and schedule the outcome following treatment
+            self.module.do_when_am_treatment(person_id, treatment=self.treatment)
+        else:
+            logger.debug(key='debug',
+                         data=f"Consumable(s) not available, hence {self.TREATMENT_ID} cannot be provided.")
+
+    def did_not_run(self):
+        logger.debug(key='debug', data=f'{self.TREATMENT_ID}: did not run')
+
+
+class HSI_Wasting_SupplementaryFeedingProgramme_MAM(HSI_Wasting_Treatment_Base):
     """
     This is the supplementary feeding programme for MAM without complications
     """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        # Define the necessary information for an HSI
-        self.TREATMENT_ID = 'Undernutrition_Feeding_Supplementary'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Under5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        assert isinstance(self.module, Wasting)
-
-        df = self.sim.population.props
-
-        # no treatment if already dead
-        if not df.at[person_id, 'is_alive']:
-            return
-
-        # Check and log availability of consumables
-        if self.get_consumables(item_codes=self.module.cons_codes['SFP']):
-            logger.debug(key='debug', data='consumables are available')
-
-            # Admission for the treatment
-            # ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-            # Perform measurements (height/length), weight, MUAC and log equipment required for the treatment
-            self.add_equipment({"Height Pole (Stadiometer)", "Weighing scale", "MUAC tape",
-                                "Development milestone charts", "Measuring Cup", "Mixing Bowls"})
-            # Record that the treatment is provided:
-            df.at[person_id, 'un_am_treatment_type'] = 'CSB++'
-            # Perform the treatment: cancel natural recovery/progression,
-            # then determine and schedule the outcome following treatment
-            self.module.do_when_am_treatment(person_id, treatment='SFP')
-        else:
-            logger.debug(key='debug',
-                         data=f"Consumable(s) not available, hence {self.TREATMENT_ID} cannot be provided.")
-
-    def did_not_run(self):
-        logger.debug(key='debug', data=f'{self.TREATMENT_ID}: did not run')
+    TX_DETAILS = ('Undernutrition_Feeding_Supplementary', 'Under5OPD', '1a', 'SFP', 'CSB++')
+    TX_EQUIPMENT = {"Height Pole (Stadiometer)", "Weighing scale", "MUAC tape",
+                    "Development milestone charts", "Measuring Cup", "Mixing Bowls"}
 
 
-class HSI_Wasting_OutpatientTherapeuticProgramme_SAM(HSI_Event, IndividualScopeEventMixin):
+class HSI_Wasting_OutpatientTherapeuticProgramme_SAM(HSI_Wasting_Treatment_Base):
     """
     This is the outpatient management of SAM without any medical complications
     """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        # Define the necessary information for an HSI
-        self.TREATMENT_ID = 'Undernutrition_Feeding_Outpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"U5Malnutr": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        assert isinstance(self.module, Wasting)
-
-        df = self.sim.population.props
-        # p = self.module.parameters
-
-        # no treatment if already dead
-        if not df.at[person_id, 'is_alive']:
-            return
-
-        # Check and log availability of consumables
-        if self.get_consumables(
-            item_codes=self.module.cons_codes['OTP'], optional_item_codes=self.module.cons_codes['OTP_opt']
-        ):
-            # Admission for the treatment
-            # ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-            # Perform measurements (height/length), weight, MUAC
-            self.add_equipment({"Height Pole (Stadiometer)", "Weighing scale", "MUAC tape",
-                                "Development milestone charts"})
-            # Record that the treatment is provided:
-            df.at[person_id, 'un_am_treatment_type'] = 'standard_RUTF'
-            # Perform the treatment: cancel natural recovery/progression,
-            # then determine and schedule the outcome following treatment
-            self.module.do_when_am_treatment(person_id, treatment='OTP')
-        else:
-            logger.debug(key='debug',
-                         data=f"Consumable(s) not available, hence {self.TREATMENT_ID} cannot be provided.")
-
-    def did_not_run(self):
-        logger.debug(key='debug', data=f'{self.TREATMENT_ID}: did not run')
+    TX_DETAILS = ('Undernutrition_Feeding_Outpatient', 'U5Malnutr', '1a', 'OTP', 'standard_RUTF')
 
 
-class HSI_Wasting_InpatientTherapeuticCare_ComplicatedSAM(HSI_Event, IndividualScopeEventMixin):
+class HSI_Wasting_InpatientTherapeuticCare_ComplicatedSAM(HSI_Wasting_Treatment_Base):
     """
     This is the inpatient management of SAM with medical complications
     """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        # Define the necessary information for an HSI
-        self.TREATMENT_ID = 'Undernutrition_Feeding_Inpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"U5Malnutr": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '2'
-        self.BEDDAYS_FOOTPRINT = self.make_beddays_footprint({'general_bed': 7})
-
-    def apply(self, person_id, squeeze_factor):
-        assert isinstance(self.module, Wasting)
-
-        df = self.sim.population.props
-
-        # no treatment if already dead
-        if not df.at[person_id, 'is_alive']:
-            return
-
-        # Check and log availability of consumables
-        if self.get_consumables(
-            item_codes=self.module.cons_codes['ITC'], optional_item_codes=self.module.cons_codes['ITC_opt']
-        ):
-            # Admission for the treatment
-            # ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-            # Perform measurements (height/length), weight, MUAC
-            self.add_equipment({"Height Pole (Stadiometer)", "Weighing scale", "MUAC tape",
-                                "Development milestone charts"})
-            # Record that the treatment is provided:
-            df.at[person_id, 'un_am_treatment_type'] = 'inpatient_care'
-            # Perform the treatment: cancel natural recovery/progression,
-            # then determine and schedule the outcome following treatment
-            self.module.do_when_am_treatment(person_id, treatment='ITC')
-        else:
-            logger.debug(key='debug',
-                         data=f"Consumable(s) not available, hence {self.TREATMENT_ID} cannot be provided.")
-
-    def did_not_run(self):
-        logger.debug(key='debug', data=f'{self.TREATMENT_ID}: did not run')
+    TX_DETAILS = ('Undernutrition_Feeding_Inpatient', 'U5Malnutr', '2', 'ITC', 'inpatient_care')
+    TX_BEDDAYS = {'general_bed': 7}
 
 
 class WastingModels:
@@ -1637,37 +1282,15 @@ class WastingModels:
         self.module = module
         self.rng = module.rng
         self.params = module.parameters
+        params = self.params
 
         # Linear model for the probability of initial wasting (age-dependent only)
         self.init_wasting_prevalence_lm = LinearModel.multiplicative(
-            Predictor('age_exact_years',
-                      conditions_are_mutually_exclusive=True, conditions_are_exhaustive=True)
-            .when('<0.5', self.params['prev_init_any_by_agegp'][0])
-            .when('.between(0.5,1, inclusive="left")', self.params['prev_init_any_by_agegp'][1])
-            .when('.between(1,2, inclusive="left")', self.params['prev_init_any_by_agegp'][2])
-            .when('.between(2,3, inclusive="left")', self.params['prev_init_any_by_agegp'][3])
-            .when('.between(3,4, inclusive="left")', self.params['prev_init_any_by_agegp'][4])
-            .when('.between(4,5, inclusive="left")', self.params['prev_init_any_by_agegp'][5])
-            .when('>=5', 0)
-        )
+            _age_predictor(params['prev_init_any_by_agegp'], exhaustive=True))
 
-        self.init_severe_wasting_among_wasted_lm = LinearModel.multiplicative(
-            Predictor('age_exact_years',
-                      conditions_are_mutually_exclusive=True, conditions_are_exhaustive=True)
-            .when('<0.5',
-                  self.params['prev_init_sev_by_agegp'][0]/self.params['prev_init_any_by_agegp'][0])
-            .when('.between(0.5,1, inclusive="left")',
-                  self.params['prev_init_sev_by_agegp'][1]/self.params['prev_init_any_by_agegp'][1])
-            .when('.between(1,2, inclusive="left")',
-                  self.params['prev_init_sev_by_agegp'][2]/self.params['prev_init_any_by_agegp'][2])
-            .when('.between(2,3, inclusive="left")',
-                  self.params['prev_init_sev_by_agegp'][3]/self.params['prev_init_any_by_agegp'][3])
-            .when('.between(3,4, inclusive="left")',
-                  self.params['prev_init_sev_by_agegp'][4]/self.params['prev_init_any_by_agegp'][4])
-            .when('.between(4,5, inclusive="left")',
-                  self.params['prev_init_sev_by_agegp'][5]/self.params['prev_init_any_by_agegp'][5])
-            .when('>=5', 0)
-        )
+        self.init_severe_wasting_among_wasted_lm = LinearModel.multiplicative(_age_predictor(
+            [params['prev_init_sev_by_agegp'][i] / params['prev_init_any_by_agegp'][i] for i in range(6)],
+            exhaustive=True))
 
         # Get wasting incidence linear model
         self.wasting_incidence_lm = self.get_wasting_incidence()
@@ -1675,46 +1298,28 @@ class WastingModels:
         # Linear model for the probability of progression to severe wasting (age-dependent only)
         # (natural history only, no interventions)
         self.severe_wasting_progression_lm = LinearModel.multiplicative(
-            Predictor('age_exact_years',
-                      conditions_are_mutually_exclusive=True, conditions_are_exhaustive=True)
-            .when('<0.5', self.params['progression_severe_wasting_by_agegp'][0])
-            .when('.between(0.5,1, inclusive="left")', self.params['progression_severe_wasting_by_agegp'][1])
-            .when('.between(1,2, inclusive="left")', self.params['progression_severe_wasting_by_agegp'][2])
-            .when('.between(2,3, inclusive="left")', self.params['progression_severe_wasting_by_agegp'][3])
-            .when('.between(3,4, inclusive="left")', self.params['progression_severe_wasting_by_agegp'][4])
-            .when('.between(4,5, inclusive="left")', self.params['progression_severe_wasting_by_agegp'][5])
-            .when('>=5', 0)
-        )
+            _age_predictor(params['progression_severe_wasting_by_agegp'], exhaustive=True))
 
         # Linear model for the probability of death due to untreated SAM
-        self.death_due_to_sam_lm =  LinearModel(
+        self.death_due_to_sam_lm = LinearModel(
             LinearModelType.MULTIPLICATIVE,
-            self.params['base_death_rate_untreated_SAM'],
-            Predictor('age_exact_years',
-                      conditions_are_mutually_exclusive=True, conditions_are_exhaustive=False)
-            .when('<0.5', self.params['rr_death_rate_by_agegp'][0])
-            .when('.between(0.5,1, inclusive="left")', self.params['rr_death_rate_by_agegp'][1])
-            .when('.between(1,2, inclusive="left")', self.params['rr_death_rate_by_agegp'][2])
-            .when('.between(2,3, inclusive="left")', self.params['rr_death_rate_by_agegp'][3])
-            .when('.between(3,4, inclusive="left")', self.params['rr_death_rate_by_agegp'][4])
-            .when('.between(4,5, inclusive="left")', self.params['rr_death_rate_by_agegp'][5]),
+            params['base_death_rate_untreated_SAM'],
+            _age_predictor(params['rr_death_rate_by_agegp'], exhaustive=False),
             Predictor().when('un_clinical_acute_malnutrition != "SAM"', 0),
         )
 
         # Linear model to predict the probability of individual's recovery from moderate acute malnutrition w\ tx
         self.acute_malnutrition_recovery_mam_lm = LinearModel.multiplicative(
-            Predictor('un_am_treatment_type',
-                      conditions_are_mutually_exclusive=True, conditions_are_exhaustive=True)
-            .when('soy_RUSF', self.params['recovery_rate_with_soy_RUSF'])
-            .when('CSB++', self.params['recovery_rate_with_CSB++'])
+            Predictor('un_am_treatment_type', conditions_are_mutually_exclusive=True, conditions_are_exhaustive=True)
+            .when('soy_RUSF', params['recovery_rate_with_soy_RUSF'])
+            .when('CSB++', params['recovery_rate_with_CSB++'])
         )
 
         # Linear model to predict the probability of individual's recovery from severe acute malnutrition w\ tx
         self.acute_malnutrition_recovery_sam_lm = LinearModel.multiplicative(
-            Predictor('un_am_treatment_type',
-                      conditions_are_mutually_exclusive=True, conditions_are_exhaustive=True)
-            .when('standard_RUTF', self.params['recovery_rate_with_standard_RUTF'])
-            .when('inpatient_care', self.params['recovery_rate_with_inpatient_care'])
+            Predictor('un_am_treatment_type', conditions_are_mutually_exclusive=True, conditions_are_exhaustive=True)
+            .when('standard_RUTF', params['recovery_rate_with_standard_RUTF'])
+            .when('inpatient_care', params['recovery_rate_with_inpatient_care'])
         )
 
     def get_wasting_incidence(self) -> LinearModel:
@@ -1728,14 +1333,7 @@ class WastingModels:
             return LinearModel(
                 LinearModelType.MULTIPLICATIVE,
                 intercept,  # base_overall_inc_rate_wasting
-                Predictor('age_exact_years',
-                          conditions_are_mutually_exclusive=True, conditions_are_exhaustive=False)
-                .when('<0.5', self.params['rr_inc_rate_wasting_by_agegp'][0])
-                .when('.between(0.5,1, inclusive="left")', self.params['rr_inc_rate_wasting_by_agegp'][1])
-                .when('.between(1,2, inclusive="left")', self.params['rr_inc_rate_wasting_by_agegp'][2])
-                .when('.between(2,3, inclusive="left")', self.params['rr_inc_rate_wasting_by_agegp'][3])
-                .when('.between(3,4, inclusive="left")', self.params['rr_inc_rate_wasting_by_agegp'][4])
-                .when('.between(4,5, inclusive="left")', self.params['rr_inc_rate_wasting_by_agegp'][5]),
+                _age_predictor(self.params['rr_inc_rate_wasting_by_agegp'], exhaustive=False),
                 Predictor().when('(nb_size_for_gestational_age == "small_for_gestational_age") '
                                  '& (nb_late_preterm == False) & (nb_early_preterm == False)',
                                  self.params['rr_wasting_SGA_and_term']),
@@ -1757,9 +1355,8 @@ class WastingModels:
         actual_mean = unscaled_lm.predict(not_am_or_treated_ref_agegp).mean()
         scaled_intercept = target_mean * (target_mean / actual_mean) if \
             (target_mean != 0 and actual_mean != 0 and ~np.isnan(actual_mean)) else target_mean
-        scaled_wasting_incidence_lm = unscaled_wasting_incidence_lm(intercept=scaled_intercept)
+        return unscaled_wasting_incidence_lm(intercept=scaled_intercept)
 
-        return scaled_wasting_incidence_lm
 
 class Wasting_LoggingEvent(RegularEvent, PopulationScopeEventMixin):
     """
@@ -1783,6 +1380,7 @@ class Wasting_LoggingEvent(RegularEvent, PopulationScopeEventMixin):
     def apply(self, population):
         df = self.sim.population.props
         p = self.module.parameters
+        m = self.module
 
         under5s = df.loc[df.is_alive & (df.age_exact_years < 5)]
         above5s = df.loc[df.is_alive & (df.age_exact_years >= 5)]
@@ -1792,13 +1390,11 @@ class Wasting_LoggingEvent(RegularEvent, PopulationScopeEventMixin):
             # ----- INCIDENCE LOG ----------------
             # Convert the list of timestamps into a number of timestamps
             # and check that all the dates have occurred since self.date_last_run
-            inc_df = pd.DataFrame(index=self.module.wasting_incident_case_tracker.keys(),
-                                  columns=self.module.wasting_states)
-            for age_grp in self.module.wasting_incident_case_tracker.keys():
-                for state in self.module.wasting_states:
-                    inc_df.loc[age_grp, state] = len(self.module.wasting_incident_case_tracker[age_grp][state])
-                    assert all(date >= self.date_last_run for
-                               date in self.module.wasting_incident_case_tracker[age_grp][state]), \
+            inc_df = pd.DataFrame(index=m.wasting_incident_case_tracker.keys(), columns=m.wasting_states)
+            for age_grp, tracker_by_state in m.wasting_incident_case_tracker.items():
+                for state in m.wasting_states:
+                    inc_df.loc[age_grp, state] = len(tracker_by_state[state])
+                    assert all(date >= self.date_last_run for date in tracker_by_state[state]), \
                         f"Some incident cases trying to be logged on {self.sim.date=} from the day of last log "\
                         f"{self.date_last_run=} or before."
 
@@ -1807,114 +1403,55 @@ class Wasting_LoggingEvent(RegularEvent, PopulationScopeEventMixin):
                                     "wasting incidence cases are logged for the current month.")
 
             # Reset the incidence tracker and the date_last_run
-            self.module.wasting_incident_case_tracker = copy.deepcopy(self.module.wasting_incident_case_tracker_blank)
+            m.wasting_incident_case_tracker = copy.deepcopy(m.wasting_incident_case_tracker_blank)
             self.date_last_run = self.sim.date
 
             # ----- LENGTH LOG ----------------
             # Convert the list of lengths to an avg length
-            # and check that all the lengths are positive
-            length_df = pd.DataFrame(index=self.module.wasting_length_tracker.keys(),
-                                     columns=self.module.recovery_options)
-            for age_grp in self.module.wasting_length_tracker.keys():
-                for recov_opt in self.module.recovery_options:
-                    if self.module.wasting_length_tracker[age_grp][recov_opt]:
-                        length_df.loc[age_grp, recov_opt] = \
-                            (sum(self.module.wasting_length_tracker[age_grp][recov_opt]) /
-                             len(self.module.wasting_length_tracker[age_grp][recov_opt]))
-                    else:
-                        length_df.loc[age_grp, recov_opt] = 0
+            # and check that all the lengths are at least the minimal expected lengths
+            min_length_sam_tx = (min(p['tx_length_weeks_OutpatientSAM'], p['tx_length_weeks_InpatientSAM']) * 7) - 1
+            min_lengths = {
+                'mod_MAM_nat_full_recov': p['duration_of_untreated_mod_wasting'] - 1,
+                'mod_SAM_nat_recov_to_MAM': p['duration_of_untreated_mod_wasting'] - 1,
+                'sev_SAM_nat_recov_to_MAM':
+                    p['duration_of_untreated_mod_wasting'] + p['duration_of_untreated_sev_wasting'] - 2,
+                'mod_MAM_tx_full_recov': (p['tx_length_weeks_SuppFeedingMAM'] * 7) - 1,
+                'mod_SAM_tx_full_recov': min_length_sam_tx, 'mod_SAM_tx_recov_to_MAM': min_length_sam_tx,
+                'sev_SAM_tx_full_recov': min_length_sam_tx, 'sev_SAM_tx_recov_to_MAM': min_length_sam_tx,
+            }
+            length_df = pd.DataFrame(index=m.wasting_length_tracker.keys(), columns=m.recovery_options)
+            for age_grp, tracker_by_opt in m.wasting_length_tracker.items():
+                for recov_opt in m.recovery_options:
+                    lengths = tracker_by_opt[recov_opt]
+                    length_df.loc[age_grp, recov_opt] = (sum(lengths) / len(lengths)) if lengths else 0
                     assert not np.isnan(length_df.loc[age_grp, recov_opt]),\
                         f'There is an empty length for {age_grp=}, {recov_opt=}.'
-
-                    if recov_opt in ['mod_MAM_nat_full_recov', 'mod_SAM_nat_recov_to_MAM']:
-                        assert all(length >= (p['duration_of_untreated_mod_wasting'] - 1) for length in
-                               self.module.wasting_length_tracker[age_grp][recov_opt]),\
-                            f"{self.module.wasting_length_tracker[age_grp][recov_opt]=} contains length(s) < "\
-                            f"{(p['duration_of_untreated_mod_wasting'] - 1)=}; {age_grp=}, {recov_opt=}"
-                    elif recov_opt in ['sev_SAM_nat_recov_to_MAM']:
-                        assert all(length >=
-                                   (p['duration_of_untreated_mod_wasting'] + p['duration_of_untreated_sev_wasting'] - 2)
-                                   for length in self.module.wasting_length_tracker[age_grp][recov_opt]),\
-                            (f"{self.module.wasting_length_tracker[age_grp][recov_opt]=} contains length(s) < duration "
-                             "of (mod + sev wast - 2): "
-                             f"{(p['duration_of_untreated_mod_wasting'] + p['duration_of_untreated_sev_wasting'] - 2)=}"
-                             f" days; {age_grp=}, {recov_opt=}")
-                    elif recov_opt in ['mod_MAM_tx_full_recov', 'mod_SAM_tx_full_recov', 'mod_SAM_tx_recov_to_MAM',
-                                       'sev_SAM_tx_full_recov', 'sev_SAM_tx_recov_to_MAM']:
-                        if recov_opt == 'mod_MAM_tx_full_recov':
-                            min_length = (p['tx_length_weeks_SuppFeedingMAM'] * 7) - 1
-                        else:
-                            min_length = \
-                                (min(p['tx_length_weeks_OutpatientSAM'], p['tx_length_weeks_InpatientSAM']) * 7) - 1
-
-                        assert all(length >= min_length for length in
-                                   self.module.wasting_length_tracker[age_grp][recov_opt]), \
-                            f'{self.module.wasting_length_tracker[age_grp][recov_opt]=} contains length(s) < ' \
-                            f'{min_length=} days; {age_grp=}, {recov_opt=}'
-
-                    assert recov_opt in self.module.recovery_options, f'\nInvalid {recov_opt=}.'
+                    if recov_opt in min_lengths:
+                        assert all(length >= min_lengths[recov_opt] for length in lengths), \
+                            f'{lengths=} contains length(s) < {min_lengths[recov_opt]=} days; {age_grp=}, {recov_opt=}'
 
             # Reset the length tracker
-            self.module.wasting_length_tracker = copy.deepcopy(self.module.wasting_length_tracker_blank)
+            m.wasting_length_tracker = copy.deepcopy(m.wasting_length_tracker_blank)
 
+            # average lengths of the episodes of those currently wasted (not yet recovered)
             for age_ys in range(6):
-                age_grp = self.module.age_grps.get(age_ys, '5+y')
-
-                # get those children who are wasted
-                if age_ys < 5:
-                    mod_wasted_whole_ys_agegrp = under5s[(
-                        under5s.age_years.between(age_ys, age_ys + 1, inclusive='left') &
-                        (under5s.un_WHZ_category == '-3<=WHZ<-2')
-                    )]
-                    sev_wasted_whole_ys_agegrp = under5s[(
-                        under5s.age_years.between(age_ys, age_ys + 1, inclusive='left') &
-                        (under5s.un_WHZ_category == 'WHZ<-3')
-                    )]
-                else:
-                    mod_wasted_whole_ys_agegrp = above5s[(
-                        above5s.un_WHZ_category == '-3<=WHZ<-2'
-                    )]
-                    sev_wasted_whole_ys_agegrp = above5s[(
-                        above5s.un_WHZ_category == 'WHZ<-3'
-                    )]
-                mod_wasted_whole_ys_agegrp = mod_wasted_whole_ys_agegrp.copy()
-                mod_wasted_whole_ys_agegrp.loc[:, 'wasting_length'] = \
-                    (self.sim.date - mod_wasted_whole_ys_agegrp['un_last_wasting_date_of_onset']).dt.days
-                sev_wasted_whole_ys_agegrp = sev_wasted_whole_ys_agegrp.copy()
-                sev_wasted_whole_ys_agegrp.loc[:, 'wasting_length'] = \
-                    (self.sim.date - sev_wasted_whole_ys_agegrp['un_last_wasting_date_of_onset']).dt.days
-                if len(mod_wasted_whole_ys_agegrp) > 0:
-                    assert not np.isnan(mod_wasted_whole_ys_agegrp['wasting_length']).any(),\
-                        ("There is at least one NaN length.\n"
-                         f"{mod_wasted_whole_ys_agegrp['wasting_length']=} for {age_grp=}")
-                    assert all(length > 0 for length in mod_wasted_whole_ys_agegrp['wasting_length']),\
-                        ("There is at least one zero length.\n"
-                         f"{mod_wasted_whole_ys_agegrp['wasting_length']=} for {age_grp=}")
-                    length_df.loc[age_grp, 'mod_not_yet_recovered'] = (
-                        sum(mod_wasted_whole_ys_agegrp['wasting_length']) /
-                        len(mod_wasted_whole_ys_agegrp['wasting_length'])
-                    )
-                else:
-                    length_df.loc[age_grp, 'mod_not_yet_recovered'] = 0
-                assert not np.isnan(length_df.loc[age_grp, 'mod_not_yet_recovered']), \
-                    f"The avg {length_df.loc[age_grp, 'mod_not_yet_recovered']=} for {age_grp=} is empty."
-
-                if len(sev_wasted_whole_ys_agegrp) > 0:
-                    assert not np.isnan(sev_wasted_whole_ys_agegrp['wasting_length']).any(), \
-                        ("There is at least one NaN length.\n"
-                         f"{mod_wasted_whole_ys_agegrp['wasting_length']=} for {age_grp=}")
-
-                    assert all(length > 0 for length in sev_wasted_whole_ys_agegrp['wasting_length']), \
-                        ("There is at least one zero length.\n"
-                         f"{mod_wasted_whole_ys_agegrp['wasting_length']=} for {age_grp=}")
-                    length_df.loc[age_grp, 'sev_not_yet_recovered'] = (
-                        sum(sev_wasted_whole_ys_agegrp['wasting_length']) /
-                        len(sev_wasted_whole_ys_agegrp['wasting_length'])
-                    )
-                else:
-                    length_df.loc[age_grp, 'sev_not_yet_recovered'] = 0
-                assert not np.isnan(length_df.loc[age_grp, 'sev_not_yet_recovered']), \
-                    f"The avg {length_df.loc[age_grp, 'sev_not_yet_recovered']=} for {age_grp=} is empty."
+                age_grp = m.age_grps.get(age_ys, '5+y')
+                agegrp_df = under5s[under5s.age_years.between(age_ys, age_ys + 1, inclusive='left')] if age_ys < 5 \
+                    else above5s
+                for sev, whz in _WASTED:
+                    wasting_length = (self.sim.date - agegrp_df.loc[agegrp_df.un_WHZ_category == whz,
+                                                                    'un_last_wasting_date_of_onset']).dt.days
+                    if len(wasting_length) > 0:
+                        assert not np.isnan(wasting_length).any(), \
+                            f"There is at least one NaN length.\n{wasting_length=} for {age_grp=}"
+                        assert all(length > 0 for length in wasting_length), \
+                            f"There is at least one zero length.\n{wasting_length=} for {age_grp=}"
+                        length_df.loc[age_grp, f'{sev}_not_yet_recovered'] = \
+                            sum(wasting_length) / len(wasting_length)
+                    else:
+                        length_df.loc[age_grp, f'{sev}_not_yet_recovered'] = 0
+                    assert not np.isnan(length_df.loc[age_grp, f'{sev}_not_yet_recovered']), \
+                        f"The avg {length_df.loc[age_grp, f'{sev}_not_yet_recovered']=} for {age_grp=} is empty."
 
             logger.info(key='wasting_length_avg', data=length_df.to_dict())
 
@@ -1926,58 +1463,33 @@ class Wasting_LoggingEvent(RegularEvent, PopulationScopeEventMixin):
         pop_sizes_dict: Dict[str, Any] = dict()
 
         # loop through different age groups and get proportions of wasting prevalence per each age group
-        for low_bound_mos, high_bound_mos in [(0, 5), (6, 11), (12, 23), (24, 35), (36, 47), (48, 59)]:  # in months
-            low_bound_age_in_years = low_bound_mos / 12.0
-            high_bound_age_in_years = (1 + high_bound_mos) / 12.0
-            total_per_agegrp_nmb = (under5s.age_exact_years.between(low_bound_age_in_years, high_bound_age_in_years,
-                                                                    inclusive='left')).sum()
+        for low_bound_mos, high_bound_mos in _AGE_GROUPS_MO:  # in months
+            in_agegrp = under5s.age_exact_years.between(low_bound_mos / 12.0, (1 + high_bound_mos) / 12.0,
+                                                        inclusive='left')
+            total_per_agegrp_nmb = in_agegrp.sum()
             # add total pop size of the age group to the dataframe
             pop_sizes_dict[f'total__{low_bound_mos}_{high_bound_mos}mo'] = total_per_agegrp_nmb
+            # add moderate and severe wasting prevalence and pop sizes (zero if no one in the age group)
+            for sev, whz in _WASTED:
+                if total_per_agegrp_nmb > 0:
+                    wasted_agegrp_nmb = (in_agegrp & (under5s.un_WHZ_category == whz)).sum()
+                    wasting_prev_dict[f'{sev}__{low_bound_mos}_{high_bound_mos}mo'] = \
+                        wasted_agegrp_nmb / total_per_agegrp_nmb
+                else:
+                    wasted_agegrp_nmb = 0
+                    wasting_prev_dict[f'{sev}__{low_bound_mos}_{high_bound_mos}mo'] = 0
+                pop_sizes_dict[f'{sev}__{low_bound_mos}_{high_bound_mos}mo'] = wasted_agegrp_nmb
 
-            if total_per_agegrp_nmb > 0:
-                # get those children who are wasted
-                mod_wasted_agegrp_nmb = \
-                    (under5s.age_exact_years.between(low_bound_age_in_years, high_bound_age_in_years, inclusive='left')
-                     & (under5s.un_WHZ_category == '-3<=WHZ<-2')).sum()
-                sev_wasted_agegrp_nmb = \
-                    (under5s.age_exact_years.between(low_bound_age_in_years, high_bound_age_in_years, inclusive='left')
-                     & (under5s.un_WHZ_category == 'WHZ<-3')).sum()
-                # add moderate and severe wasting prevalence to the dictionary
-                wasting_prev_dict[f'mod__{low_bound_mos}_{high_bound_mos}mo'] = \
-                    mod_wasted_agegrp_nmb / total_per_agegrp_nmb
-                wasting_prev_dict[f'sev__{low_bound_mos}_{high_bound_mos}mo'] = \
-                    sev_wasted_agegrp_nmb / total_per_agegrp_nmb
-                # add pop sizes to the dataframe
-                pop_sizes_dict[f'mod__{low_bound_mos}_{high_bound_mos}mo'] = mod_wasted_agegrp_nmb
-                pop_sizes_dict[f'sev__{low_bound_mos}_{high_bound_mos}mo'] = sev_wasted_agegrp_nmb
-            else:
-                # add zero moderate and severe wasting prevalence to the dictionary
-                wasting_prev_dict[f'mod__{low_bound_mos}_{high_bound_mos}mo'] = 0
-                wasting_prev_dict[f'sev__{low_bound_mos}_{high_bound_mos}mo'] = 0
-                # add zero pop sizes to the dataframe
-                pop_sizes_dict[f'mod__{low_bound_mos}_{high_bound_mos}mo'] = 0
-                pop_sizes_dict[f'sev__{low_bound_mos}_{high_bound_mos}mo'] = 0
-
-        # log prevalence & pop size for children above 5y
+        # log prevalence & pop size for children above 5y, and all moderately/severely wasted children under 5 years
         assert (len(under5s) + len(above5s)) == len(df.loc[df.is_alive]), \
             ("The numbers of persons under and above 5 don't sum to all alive person, when logging on"
              f"{self.sim.date=}.")
-        mod_wasted_above5_nmb = (above5s.un_WHZ_category == '-3<=WHZ<-2').sum()
-        sev_wasted_above5_nmb = (above5s.un_WHZ_category == 'WHZ<-3').sum()
-        wasting_prev_dict['mod__5y+'] = mod_wasted_above5_nmb / len(above5s)
-        wasting_prev_dict['sev__5y+'] = sev_wasted_above5_nmb / len(above5s)
-        pop_sizes_dict['mod__5y+'] = mod_wasted_above5_nmb
-        pop_sizes_dict['sev__5y+'] = sev_wasted_above5_nmb
-        pop_sizes_dict['total__5y+'] = len(above5s)
-
-        # add to dictionary proportion of all moderately/severely wasted children under 5 years
-        mod_under5_nmb = (under5s.un_WHZ_category == '-3<=WHZ<-2').sum()
-        sev_under5_nmb = (under5s.un_WHZ_category == 'WHZ<-3').sum()
-        wasting_prev_dict['total_mod_under5_prop'] = mod_under5_nmb / len(under5s)
-        wasting_prev_dict['total_sev_under5_prop'] = sev_under5_nmb / len(under5s)
-        pop_sizes_dict['mod__under5'] = mod_under5_nmb
-        pop_sizes_dict['sev__under5'] = sev_under5_nmb
-        pop_sizes_dict['total__under5'] = len(under5s)
+        for group_df, prev_key, group_name in [(above5s, '{}__5y+', '5y+'), (under5s, 'total_{}_under5_prop', 'under5')]:
+            for sev, whz in _WASTED:
+                wasted_nmb = (group_df.un_WHZ_category == whz).sum()
+                wasting_prev_dict[prev_key.format(sev)] = wasted_nmb / len(group_df)
+                pop_sizes_dict[f'{sev}__{group_name}'] = wasted_nmb
+            pop_sizes_dict[f'total__{group_name}'] = len(group_df)
 
         # log wasting prevalence
         logger.info(key='wasting_prevalence_props', data=wasting_prev_dict)

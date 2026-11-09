@@ -599,7 +599,7 @@ class Demography(Module):
         # get everyone who was alive during the previous year
         one_year_ago = self.sim.date - delta
         condition = df.is_alive | (df.date_of_death > one_year_ago)
-        df_py = df.loc[condition, ['sex', 'age_exact_years', 'age_years', 'date_of_birth']]
+        df_py = df[['sex', 'age_exact_years', 'age_years', 'date_of_birth']].loc[condition]
 
         # renaming columns for clarity
         df_py = df_py.rename({'age_exact_years': 'age_exact_end', 'age_years': 'age_years_end'}, axis=1)
@@ -770,7 +770,7 @@ class OtherDeathPoll(RegularEvent, PopulationScopeEventMixin):
                 'age_years', 'sex', 'prob_of_dying_before_next_poll']].copy()
 
         # get the population
-        alive = df.loc[df.is_alive & (df.age_years < MAX_AGE), ['sex', 'age_years']].copy()
+        alive = df[['sex', 'age_years']].loc[df.is_alive & (df.age_years < MAX_AGE)].copy()
 
         # merge the population dataframe with the parameter dataframe to pick-up the death_rate for each person
         length_before_merge = len(alive)

@@ -31,7 +31,7 @@ from tlo.methods.dxmanager import DxTest
 from tlo.methods.hsi_event import HSI_Event
 from tlo.methods.hsi_generic_first_appts import GenericFirstAppointmentsMixin
 from tlo.methods.symptommanager import Symptom
-from tlo.util import random_date, read_csv_files
+from tlo.util import random_date, read_csv_files, get_person_properties
 
 if TYPE_CHECKING:
     from tlo.methods.hsi_generic_first_appts import HSIEventScheduler
@@ -44,22 +44,36 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+
+def _per_item(names, key, typ, desc, cls=Parameter):
+    """Build a dict of `cls` (Parameter or Property) objects, keyed `key.format(n)` with description
+    `desc.format(n)`, for each `n` in `names`."""
+    return {key.format(n): cls(typ, desc.format(n)) for n in names}
+
+
+_LM_DESC = 'all the parameters that specify the linear models for '
+_HSI_DESC = 'all the parameters that specify diagnostic tests and treatments for {}'
+
+# Monthly doses of medications as follows. Diabetes - 1000mg metformin daily (1000*30.5),
+# hypertension - 25mg hydrochlorothiazide daily (25*30.5), CKD 1 dialysis bag (estimate) when starting medication
+# (2 dialysis sessions per week, i.e. 8 in a month, at refill), lower back pain - 2400mg aspirin daily (2400*30.5),
+# CIHD - 75mg aspirin daily (75*30.5)
+# todo adjust the dosages for diabetes second and third dosage
+_MONTHLY_DOSE = {'diabetes': 30_500, 'hypertension': 610, 'chronic_kidney_disease': 12,
+                 'chronic_lower_back_pain': 73_200, 'chronic_ischemic_hd': 2288, 'ever_stroke': 2288,
+                 'ever_heart_attack': 2288}
+
+
 class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
     """
     CardioMetabolicDisorders module covers a subset of cardio-metabolic conditions and events. Conditions are binary
     and individuals experience a risk of acquiring or losing a condition based on annual probability and
     demographic/lifestyle risk factors.
     """
-    # Save a master list of the events that are covered in this module
-    conditions = ['diabetes',
-                  'hypertension',
-                  'chronic_kidney_disease',
-                  'chronic_lower_back_pain',
+    # Save a master list of the conditions and of the events that are covered in this module
+    conditions = ['diabetes', 'hypertension', 'chronic_kidney_disease', 'chronic_lower_back_pain',
                   'chronic_ischemic_hd']
-
-    # Save a master list of the events that are covered in this module
-    events = ['ever_stroke',
-              'ever_heart_attack']
+    events = ['ever_stroke', 'ever_heart_attack']
 
     INIT_DEPENDENCIES = {'Demography', 'Lifestyle', 'HealthSystem', 'SymptomManager'}
 
@@ -78,186 +92,110 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
 
     # Declare Causes of Death
     CAUSES_OF_DEATH = {
-        'diabetes': Cause(
-            gbd_causes='Diabetes mellitus', label='Diabetes'),
+        'diabetes': Cause(gbd_causes='Diabetes mellitus', label='Diabetes'),
         'chronic_ischemic_hd': Cause(
             gbd_causes={'Ischemic heart disease', 'Hypertensive heart disease'}, label='Heart Disease'),
         'ever_heart_attack': Cause(
             gbd_causes={'Ischemic heart disease', 'Hypertensive heart disease'}, label='Heart Disease'),
-        'ever_stroke': Cause(
-            gbd_causes='Stroke', label='Stroke'),
-        'chronic_kidney_disease': Cause(
-            gbd_causes='Chronic kidney disease', label='Kidney Disease')
+        'ever_stroke': Cause(gbd_causes='Stroke', label='Stroke'),
+        'chronic_kidney_disease': Cause(gbd_causes='Chronic kidney disease', label='Kidney Disease')
     }
 
     # Declare Causes of Disability
     CAUSES_OF_DISABILITY = {
-        'diabetes': Cause(
-            gbd_causes='Diabetes mellitus', label='Diabetes'),
+        'diabetes': Cause(gbd_causes='Diabetes mellitus', label='Diabetes'),
         'chronic_ischemic_hd': Cause(
             gbd_causes={'Ischemic heart disease', 'Hypertensive heart disease'}, label='Heart Disease'),
         'heart_attack': Cause(
             gbd_causes={'Ischemic heart disease', 'Hypertensive heart disease'}, label='Heart Disease'),
-        'stroke': Cause(
-            gbd_causes='Stroke', label='Stroke'),
-        'chronic_kidney_disease': Cause(
-            gbd_causes='Chronic kidney disease', label='Kidney Disease'),
-        'lower_back_pain': Cause(
-            gbd_causes={'Low back pain'}, label='Lower Back Pain'
-        )
+        'stroke': Cause(gbd_causes='Stroke', label='Stroke'),
+        'chronic_kidney_disease': Cause(gbd_causes='Chronic kidney disease', label='Kidney Disease'),
+        'lower_back_pain': Cause(gbd_causes={'Low back pain'}, label='Lower Back Pain')
     }
 
-    # Create separate dicts for params for conditions and events which are read in via excel documents in resources/cmd
-    onset_conditions_param_dicts = {
-        f"{p}_onset": Parameter(Types.DICT, f"all the parameters that specify the linear models for onset of {p}")
-        for p in conditions
-    }
-    removal_conditions_param_dicts = {
-        f"{p}_removal": Parameter(Types.DICT, f"all the parameters that specify the linear models for removal of {p}")
-        for p in conditions
-    }
-    hsi_conditions_param_dicts = {
-        f"{p}_hsi": Parameter(Types.DICT, f"all the parameters that specify diagnostic tests and treatments for {p}")
-        for p in conditions
-    }
-    onset_events_param_dicts = {
-        f"{p}_onset": Parameter(Types.DICT, f"all the parameters that specify the linear models for onset of {p}")
-        for p in events
-    }
-    hsi_events_param_dicts = {
-        f"{p}_hsi": Parameter(Types.DICT, f"all the parameters that specify diagnostic tests and treatments for {p}")
-        for p in events
-    }
-    death_conditions_param_dicts = {
-        f"{p}_death": Parameter(Types.DICT, f"all the parameters that specify the linear models for death from {p}")
-        for p in conditions
-    }
-    death_events_param_dicts = {
-        f"{p}_death": Parameter(Types.DICT, f"all the parameters that specify the linear models for death from {p}")
-        for p in events
-    }
-    initial_prev_param_dicts = {
-        f"{p}_initial_prev": Parameter(Types.DICT, 'initial prevalence of condition') for p in conditions
-    }
-
-
+    # Params for conditions and events (dicts read in via excel documents in resources/cmd), then scalar params
     PARAMETERS = {
-        **onset_conditions_param_dicts, **removal_conditions_param_dicts, **hsi_conditions_param_dicts,
-        **onset_events_param_dicts, **death_conditions_param_dicts, **death_events_param_dicts,
-        **hsi_events_param_dicts, **initial_prev_param_dicts,
+        **_per_item(conditions, '{}_onset', Types.DICT, _LM_DESC + 'onset of {}'),
+        **_per_item(conditions, '{}_removal', Types.DICT, _LM_DESC + 'removal of {}'),
+        **_per_item(conditions, '{}_hsi', Types.DICT, _HSI_DESC),
+        **_per_item(events, '{}_onset', Types.DICT, _LM_DESC + 'onset of {}'),
+        **_per_item(conditions, '{}_death', Types.DICT, _LM_DESC + 'death from {}'),
+        **_per_item(events, '{}_death', Types.DICT, _LM_DESC + 'death from {}'),
+        **_per_item(events, '{}_hsi', Types.DICT, _HSI_DESC),
+        **_per_item(conditions, '{}_initial_prev', Types.DICT, 'initial prevalence of condition'),
         'prob_care_provided_given_seek_emergency_care': Parameter(
             Types.REAL, "The probability that correct care is fully provided to persons that have sought emergency care"
                         " for a Cardio-metabolic disorder."),
         'prob_ckd_patient_gets_dialysis': Parameter(
             Types.REAL, "The probability that patient with ckd has disease progression ultimately needing dialysis"),
-        'interval_between_polls':
-            Parameter(Types.INT, 'months between the main polling event'),
-        'emergency_care_symptom_max_days':
-            Parameter(Types.INT, 'max days of symptoms for person to seek emergency care in days'),
-        'community_testing_schedule_buffer_days':
-            Parameter(Types.INT, 'buffer days for community testing schedule to ensure testing '
-                                 'occurs before next polling event'),
-        'community_testing_deadline_buffer_days':
-            Parameter(Types.INT, 'buffer days for community testing deadline to ensure testing '
-                                 'occurs before next polling event'),
-        'symptom_onset_buffer_days':
-            Parameter(Types.INT, 'buffer days for symptom onset to ensure it occurs '
-                                 'before next polling event'),
-        'event_buffer_days':
-            Parameter(Types.INT, 'buffer days for event to ensure it occurs '
-                                 'before next polling event'),
-        'death_outcome_delay_days':
-            Parameter(Types.INT, 'delay days for death outcome'),
-        'weight_loss_min_wait_months':
-            Parameter(Types.INT, 'minimum time for individual to loose weight in months'),
-        'weight_loss_max_wait_months':
-            Parameter(Types.INT, 'maximum time for individual to loose weight in months'),
-        'medication_refill_interval_months':
-            Parameter(Types.INT, 'interval for medication refill in months'),
-        'medication_refill_deadline_window_days':
-            Parameter(Types.INT, 'buffer window to complete medication refill in days'),
-        'retry_appointment_start_delay_days':
-            Parameter(Types.INT, 'days to wait before starting retry appointment window'),
-        'retry_appointment_deadline_days':
-            Parameter(Types.INT, 'maximum days allowed for retry appointment'),
-        'min_age_for_assessment_years':
-            Parameter(Types.INT, 'minimum age for assessment of CMD in years'),
-        'bmi_threshold_for_risk_score':
-            Parameter(Types.INT, 'BMI threshold for risk score calculation'),
-        'min_risk_factors_for_scheduled_weight_loss':
-            Parameter(Types.INT, 'minimum number of risk factors for individual '
-                                 'to be recommended weight loss'),
-        'bmi_threshold_weight_loss_advice':
-            Parameter(Types.INT, 'BMI threshold for weight loss advice'),
-        'tests_per_year':
-            Parameter(Types.INT, 'tests to be undergone per year for conditions that require investigation'),
-        'pr_bmi_reduction':
-            Parameter(Types.REAL, 'probability of an individual having a '
-                                  'reduction in BMI following weight loss treatment')
+        'interval_between_polls': Parameter(Types.INT, 'months between the main polling event'),
+        'emergency_care_symptom_max_days': Parameter(
+            Types.INT, 'max days of symptoms for person to seek emergency care in days'),
+        'community_testing_schedule_buffer_days': Parameter(
+            Types.INT, 'buffer days for community testing schedule to ensure testing occurs before next polling event'),
+        'community_testing_deadline_buffer_days': Parameter(
+            Types.INT, 'buffer days for community testing deadline to ensure testing '
+                       'occurs before next polling event'),
+        'symptom_onset_buffer_days': Parameter(
+            Types.INT, 'buffer days for symptom onset to ensure it occurs before next polling event'),
+        'event_buffer_days': Parameter(
+            Types.INT, 'buffer days for event to ensure it occurs before next polling event'),
+        'death_outcome_delay_days': Parameter(Types.INT, 'delay days for death outcome'),
+        'weight_loss_min_wait_months': Parameter(Types.INT, 'minimum time for individual to loose weight in months'),
+        'weight_loss_max_wait_months': Parameter(Types.INT, 'maximum time for individual to loose weight in months'),
+        'medication_refill_interval_months': Parameter(Types.INT, 'interval for medication refill in months'),
+        'medication_refill_deadline_window_days': Parameter(
+            Types.INT, 'buffer window to complete medication refill in days'),
+        'retry_appointment_start_delay_days': Parameter(
+            Types.INT, 'days to wait before starting retry appointment window'),
+        'retry_appointment_deadline_days': Parameter(Types.INT, 'maximum days allowed for retry appointment'),
+        'min_age_for_assessment_years': Parameter(Types.INT, 'minimum age for assessment of CMD in years'),
+        'bmi_threshold_for_risk_score': Parameter(Types.INT, 'BMI threshold for risk score calculation'),
+        'min_risk_factors_for_scheduled_weight_loss': Parameter(
+            Types.INT, 'minimum number of risk factors for individual to be recommended weight loss'),
+        'bmi_threshold_weight_loss_advice': Parameter(Types.INT, 'BMI threshold for weight loss advice'),
+        'tests_per_year': Parameter(
+            Types.INT, 'tests to be undergone per year for conditions that require investigation'),
+        'pr_bmi_reduction': Parameter(
+            Types.REAL, 'probability of an individual having a reduction in BMI following weight loss treatment')
     }
 
-    # Convert conditions and events to dicts and merge together into PROPERTIES
-    condition_list = {
-        f"nc_{p}": Property(Types.BOOL, f"Whether or not someone has {p}") for p in conditions
-    }
-    condition_diagnosis_list = {
-        f"nc_{p}_ever_diagnosed": Property(Types.BOOL, f"Whether or not someone has ever been diagnosed with {p}") for p
-        in conditions
-    }
-    condition_date_diagnosis_list = {
-        f"nc_{p}_date_diagnosis": Property(Types.DATE, f"When someone has been diagnosed with {p}") for p
-        in conditions
-    }
-    condition_date_of_last_test_list = {
-        f"nc_{p}_date_last_test": Property(Types.DATE, f"When someone has last been tested for {p}") for p
-        in conditions
-    }
-    condition_medication_list = {
-        f"nc_{p}_on_medication": Property(Types.BOOL, f"Whether or not someone is on medication for {p}") for p
-        in conditions
-    }
-    condition_medication_death_list = {
-        f"nc_{p}_medication_prevents_death": Property(Types.BOOL, f"Whether or not medication (if provided) will "
-                                                                  f"prevent death from {p}") for p in conditions
-    }
-    event_list = {
-        f"nc_{p}": Property(Types.BOOL, f"Whether or not someone has had a {p}") for p in events}
-    event_date_last_list = {
-        f"nc_{p}_date_last_event": Property(Types.DATE, f"Date of last {p}") for p in events
-    }
-    event_diagnosis_list = {
-        f"nc_{p}_ever_diagnosed": Property(Types.BOOL, f"Whether or not someone has ever been diagnosed with {p}") for p
-        in events
-    }
-    event_date_diagnosis_list = {
-        f"nc_{p}_date_diagnosis": Property(Types.DATE, f"When someone has last been diagnosed with {p}") for p
-        in events}
-    event_medication_list = {
-        f"nc_{p}_on_medication": Property(Types.BOOL, f"Whether or not someone has ever been diagnosed with {p}") for p
-        in events
-    }
-    event_scheduled_date_death_list = {
-        f"nc_{p}_scheduled_date_death": Property(Types.DATE, f"Scheduled date of death from {p}") for p
-        in events
-    }
-    event_medication_death_list = {
-        f"nc_{p}_medication_prevents_death": Property(Types.BOOL, f"Whether or not medication will prevent death from "
-                                                                  f"{p}") for p in events
+    PROPERTIES = {
+        **_per_item(conditions, 'nc_{}', Types.BOOL, 'Whether or not someone has {}', Property),
+        **_per_item(events, 'nc_{}', Types.BOOL, 'Whether or not someone has had a {}', Property),
+        **_per_item(conditions, 'nc_{}_ever_diagnosed', Types.BOOL,
+                    'Whether or not someone has ever been diagnosed with {}', Property),
+        **_per_item(conditions, 'nc_{}_date_diagnosis', Types.DATE, 'When someone has been diagnosed with {}',
+                    Property),
+        **_per_item(conditions, 'nc_{}_date_last_test', Types.DATE, 'When someone has last been tested for {}',
+                    Property),
+        **_per_item(conditions, 'nc_{}_on_medication', Types.BOOL, 'Whether or not someone is on medication for {}',
+                    Property),
+        **_per_item(conditions, 'nc_{}_medication_prevents_death', Types.BOOL,
+                    'Whether or not medication (if provided) will prevent death from {}', Property),
+        **_per_item(events, 'nc_{}_date_last_event', Types.DATE, 'Date of last {}', Property),
+        **_per_item(events, 'nc_{}_ever_diagnosed', Types.BOOL,
+                    'Whether or not someone has ever been diagnosed with {}', Property),
+        **_per_item(events, 'nc_{}_date_diagnosis', Types.DATE, 'When someone has last been diagnosed with {}',
+                    Property),
+        **_per_item(events, 'nc_{}_on_medication', Types.BOOL,
+                    'Whether or not someone has ever been diagnosed with {}', Property),
+        **_per_item(events, 'nc_{}_medication_prevents_death', Types.BOOL,
+                    'Whether or not medication will prevent death from {}', Property),
+        **_per_item(events, 'nc_{}_scheduled_date_death', Types.DATE, 'Scheduled date of death from {}', Property),
+        'nc_ever_weight_loss_treatment': Property(Types.BOOL,
+                                                  'whether or not the person has ever had weight loss treatment'),
+        'nc_weight_loss_worked': Property(Types.BOOL, 'whether or not weight loss treatment worked'),
+        'nc_risk_score': Property(Types.INT, 'score to represent number of risk conditions the person has'),
+        'nc_ckd_total_dialysis_sessions': Property(Types.INT,
+                                                   'total number of dialysis sessions the person has ever had'),
     }
 
-    PROPERTIES = {**condition_list, **event_list, **condition_diagnosis_list, **condition_date_diagnosis_list,
-                  **condition_date_of_last_test_list, **condition_medication_list, **condition_medication_death_list,
-                  **event_date_last_list, **event_diagnosis_list, **event_date_diagnosis_list, **event_medication_list,
-                  **event_medication_death_list, **event_scheduled_date_death_list,
-                  'nc_ever_weight_loss_treatment': Property(Types.BOOL,
-                                                            'whether or not the person has ever had weight loss '
-                                                            'treatment'),
-                  'nc_weight_loss_worked': Property(Types.BOOL,
-                                                    'whether or not weight loss treatment worked'),
-                  'nc_risk_score': Property(Types.INT, 'score to represent number of risk conditions the person has'),
-                  'nc_ckd_total_dialysis_sessions': Property(Types.INT,
-                                                          'total number of dialysis sessions the person has ever had'),
-                  }
+    # Default values (by suffix to `nc_<condition>`/`nc_<event>`) of the properties of conditions and events
+    _condition_defaults = {'_ever_diagnosed': False, '_date_diagnosis': pd.NaT, '_date_last_test': pd.NaT,
+                           '_on_medication': False, '_medication_prevents_death': False}
+    _event_defaults = {'': False, '_date_last_event': pd.NaT, '_ever_diagnosed': False, '_date_diagnosis': pd.NaT,
+                       '_on_medication': False, '_scheduled_date_death': pd.NaT, '_medication_prevents_death': False}
 
     def __init__(self, name=None, do_log_df: bool = False, do_condition_combos: bool = False):
 
@@ -279,9 +217,6 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
         # Dict to hold the DALY weights
         self.daly_wts = dict()
 
-        # Retrieve age range categories from Demography module
-        self.age_cats = None
-
         # Store bools for whether or not to log the df or log combinations of co-morbidities
         self.do_log_df = do_log_df
         self.do_condition_combos = do_condition_combos
@@ -289,14 +224,12 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
         # Dict to hold trackers for counting events
         self.trackers = None
 
-        # Dicts of linear models
+        # Dicts of linear models (for conditions, and for occurrence of events)
         self.lms_onset = dict()
         self.lms_removal = dict()
         self.lms_death = dict()
         self.lms_symptoms = dict()
         self.lms_testing = dict()
-
-        # Build the LinearModel for occurrence of events
         self.lms_event_onset = dict()
         self.lms_event_death = dict()
         self.lms_event_symptoms = dict()
@@ -322,19 +255,10 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
             ResourceFile_cmd_events_hsi  = HSI parameters for events
 
         """
-
         cmd_path = resourcefilepath / "cmd"
-        cond_onset = read_csv_files(cmd_path / "ResourceFile_cmd_condition_onset", files=None)
-        cond_removal = read_csv_files(cmd_path / "ResourceFile_cmd_condition_removal", files=None)
-        cond_death = read_csv_files(cmd_path / "ResourceFile_cmd_condition_death", files=None)
-        cond_prevalence = read_csv_files(cmd_path / "ResourceFile_cmd_condition_prevalence", files=None)
-        cond_symptoms = read_csv_files(cmd_path / "ResourceFile_cmd_condition_symptoms", files=None)
-        cond_hsi = read_csv_files(cmd_path / "ResourceFile_cmd_condition_hsi", files=None)
-        cond_testing = read_csv_files(cmd_path / "ResourceFile_cmd_condition_testing", files=None)
-        events_onset = read_csv_files(cmd_path / "ResourceFile_cmd_events", files=None)
-        events_death = read_csv_files(cmd_path / "ResourceFile_cmd_events_death", files=None)
-        events_symptoms = read_csv_files(cmd_path / "ResourceFile_cmd_events_symptoms", files=None)
-        events_hsi = read_csv_files(cmd_path / "ResourceFile_cmd_events_hsi", files=None)
+        files = {name: read_csv_files(cmd_path / f"ResourceFile_cmd_{name}", files=None) for name in [
+            'condition_onset', 'condition_removal', 'condition_death', 'condition_prevalence', 'condition_symptoms',
+            'condition_hsi', 'condition_testing', 'events', 'events_death', 'events_symptoms', 'events_hsi']}
 
         self.load_parameters_from_dataframe(pd.read_csv(cmd_path / "parameter_values.csv"))
 
@@ -347,20 +271,17 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
         p = self.parameters
 
         for condition in self.conditions:
-            p[f'{condition}_onset'] = get_values(cond_onset[condition], 1)
-            p[f'{condition}_removal'] = get_values(cond_removal[condition], 1)
-            p[f'{condition}_death'] = get_values(cond_death[condition], 1)
-            p[f'{condition}_initial_prev'] = get_values(cond_prevalence[condition], 0)
-            p[f'{condition}_symptoms'] = get_values(cond_symptoms[condition], 1)
-            p[f'{condition}_hsi'] = get_values(cond_hsi[condition], 1)
+            for suffix, file, nan_value in [('onset', 'onset', 1), ('removal', 'removal', 1), ('death', 'death', 1),
+                                            ('initial_prev', 'prevalence', 0), ('symptoms', 'symptoms', 1),
+                                            ('hsi', 'hsi', 1)]:
+                p[f'{condition}_{suffix}'] = get_values(files[f'condition_{file}'][condition], nan_value)
 
-        p['hypertension_testing'] = get_values(cond_testing['hypertension'], 1)
+        p['hypertension_testing'] = get_values(files['condition_testing']['hypertension'], 1)
 
         for event in self.events:
-            p[f'{event}_onset'] = get_values(events_onset[event], 1)
-            p[f'{event}_death'] = get_values(events_death[event], 1)
-            p[f'{event}_symptoms'] = get_values(events_symptoms[event], 1)
-            p[f'{event}_hsi'] = get_values(events_hsi[event], 1)
+            for suffix, file in [('onset', 'events'), ('death', 'events_death'), ('symptoms', 'events_symptoms'),
+                                 ('hsi', 'events_hsi')]:
+                p[f'{event}_{suffix}'] = get_values(files[file][event], 1)
 
         # Check that every value has been read-in successfully
         for param_name in self.PARAMETERS:
@@ -368,38 +289,21 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
 
         # -------------------------------------------- SYMPTOMS -------------------------------------------------------
         # Retrieve symptom probabilities
-        for condition in self.conditions:
-            if not self.parameters[f'{condition}_symptoms'].empty:
-                self.prob_symptoms[condition] = self.parameters[f'{condition}_symptoms']
-            else:
-                self.prob_symptoms[condition] = {}
-
-        for event in self.events:
-            if not self.parameters[f'{event}_symptoms'].empty:
-                self.prob_symptoms[event] = self.parameters[f'{event}_symptoms']
-            else:
-                self.prob_symptoms[event] = {}
+        for name in self.conditions + self.events:
+            self.prob_symptoms[name] = p[f'{name}_symptoms'] if not p[f'{name}_symptoms'].empty else {}
 
         # Register symptoms for conditions and give non-generic symptom 'average' healthcare seeking, except for
         # chronic lower back pain, which has no healthcare seeking in adults
         for symptom_name in self.symptoms:
             if symptom_name == "chronic_lower_back_pain_symptoms":
-                self.sim.modules['SymptomManager'].register_symptom(
-                    Symptom(name=symptom_name,
-                            no_healthcareseeking_in_adults=True)
-                )
+                symptom = Symptom(name=symptom_name, no_healthcareseeking_in_adults=True)
             else:
-                self.sim.modules['SymptomManager'].register_symptom(
-                    Symptom(name=symptom_name,
-                            odds_ratio_health_seeking_in_adults=1.0)
-                )
+                symptom = Symptom(name=symptom_name, odds_ratio_health_seeking_in_adults=1.0)
+            self.sim.modules['SymptomManager'].register_symptom(symptom)
         # Register symptoms from events and make them emergencies
         for event in self.events:
             self.sim.modules['SymptomManager'].register_symptom(
-                Symptom.emergency(
-                    name=f'{event}_damage', which='adults'
-                ),
-            )
+                Symptom.emergency(name=f'{event}_damage', which='adults'))
 
     def initialise_population(self, population):
         """
@@ -411,83 +315,53 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
         men = df.is_alive & (df.sex == 'M')
         women = df.is_alive & (df.sex == 'F')
 
-        def sample_eligible(_filter, _p, _condition):
-            """uses filter to get eligible population and samples individuals for condition using p"""
+        def sample_eligible(_filter, _p, values):
+            """uses filter to get eligible population and samples individuals using p; for those selected, sets the
+            columns in `values` to the corresponding value"""
             eligible = df.index[_filter]
-            init_prev = self.rng.choice([True, False], size=len(eligible), p=[_p, 1 - _p])
-            if sum(init_prev):
-                df.loc[eligible[init_prev], f'nc_{_condition}'] = True
-
-        def sample_eligible_diagnosis_medication(_filter, _p, _condition):
-            """uses filter to get eligible population and samples individuals for prior diagnosis & medication use
-             using p"""
-            eligible = df.index[_filter]
-            init_diagnosis = self.rng.choice([True, False], size=len(eligible), p=[_p, 1 - _p])
-            if sum(init_diagnosis):
-                df.loc[eligible[init_diagnosis], f'nc_{_condition}_ever_diagnosed'] = True
-                df.loc[eligible[init_diagnosis], f'nc_{_condition}_date_diagnosis'] = self.sim.date
-                df.loc[eligible[init_diagnosis], f'nc_{_condition}_date_last_test'] = self.sim.date
-                df.loc[eligible[init_diagnosis], f'nc_{_condition}_on_medication'] = True
-
-        def sample_eligible_treatment_success(_filter, _p, _condition):
-            """uses filter to get eligible population and samples individuals for prior diagnosis & medication use
-             using p"""
-            eligible = df.index[_filter]
-            init_treatment_works = self.rng.choice([True, False], size=len(eligible), p=[_p, 1 - _p])
-            if sum(init_treatment_works):
-                df.loc[eligible[init_treatment_works], f'nc_{_condition}_medication_prevents_death'] = True
+            selected = self.rng.choice([True, False], size=len(eligible), p=[_p, 1 - _p])
+            if sum(selected):
+                for col, val in values.items():
+                    df.loc[eligible[selected], col] = val
 
         for condition in self.conditions:
+            c = f'nc_{condition}'
             p = self.parameters[f'{condition}_initial_prev']
             # Men & women without condition
-            men_wo_cond = men & ~df[f'nc_{condition}']
-            women_wo_cond = women & ~df[f'nc_{condition}']
+            men_wo_cond = men & ~df[c]
+            women_wo_cond = women & ~df[c]
             for _age_range in self.age_cats:
                 # Select all eligible individuals (men & women w/o condition and in age range)
-                sample_eligible(men_wo_cond & (df.age_range == _age_range), p[f'm_{_age_range}'], condition)
-                sample_eligible(women_wo_cond & (df.age_range == _age_range), p[f'f_{_age_range}'], condition)
+                sample_eligible(men_wo_cond & (df.age_range == _age_range), p[f'm_{_age_range}'], {c: True})
+                sample_eligible(women_wo_cond & (df.age_range == _age_range), p[f'f_{_age_range}'], {c: True})
 
             # Initialise diabetes onset dates for those with prevalent diabetes
             if condition == 'diabetes':
-                has_diabetes = df.index[df.is_alive & df.nc_diabetes]
-
-                for person_id in has_diabetes:
+                for person_id in df.index[df.is_alive & df.nc_diabetes]:
                     if person_id not in self.diabetes_onset_dates:
                         self.diabetes_onset_dates[person_id] = self.sim.date
 
             # ----- Set variables to false / NaT for everyone
-            df.loc[df.is_alive, f'nc_{condition}_date_last_test'] = pd.NaT
-            df.loc[df.is_alive, f'nc_{condition}_ever_diagnosed'] = False
-            df.loc[df.is_alive, f'nc_{condition}_date_diagnosis'] = pd.NaT
-            df.loc[df.is_alive, f'nc_{condition}_on_medication'] = False
-            df.loc[df.is_alive, f'nc_{condition}_medication_prevents_death'] = False
+            for suffix, value in self._condition_defaults.items():
+                df.loc[df.is_alive, c + suffix] = value
 
             # ----- Sample among eligible population who have condition to set initial proportion diagnosed & on
             # medication
-
-            p_initial_diagnosis = self.parameters[f'{condition}_hsi']['pr_diagnosed']
-            # Population with condition
-            w_cond = df[f'nc_{condition}']
-            sample_eligible_diagnosis_medication(w_cond, p_initial_diagnosis, condition)
+            sample_eligible(df[c], self.parameters[f'{condition}_hsi']['pr_diagnosed'],
+                            {f'{c}_ever_diagnosed': True, f'{c}_date_diagnosis': self.sim.date,
+                             f'{c}_date_last_test': self.sim.date, f'{c}_on_medication': True})
 
             # For those on medication, sample to set initial proportion for whom medication prevents death
-            p_treatment_works = self.parameters[f'{condition}_hsi']['pr_treatment_works']
-            # Population already on medication
-            on_med = df[f'nc_{condition}_on_medication']
-            sample_eligible_treatment_success(on_med, p_treatment_works, condition)
+            sample_eligible(df[f'{c}_on_medication'], self.parameters[f'{condition}_hsi']['pr_treatment_works'],
+                            {f'{c}_medication_prevents_death': True})
 
             # ----- Impose the symptom on random sample of those with each condition to have:
             for symptom in self.prob_symptoms[condition].keys():
                 lm_init_symptoms = LinearModel(
                     LinearModelType.MULTIPLICATIVE,
                     self.prob_symptoms[condition].get(f'{symptom}'),
-                    Predictor(
-                        f'nc_{condition}',
-                        conditions_are_mutually_exclusive=True,
-                        conditions_are_exhaustive=True
-                    )
-                    .when(True, 1.0)
-                    .when(False, 0.0))
+                    Predictor(c, conditions_are_mutually_exclusive=True, conditions_are_exhaustive=True)
+                    .when(True, 1.0).when(False, 0.0))
                 has_symptom_at_init = lm_init_symptoms.predict(df.loc[df.is_alive], self.rng)
                 self.sim.modules['SymptomManager'].change_symptom(
                     person_id=has_symptom_at_init.index[has_symptom_at_init].tolist(),
@@ -495,16 +369,10 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
                     add_or_remove='+',
                     disease_module=self)
 
-        # ----- Set ever_diagnosed, date of diagnosis, and on_medication to false / NaT
-        # for everyone
+        # ----- Set ever_diagnosed, date of diagnosis, and on_medication to false / NaT for everyone
         for event in self.events:
-            df.loc[df.is_alive, f'nc_{event}'] = False
-            df.loc[df.is_alive, f'nc_{event}_date_last_event'] = pd.NaT
-            df.loc[df.is_alive, f'nc_{event}_ever_diagnosed'] = False
-            df.loc[df.is_alive, f'nc_{event}_date_diagnosis'] = pd.NaT
-            df.loc[df.is_alive, f'nc_{event}_on_medication'] = False
-            df.loc[df.is_alive, f'nc_{event}_scheduled_date_death'] = pd.NaT
-            df.loc[df.is_alive, f'nc_{event}_medication_prevents_death'] = False
+            for suffix, value in self._event_defaults.items():
+                df.loc[df.is_alive, f'nc_{event}{suffix}'] = value
 
         # ----- Generate the initial "risk score" for the population based on exercise, diet, tobacco, alcohol, BMI
         self.update_risk_score()
@@ -520,27 +388,17 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
         * Main Logging Event
         * Build the LinearModels for the onset/removal of each condition:
         """
-        sim.schedule_event(CardioMetabolicDisorders_MainPollingEvent(self, self.parameters['interval_between_polls']),
-                           sim.date)
+        interval = self.parameters['interval_between_polls']
+        sim.schedule_event(CardioMetabolicDisorders_MainPollingEvent(self, interval), sim.date)
         sim.schedule_event(CardioMetabolicDisorders_LoggingEvent(self), sim.date)
 
         # Get DALY weights
         if 'HealthBurden' in self.sim.modules.keys():
-            self.daly_wts['daly_diabetes_uncomplicated'] = \
-                self.sim.modules['HealthBurden'].get_daly_weight(sequlae_code=971)
-            self.daly_wts['daly_diabetes_complicated'] = \
-                self.sim.modules['HealthBurden'].get_daly_weight(sequlae_code=970)
-            self.daly_wts['daly_chronic_kidney_disease_moderate'] = \
-                self.sim.modules['HealthBurden'].get_daly_weight(sequlae_code=978)
-            self.daly_wts['daly_chronic_ischemic_hd'] = \
-                self.sim.modules['HealthBurden'].get_daly_weight(sequlae_code=697)
-            self.daly_wts['daly_chronic_lower_back_pain'] = \
-                self.sim.modules['HealthBurden'].get_daly_weight(sequlae_code=1180)
-            self.daly_wts['daly_stroke'] = self.sim.modules['HealthBurden'].get_daly_weight(sequlae_code=701)
-            self.daly_wts['daly_heart_attack_acute_days_1_2'] = \
-                self.sim.modules['HealthBurden'].get_daly_weight(sequlae_code=689)
-            self.daly_wts['daly_heart_attack_acute_days_3_28'] = \
-                self.sim.modules['HealthBurden'].get_daly_weight(sequlae_code=693)
+            for name, code in [('diabetes_uncomplicated', 971), ('diabetes_complicated', 970),
+                               ('chronic_kidney_disease_moderate', 978), ('chronic_ischemic_hd', 697),
+                               ('chronic_lower_back_pain', 1180), ('stroke', 701),
+                               ('heart_attack_acute_days_1_2', 689), ('heart_attack_acute_days_3_28', 693)]:
+                self.daly_wts[f'daly_{name}'] = self.sim.modules['HealthBurden'].get_daly_weight(sequlae_code=code)
             # Days 1-2 of heart attack have a more severe weight than days 3028; the average of these is what is used
             # for the DALY weight for any heart attack event
             self.daly_wts['daly_heart_attack_avg'] = (
@@ -558,75 +416,28 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
         # Baseline probability of condition onset, removal, and death are annual; in LinearModel, rates are adjusted to
         # be consistent with the polling interval
         for condition in self.conditions:
-            self.lms_onset[condition] = self.build_linear_model(condition, self.parameters['interval_between_polls'],
-                                                                lm_type='onset')
-            self.lms_removal[condition] = self.build_linear_model(condition, self.parameters['interval_between_polls'],
-                                                                  lm_type='removal')
-            self.lms_death[condition] = self.build_linear_model(condition, self.parameters['interval_between_polls'],
-                                                                lm_type='death')
-            self.lms_symptoms[condition] = self.build_linear_model_symptoms(condition, self.parameters[
-                'interval_between_polls'])
+            for lm_type, lms in [('onset', self.lms_onset), ('removal', self.lms_removal), ('death', self.lms_death)]:
+                lms[condition] = self.build_linear_model(condition, interval, lm_type=lm_type)
+            self.lms_symptoms[condition] = self.build_linear_model_symptoms(condition, interval)
 
         # Hypertension is the only condition for which we assume some community-based testing occurs; build LM based on
         # age / sex
-        self.lms_testing['hypertension'] = self.build_linear_model('hypertension', self.parameters[
-                'interval_between_polls'], lm_type='testing')
+        self.lms_testing['hypertension'] = self.build_linear_model('hypertension', interval, lm_type='testing')
 
         for event in self.events:
-            self.lms_event_onset[event] = self.build_linear_model(event, self.parameters['interval_between_polls'],
-                                                                  lm_type='onset')
-            self.lms_event_death[event] = self.build_linear_model(event, self.parameters['interval_between_polls'],
-                                                                  lm_type='death')
-            self.lms_event_symptoms[event] = self.build_linear_model_symptoms(event, self.parameters[
-                'interval_between_polls'])
+            self.lms_event_onset[event] = self.build_linear_model(event, interval, lm_type='onset')
+            self.lms_event_death[event] = self.build_linear_model(event, interval, lm_type='death')
+            self.lms_event_symptoms[event] = self.build_linear_model_symptoms(event, interval)
 
         # ------------------------------------------ DEFINE THE TESTS -------------------------------------------------
-        # Create the diagnostic representing the assessment for whether a person is diagnosed with diabetes
-        # NB. Sensitivity/specificity is assumed to be 100%
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            assess_diabetes=DxTest(
-                property='nc_diabetes',
-                item_codes=self.parameters['diabetes_hsi']['test_item_code'].astype(int)
-            )
-        )
-        # Create the diagnostic representing the assessment for whether a person is diagnosed with hypertension:
-        # blood pressure measurement
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            assess_hypertension=DxTest(
-                property='nc_hypertension'
-            )
-        )
-        # Create the diagnostic representing the assessment for whether a person is diagnosed with back pain
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            assess_chronic_lower_back_pain=DxTest(
-                property='nc_chronic_lower_back_pain'
-            )
-        )
-        # Create the diagnostic representing the assessment for whether a person is diagnosed with CKD
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            assess_chronic_kidney_disease=DxTest(
-                property='nc_chronic_kidney_disease',
-                item_codes=self.parameters['chronic_kidney_disease_hsi']['test_item_code'].astype(int)
-            )
-        )
-        # Create the diagnostic representing the assessment for whether a person is diagnosed with CIHD
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            assess_chronic_ischemic_hd=DxTest(
-                property='nc_chronic_ischemic_hd'
-            )
-        )
-        # Create the diagnostic representing the assessment for whether a person is diagnosed with stroke
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            assess_ever_stroke=DxTest(
-                property='nc_ever_stroke'
-            )
-        )
-        # Create the diagnostic representing the assessment for whether a person is diagnosed with heart attack
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            assess_ever_heart_attack=DxTest(
-                property='nc_ever_heart_attack'
-            )
-        )
+        # Create the diagnostic representing the assessment for whether a person is diagnosed with each condition and
+        # event (blood pressure measurement for hypertension). NB. Sensitivity/specificity is assumed to be 100%
+        for name in ['diabetes', 'hypertension', 'chronic_lower_back_pain', 'chronic_kidney_disease',
+                     'chronic_ischemic_hd', 'ever_stroke', 'ever_heart_attack']:
+            kwargs = {'item_codes': self.parameters[f'{name}_hsi']['test_item_code'].astype(int)} \
+                if name in ('diabetes', 'chronic_kidney_disease') else {}
+            self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
+                **{f'assess_{name}': DxTest(property=f'nc_{name}', **kwargs)})
 
     def build_linear_model(self, condition, interval_between_polls, lm_type):
         """
@@ -651,132 +462,70 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
         # LinearModel expects native python types - if it's numpy type, convert it
         baseline_annual_probability = float(baseline_annual_probability)
 
+        def categorical(col, conditions_and_keys):
+            pred = Predictor(col, conditions_are_mutually_exclusive=True, conditions_are_exhaustive=True)
+            for _condition, key in conditions_and_keys:
+                pred.when(_condition, p[key])
+            return pred
+
+        def booleans(*cols_and_keys):
+            return [Predictor(col).when(True, p[key]) for col, key in cols_and_keys]
+
+        def numbered(col, prefix, n):
+            return categorical(col, [(str(i), f'{prefix}_{i}') for i in range(1, n + 1)])
+
         predictors = [
             Predictor('sex').when('M', p['rr_male']),
-            Predictor(
-                'age_years',
-                conditions_are_mutually_exclusive=True,
-                conditions_are_exhaustive=True
-            )
-            .when('.between(0, 4)', p['rr_0_4'])
-            .when('.between(5, 9)', p['rr_5_9'])
-            .when('.between(10, 14)', p['rr_10_14'])
-            .when('.between(15, 19)', p['rr_15_19'])
-            .when('.between(20, 24)', p['rr_20_24'])
-            .when('.between(25, 29)', p['rr_25_29'])
-            .when('.between(30, 34)', p['rr_30_34'])
-            .when('.between(35, 39)', p['rr_35_39'])
-            .when('.between(40, 44)', p['rr_40_44'])
-            .when('.between(45, 49)', p['rr_45_49'])
-            .when('.between(50, 54)', p['rr_50_54'])
-            .when('.between(55, 59)', p['rr_55_59'])
-            .when('.between(60, 64)', p['rr_60_64'])
-            .when('.between(65, 69)', p['rr_65_69'])
-            .when('.between(70, 74)', p['rr_70_74'])
-            .when('.between(75, 79)', p['rr_75_79'])
-            .when('.between(80, 84)', p['rr_80_84'])
-            .when('.between(85, 89)', p['rr_85_89'])
-            .when('.between(90, 94)', p['rr_90_94'])
-            .when('.between(95, 99)', p['rr_95_99'])
-            .when('>= 100', p['rr_100']),
-            Predictor('li_urban').when(True, p['rr_urban']),
-            Predictor(
-                'li_wealth',
-                conditions_are_mutually_exclusive=True,
-                conditions_are_exhaustive=True,
-            )
-            .when('1', p['rr_wealth_1'])
-            .when('2', p['rr_wealth_2'])
-            .when('3', p['rr_wealth_3'])
-            .when('4', p['rr_wealth_4'])
-            .when('5', p['rr_wealth_5']),
-            Predictor(
-                'li_bmi',
-                conditions_are_mutually_exclusive=True,
-                conditions_are_exhaustive=True
-            )
-            .when('1', p['rr_bmi_1'])
-            .when('2', p['rr_bmi_2'])
-            .when('3', p['rr_bmi_3'])
-            .when('4', p['rr_bmi_4'])
-            .when('5', p['rr_bmi_5']),
-            Predictor('li_low_ex').when(True, p['rr_low_exercise']),
-            Predictor('li_high_salt').when(True, p['rr_high_salt']),
-            Predictor('li_high_sugar').when(True, p['rr_high_sugar']),
-            Predictor('li_tob').when(True, p['rr_tobacco']),
-            Predictor('li_ex_alc').when(True, p['rr_alcohol']),
-            Predictor(
-                'li_mar_stat',
-                conditions_are_mutually_exclusive=True,
-                conditions_are_exhaustive=True
-            )
-            .when('1', p['rr_marital_status_1'])
-            .when('2', p['rr_marital_status_2'])
-            .when('3', p['rr_marital_status_3']),
-            Predictor('li_in_ed').when(True, p['rr_in_education']),
-            Predictor(
-                'li_ed_lev',
-                conditions_are_mutually_exclusive=True,
-                conditions_are_exhaustive=True
-            )
-            .when('1', p['rr_current_education_level_1'])
-            .when('2', p['rr_current_education_level_2'])
-            .when('3', p['rr_current_education_level_3']),
-            Predictor('li_unimproved_sanitation').when(True, p['rr_unimproved_sanitation']),
-            Predictor('li_no_access_handwashing').when(True, p['rr_no_access_handwashing']),
-            Predictor('li_no_clean_drinking_water').when(True, p['rr_no_clean_drinking_water']),
-            Predictor('li_wood_burn_stove').when(True, p['rr_wood_burning_stove']),
-            Predictor('nc_diabetes').when(True, p['rr_diabetes']),
-            Predictor('nc_hypertension').when(True, p['rr_hypertension']),
-            Predictor('de_depr').when(True, p['rr_depression']),
-            Predictor('nc_chronic_kidney_disease').when(True, p['rr_chronic_kidney_disease']),
-            Predictor('nc_chronic_lower_back_pain').when(True, p['rr_chronic_lower_back_pain']),
-            Predictor('nc_chronic_ischemic_hd').when(True, p['rr_chronic_ischemic_heart_disease']),
-            Predictor('nc_ever_stroke').when(True, p['rr_ever_stroke']),
-            Predictor('nc_ever_heart_attack').when(True, p['rr_ever_heart_attack']),
-            Predictor('nc_diabetes_on_medication').when(True, p['rr_diabetes_on_medication']),
-            Predictor('nc_hypertension_on_medication').when(True, p['rr_hypertension_on_medication']),
-            Predictor('nc_chronic_lower_back_pain_on_medication').when(True, p[
-                'rr_chronic_lower_back_pain_on_medication']),
-            Predictor('nc_chronic_kidney_disease_on_medication').when(True, p[
-                'rr_chronic_kidney_disease_on_medication']),
-            Predictor('nc_chronic_ischemic_hd_on_medication').when(True, p[
-                'rr_chronic_ischemic_heart_disease_on_medication']),
-            Predictor('nc_ever_stroke_on_medication').when(True, p['rr_stroke_on_medication']),
-            Predictor('nc_ever_heart_attack_on_medication').when(True, p['rr_heart_attack_on_medication'])
+            categorical('age_years', [(f'.between({a}, {a + 4})', f'rr_{a}_{a + 4}') for a in range(0, 100, 5)]
+                        + [('>= 100', 'rr_100')]),
+            *booleans(('li_urban', 'rr_urban')),
+            numbered('li_wealth', 'rr_wealth', 5),
+            numbered('li_bmi', 'rr_bmi', 5),
+            *booleans(('li_low_ex', 'rr_low_exercise'), ('li_high_salt', 'rr_high_salt'),
+                      ('li_high_sugar', 'rr_high_sugar'), ('li_tob', 'rr_tobacco'), ('li_ex_alc', 'rr_alcohol')),
+            numbered('li_mar_stat', 'rr_marital_status', 3),
+            *booleans(('li_in_ed', 'rr_in_education')),
+            numbered('li_ed_lev', 'rr_current_education_level', 3),
+            *booleans(('li_unimproved_sanitation', 'rr_unimproved_sanitation'),
+                      ('li_no_access_handwashing', 'rr_no_access_handwashing'),
+                      ('li_no_clean_drinking_water', 'rr_no_clean_drinking_water'),
+                      ('li_wood_burn_stove', 'rr_wood_burning_stove'),
+                      ('nc_diabetes', 'rr_diabetes'),
+                      ('nc_hypertension', 'rr_hypertension'),
+                      ('de_depr', 'rr_depression'),
+                      ('nc_chronic_kidney_disease', 'rr_chronic_kidney_disease'),
+                      ('nc_chronic_lower_back_pain', 'rr_chronic_lower_back_pain'),
+                      ('nc_chronic_ischemic_hd', 'rr_chronic_ischemic_heart_disease'),
+                      ('nc_ever_stroke', 'rr_ever_stroke'),
+                      ('nc_ever_heart_attack', 'rr_ever_heart_attack'),
+                      ('nc_diabetes_on_medication', 'rr_diabetes_on_medication'),
+                      ('nc_hypertension_on_medication', 'rr_hypertension_on_medication'),
+                      ('nc_chronic_lower_back_pain_on_medication', 'rr_chronic_lower_back_pain_on_medication'),
+                      ('nc_chronic_kidney_disease_on_medication', 'rr_chronic_kidney_disease_on_medication'),
+                      ('nc_chronic_ischemic_hd_on_medication', 'rr_chronic_ischemic_heart_disease_on_medication'),
+                      ('nc_ever_stroke_on_medication', 'rr_stroke_on_medication'),
+                      ('nc_ever_heart_attack_on_medication', 'rr_heart_attack_on_medication')),
         ]
 
-        conditional_predictors = [
-            Predictor().when('hv_inf & '
-                             '(hv_art != "on_VL_suppressed")', p['rr_hiv']),
-        ] if "Hiv" in self.sim.modules else []
+        if "Hiv" in self.sim.modules:
+            predictors.append(Predictor().when('hv_inf & (hv_art != "on_VL_suppressed")', p['rr_hiv']))
 
-        linearmodel = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            baseline_annual_probability,
-            *(predictors + conditional_predictors)
-        )
-
-        return linearmodel
+        return LinearModel(LinearModelType.MULTIPLICATIVE, baseline_annual_probability, *predictors)
 
     def build_linear_model_symptoms(self, condition, interval_between_polls):
         """
         Build a linear model for the risk of symptoms from a condition.
         :param condition: the condition to build the linear model for
         :param interval_between_polls: the duration (in months) between the polls
-        :return: a linear model
+        :return: a dict of linear models (keyed by symptom)
         """
-        # Use temporary empty dict to save results
-        lms_symptoms_dict = dict()
-        lms_symptoms_dict[condition] = {}
-        # Load parameters for correct condition
         p = self.prob_symptoms[condition]
-        for symptom in p.keys():
-            p_symptom_onset = 1 - math.exp(-interval_between_polls / 12 * p.get(f'{symptom}'))
-            lms_symptoms_dict[condition][f'{symptom}'] = LinearModel(LinearModelType.MULTIPLICATIVE,
-                                                                     p_symptom_onset, Predictor(f'nc_{condition}')
-                                                                     .when(True, 1.0).otherwise(0.0))
-        return lms_symptoms_dict[condition]
+        return {
+            f'{symptom}': LinearModel(LinearModelType.MULTIPLICATIVE,
+                                      1 - math.exp(-interval_between_polls / 12 * p.get(f'{symptom}')),
+                                      Predictor(f'nc_{condition}').when(True, 1.0).otherwise(0.0))
+            for symptom in p.keys()
+        }
 
     def on_birth(self, mother_id, child_id):
         """Initialise our properties for a newborn individual.
@@ -786,19 +535,11 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
         df = self.sim.population.props
         for condition in self.conditions:
             df.at[child_id, f'nc_{condition}'] = False
-            df.at[child_id, f'nc_{condition}_ever_diagnosed'] = False
-            df.at[child_id, f'nc_{condition}_date_diagnosis'] = pd.NaT
-            df.at[child_id, f'nc_{condition}_date_last_test'] = pd.NaT
-            df.at[child_id, f'nc_{condition}_on_medication'] = False
-            df.at[child_id, f'nc_{condition}_medication_prevents_death'] = False
+            for suffix, value in self._condition_defaults.items():
+                df.at[child_id, f'nc_{condition}{suffix}'] = value
         for event in self.events:
-            df.at[child_id, f'nc_{event}'] = False
-            df.at[child_id, f'nc_{event}_date_last_event'] = pd.NaT
-            df.at[child_id, f'nc_{event}_ever_diagnosed'] = False
-            df.at[child_id, f'nc_{event}_on_medication'] = False
-            df.at[child_id, f'nc_{event}_date_diagnosis'] = pd.NaT
-            df.at[child_id, f'nc_{event}_scheduled_date_death'] = pd.NaT
-            df.at[child_id, f'nc_{event}_medication_prevents_death'] = False
+            for suffix, value in self._event_defaults.items():
+                df.at[child_id, f'nc_{event}{suffix}'] = value
         df.at[child_id, 'nc_risk_score'] = 0
         df.at[child_id, 'nc_ckd_total_dialysis_sessions'] = 0
 
@@ -819,6 +560,7 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
             return obs.apply(lambda x: max(x, window_open) if pd.notnull(x) else pd.NaT)
 
         df = self.sim.population.props
+        who_has = self.sim.modules['SymptomManager'].who_has
 
         dw = pd.DataFrame(data=0.0, index=df.index[df.is_alive], columns=self.CAUSES_OF_DISABILITY.keys())
 
@@ -826,27 +568,17 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
         dw['diabetes'].loc[df['nc_diabetes_ever_diagnosed'] | df['nc_diabetes_on_medication']] = self.daly_wts[
             'daly_diabetes_uncomplicated']
         # Diabetes: overwrite those with symptoms to have complicated diabetes daly weight
-        dw['diabetes'].loc[
-            self.sim.modules['SymptomManager'].who_has('diabetes_symptoms')] = self.daly_wts[
-            'daly_diabetes_complicated']
-
-        # Chronic Lower Back Pain: give those who have symptoms moderate weight
-        dw['lower_back_pain'].loc[
-            self.sim.modules['SymptomManager'].who_has('chronic_lower_back_pain_symptoms')] = self.daly_wts[
-            'daly_chronic_lower_back_pain']
-
-        # Chronic Kidney Disease: give those who have symptoms moderate weight
-        dw['chronic_kidney_disease'].loc[
-            self.sim.modules['SymptomManager'].who_has('chronic_kidney_disease_symptoms')] = self.daly_wts[
-            'daly_chronic_kidney_disease_moderate']
+        # Chronic Lower Back Pain / Chronic Kidney Disease: give those who have symptoms moderate weight
+        # Chronic Ischemic Heart Disease: give everyone with CIHD symptoms moderate CIHD daly weight
+        for cause, condition, weight in [('diabetes', 'diabetes', 'diabetes_complicated'),
+                                         ('lower_back_pain', 'chronic_lower_back_pain', 'chronic_lower_back_pain'),
+                                         ('chronic_kidney_disease', 'chronic_kidney_disease',
+                                          'chronic_kidney_disease_moderate'),
+                                         ('chronic_ischemic_hd', 'chronic_ischemic_hd', 'chronic_ischemic_hd')]:
+            dw[cause].loc[who_has(f'{condition}_symptoms')] = self.daly_wts[f'daly_{weight}']
 
         # Stroke: give everyone moderate long-term consequences daly weight
         dw['stroke'].loc[df.nc_ever_stroke] = self.daly_wts['daly_stroke']
-
-        # Chronic Ischemic Heart Disease: give everyone with CIHD symptoms moderate CIHD daly weight
-        dw['chronic_ischemic_hd'].loc[
-            self.sim.modules['SymptomManager'].who_has('chronic_ischemic_hd_symptoms')] = self.daly_wts[
-            'daly_chronic_ischemic_hd']
 
         # Heart Attack: first calculate proportion of month spent following heart attack, then attach weighted daly
         # Calculate fraction of the last month that was spent after having a heart attack
@@ -864,12 +596,7 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
     def report_summary_stats(self):
         """Report age- and sex-specific prevalence of diseases to the HealthBurden module"""
         df = self.sim.population.props
-        number_by_age_group_sex_dict = {}
-
-        for condition in self.conditions:
-            number_by_age_group_sex_dict[f'number with {condition}'] = \
-                get_counts_by_sex_and_age_group(df, f'nc_{condition}')
-        return number_by_age_group_sex_dict
+        return {f'number with {c}': get_counts_by_sex_and_age_group(df, f'nc_{c}') for c in self.conditions}
 
     def on_hsi_alert(self, person_id, treatment_id):
         """
@@ -902,33 +629,22 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
 
         # Determine if there are any conditions that should be investigated:
         for condition in self.conditions:
-            is_already_diagnosed = individual_properties[
-                f"nc_{condition}_ever_diagnosed"
-            ]
+            if individual_properties[f"nc_{condition}_ever_diagnosed"]:
+                continue
             has_symptom = f"{condition}_symptoms" in symptoms
             date_of_last_test = individual_properties[f"nc_{condition}_date_last_test"]
             next_test_due = (
                 pd.isnull(date_of_last_test)
                 or (self.sim.date - date_of_last_test).days > (DAYS_IN_YEAR / p['tests_per_year'])
             )
-            p_assess_if_no_symptom = self.parameters[f"{condition}_hsi"].get(
-                "pr_assessed_other_symptoms"
-            )
-
-            if (not is_already_diagnosed) and (
-                has_symptom
-                or (
-                    next_test_due
-                    and (self.rng.random_sample() < p_assess_if_no_symptom)
-                )
+            # If the person is not already diagnosed, and either has the symptom or is due a routine check,
+            # ... add this condition to be investigated in the appointment.
+            if has_symptom or (
+                next_test_due
+                and (self.rng.random_sample() < p[f"{condition}_hsi"].get("pr_assessed_other_symptoms"))
             ):
-                # If the person is not already diagnosed, and either
-                # has the symptom or is due a routine check,
-                # ... add this condition to be investigated in the appointment.
                 conditions_to_investigate.append(condition)
-
-            if (not is_already_diagnosed) and has_symptom:
-                has_any_cmd_symptom = True
+            has_any_cmd_symptom |= has_symptom
 
         # Schedule follow-up HSI *if* there are any conditions to investigate:
         if conditions_to_investigate:
@@ -953,19 +669,14 @@ class CardioMetabolicDisorders(Module, GenericFirstAppointmentsMixin):
         # based on the duration of time since symptoms have appeared. A maximum of one
         # instance of `HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment`
         # is created for the person, during which multiple events can be investigated.
-        p = self.parameters
-        ev_to_investigate = []
-        for ev in self.events:
-            # If the person has symptoms of damage from within the last 3 days, schedule
-            # them for emergency care
+        # If the person has symptoms of damage from within the last 3 days, schedule them for emergency care
+        ev_to_investigate = [
+            ev for ev in self.events
             if f"{ev}_damage" in symptoms and (
-                (
-                    self.sim.date - individual_properties[f"nc_{ev}_date_last_event"]
-                ).days
-                <= p['emergency_care_symptom_max_days']
-            ):
-                ev_to_investigate.append(ev)
-
+                (self.sim.date - individual_properties[f"nc_{ev}_date_last_event"]).days
+                <= self.parameters['emergency_care_symptom_max_days']
+            )
+        ]
         if ev_to_investigate:
             event = HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment(
                 module=self,
@@ -1029,126 +740,102 @@ class CardioMetabolicDisorders_MainPollingEvent(RegularEvent, PopulationScopeEve
         """
         df = population.props
         m = self.module
-        p = self.module.parameters
+        p = m.parameters
         rng = m.rng
+        next_poll = self.sim.date + self.frequency
 
-        # Function to schedule deaths on random day throughout polling period
-        def schedule_death_to_occur_before_next_poll(p_id, cond):
-            self.sim.schedule_event(
-                CardioMetabolicDisordersDeathEvent(self.module, p_id, cond),
-                random_date(self.sim.date, self.sim.date + self.frequency - pd.DateOffset(days=1), m.rng)
-            )
+        def predict(lm, eligible_population):
+            return lm.predict(df.loc[eligible_population], rng, squeeze_single_row_output=False)
+
+        def date_before_next_poll(buffer_days):
+            return random_date(self.sim.date, next_poll - pd.DateOffset(days=buffer_days), rng)
 
         # -------------------------------- COMMUNITY SCREENING FOR HYPERTENSION ---------------------------------------
         # A subset of individuals aged >= 50 will receive a blood pressure measurement without directly presenting to
         # the healthcare system
-        eligible_population = df.is_alive & ~df['nc_hypertension_ever_diagnosed']
-        will_test = self.module.lms_testing['hypertension'].predict(
-            df.loc[eligible_population], rng, squeeze_single_row_output=False)
-        idx_will_test = will_test[will_test].index
+        will_test = predict(m.lms_testing['hypertension'], df.is_alive & ~df['nc_hypertension_ever_diagnosed'])
 
         # Schedule persons for community testing before next polling event
-        for person_id in idx_will_test:
+        for person_id in will_test[will_test].index:
             self.sim.modules['HealthSystem'].schedule_hsi_event(
-                hsi_event=HSI_CardioMetabolicDisorders_CommunityTestingForHypertension(person_id=person_id,
-                                                                                       module=self.module),
+                hsi_event=HSI_CardioMetabolicDisorders_CommunityTestingForHypertension(person_id=person_id, module=m),
                 priority=1,
-                topen=random_date(self.sim.date, self.sim.date +
-                            self.frequency - pd.DateOffset(days=p['community_testing_schedule_buffer_days']), m.rng),
-                tclose=self.sim.date + self.frequency -
-                       pd.DateOffset(days=p['community_testing_deadline_buffer_days'])  # (to occur before next polling)
+                topen=date_before_next_poll(p['community_testing_schedule_buffer_days']),
+                tclose=next_poll - pd.DateOffset(days=p['community_testing_deadline_buffer_days'])
             )
 
         # ------------------------------ DETERMINE ONSET / REMOVAL OF CONDITIONS  -------------------------------------
-        for condition in self.module.conditions:
+        for condition in m.conditions:
+            c = f'nc_{condition}'
 
             # Onset:
-            eligible_population = df.is_alive & ~df[f'nc_{condition}']
-            acquires_condition = self.module.lms_onset[condition].predict(
-                df.loc[eligible_population], rng, squeeze_single_row_output=False)
+            acquires_condition = predict(m.lms_onset[condition], df.is_alive & ~df[c])
             idx_acquires_condition = acquires_condition[acquires_condition].index
-            df.loc[idx_acquires_condition, f'nc_{condition}'] = True
+            df.loc[idx_acquires_condition, c] = True
 
             # Store onset dates only for diabetes
             if condition == 'diabetes':
                 for person_id in idx_acquires_condition:
-                    if person_id not in self.module.diabetes_onset_dates:
-                        self.module.diabetes_onset_dates[person_id] = self.sim.date
+                    if person_id not in m.diabetes_onset_dates:
+                        m.diabetes_onset_dates[person_id] = self.sim.date
 
             # Add incident cases to the tracker
-            self.module.trackers['onset_condition'].add(
+            m.trackers['onset_condition'].add(
                 condition, df.loc[idx_acquires_condition].groupby('age_range').size().to_dict()
             )
 
             # Schedule symptom onset for both those with new onset of condition and those who already have condition,
             # among those who do not have the symptom already
-            if len(self.module.lms_symptoms[condition]) > 0:
-                symptom_eligible_population = df.is_alive & df[f'nc_{condition}'] & ~df.index.isin(
-                    self.sim.modules['SymptomManager'].who_has(f'{condition}_symptoms'))
-                symptom_onset = self.module.lms_symptoms[condition][f'{condition}_symptoms'].predict(
-                    df.loc[symptom_eligible_population], rng, squeeze_single_row_output=False
-                )
+            has_symptoms = len(m.lms_symptoms[condition]) > 0
+            if has_symptoms:
+                symptom_onset = predict(m.lms_symptoms[condition][f'{condition}_symptoms'], df.is_alive & df[c] & ~(
+                    df.index.isin(self.sim.modules['SymptomManager'].who_has(f'{condition}_symptoms'))))
                 idx_symptom_onset = symptom_onset[symptom_onset].index
                 if idx_symptom_onset.any():
                     # Schedule symptom onset some time before next polling event
-                    for symptom in self.module.prob_symptoms[condition].keys():
-                        date_onset = random_date(
-                            self.sim.date,
-                            self.sim.date + self.frequency - pd.DateOffset(days=p['symptom_onset_buffer_days']),
-                            m.rng)
+                    for symptom in m.prob_symptoms[condition].keys():
                         self.sim.modules['SymptomManager'].change_symptom(
                             person_id=idx_symptom_onset.tolist(),
                             symptom_string=f'{symptom}',
                             add_or_remove='+',
-                            date_of_onset=date_onset,
-                            disease_module=self.module)
+                            date_of_onset=date_before_next_poll(p['symptom_onset_buffer_days']),
+                            disease_module=m)
 
             # Removal:
-            eligible_population = df.is_alive & df[f'nc_{condition}']
-            if len(self.module.lms_symptoms[condition]) > 0:
+            eligible_population = df.is_alive & df[c]
+            if has_symptoms:
                 eligible_population &= ~symptom_onset
-            loses_condition = self.module.lms_removal[condition].predict(
-                df.loc[eligible_population], rng, squeeze_single_row_output=False)
+            loses_condition = predict(m.lms_removal[condition], eligible_population)
             idx_loses_condition = loses_condition[loses_condition].index
-            df.loc[idx_loses_condition, f'nc_{condition}'] = False
-            df.loc[idx_loses_condition, f'nc_{condition}_on_medication'] = False
+            df.loc[idx_loses_condition, c] = False
+            df.loc[idx_loses_condition, f'{c}_on_medication'] = False
             if condition != 'hypertension':
                 # Remove all symptoms of condition instantly
                 self.sim.modules['SymptomManager'].change_symptom(
                     person_id=idx_loses_condition.tolist(),
                     symptom_string=f'{condition}_symptoms',
                     add_or_remove='-',
-                    disease_module=self.module)
+                    disease_module=m)
 
             # --------------------------- DEATH FROM CARDIO-METABOLIC CONDITION ---------------------------------------
             # There is a risk of death for those who have a cardio-metabolic condition.
-            # Death is assumed to happen in the time before the next polling event.
-
-            eligible_population = df.is_alive & df[f'nc_{condition}']
-            selected_to_die = self.module.lms_death[condition].predict(df.loc[eligible_population], rng,
-                                                                       squeeze_single_row_output=False)
-            idx_selected_to_die = selected_to_die[selected_to_die].index
-
-            for person_id in idx_selected_to_die:
-                schedule_death_to_occur_before_next_poll(person_id, condition)
+            # Death is assumed to happen on a random day in the time before the next polling event.
+            selected_to_die = predict(m.lms_death[condition], df.is_alive & df[c])
+            for person_id in selected_to_die[selected_to_die].index:
+                self.sim.schedule_event(CardioMetabolicDisordersDeathEvent(m, person_id, condition),
+                                        date_before_next_poll(1))
 
         # ---------------------------------- DETERMINE OCCURRENCE OF EVENTS  ------------------------------------------
-        for event in self.module.events:
-
-            eligible_population_for_event = df.is_alive
-            has_event = self.module.lms_event_onset[event].predict(df.loc[eligible_population_for_event], rng)
+        for event in m.events:
+            has_event = m.lms_event_onset[event].predict(df.loc[df.is_alive], rng)
             if has_event.any():  # catch in case no one has an event
-                idx_has_event = has_event[has_event].index
-                for person_id in idx_has_event:
-                    self.sim.schedule_event(CardioMetabolicDisordersEvent(self.module, person_id, event),
-                                            random_date(self.sim.date, self.sim.date + self.frequency -
-                                                        pd.DateOffset(days=p['event_buffer_days']), m.rng))
+                for person_id in has_event[has_event].index:
+                    self.sim.schedule_event(CardioMetabolicDisordersEvent(m, person_id, event),
+                                            date_before_next_poll(p['event_buffer_days']))
 
                     # Add cases to either incident or prevalent list of cases
-                    if df.at[person_id, f'nc_{event}']:
-                        self.module.trackers['prevalent_event'].add(event, {df.at[person_id, 'age_range']: 1})
-                    else:
-                        self.module.trackers['incident_event'].add(event, {df.at[person_id, 'age_range']: 1})
+                    tracker = 'prevalent_event' if df.at[person_id, f'nc_{event}'] else 'incident_event'
+                    m.trackers[tracker].add(event, {df.at[person_id, 'age_range']: 1})
 
 
 class CardioMetabolicDisordersEvent(Event, IndividualScopeEventMixin):
@@ -1183,7 +870,7 @@ class CardioMetabolicDisordersEvent(Event, IndividualScopeEventMixin):
 
         # ------------------------------------ DETERMINE OUTCOME OF THIS EVENT ----------------------------------------
         death_lm = self.module.lms_event_death[self.event]
-        prob_death = death_lm.predict(df.loc[[person_id], death_lm.columns_used(df)])
+        prob_death = death_lm.predict(df[death_lm.columns_used(df)].loc[[person_id]])
         # Schedule a future death event for 7 days' time
         date_of_outcome = self.sim.date + DateOffset(days=p['death_outcome_delay_days'])
         if self.module.rng.random_sample() < prob_death[person_id]:
@@ -1205,41 +892,26 @@ class CardioMetabolicDisordersDeathEvent(Event, IndividualScopeEventMixin):
     def apply(self, person_id):
         df = self.sim.population.props
         person = df.loc[person_id]
+        cause = self.originating_cause
 
-        if not person.is_alive:
-            return
-
-        # Check still have condition (has not resolved)
-        if person[f'nc_{self.originating_cause}']:
-
-            # Reduction in risk of death if being treated with regular medication for condition
-            if person[f'nc_{self.originating_cause}_on_medication']:
-                if not df.at[person_id, f'nc_{self.originating_cause}_medication_prevents_death']:
-                    self.check_if_event_and_do_death(person_id)
-
-            else:
-                self.check_if_event_and_do_death(person_id)
+        # Check still alive and still have condition (has not resolved); there is no death if being treated with
+        # regular medication for condition that will prevent death
+        if person.is_alive and person[f'nc_{cause}'] and not (
+            person[f'nc_{cause}_on_medication'] and df.at[person_id, f'nc_{cause}_medication_prevents_death']
+        ):
+            self.check_if_event_and_do_death(person_id)
 
     def check_if_event_and_do_death(self, person_id):
         """
         Helper function to perform do_death if person dies of a condition or event. If person dies of an event, this
         will only perform do_death if the scheduled date of death matches the current date (to allow for the possibility
         that treatment will intercede in an prevent death from the event).
+        Conditions have no scheduled date of death, so proceed with death.
         """
-        df = self.sim.population.props
-        person = df.loc[person_id]
-
-        # Check if it's a death event for an event (e.g. stroke) in order to execute death only if the date equals
-        # scheduled date of death
-        if f'{self.originating_cause}' in self.module.events:
-            if self.sim.date == person[f'nc_{self.originating_cause}_scheduled_date_death']:
-                self.sim.modules['Demography'].do_death(individual_id=person_id,
-                                                        cause=f'{self.originating_cause}',
-                                                        originating_module=self.module)
-        else:
-            # Conditions have no scheduled date of death, so proceed with death
-            self.sim.modules['Demography'].do_death(individual_id=person_id,
-                                                    cause=f'{self.originating_cause}',
+        person = self.sim.population.props.loc[person_id]
+        cause = f'{self.originating_cause}'
+        if cause not in self.module.events or self.sim.date == person[f'nc_{cause}_scheduled_date_death']:
+            self.sim.modules['Demography'].do_death(individual_id=person_id, cause=cause,
                                                     originating_module=self.module)
 
 
@@ -1254,18 +926,15 @@ class CardioMetabolicDisordersWeightLossEvent(Event, IndividualScopeEventMixin):
 
     def apply(self, person_id):
         df = self.sim.population.props
-        person = df.loc[person_id]
-
-        if not person.is_alive:
+        if not get_person_properties(df, person_id, ['is_alive']).is_alive:
             return
-        else:
-            if self.module.rng.random_sample() < self.module.parameters['pr_bmi_reduction']:
-                # for bmi equal to 1, we decrease it to np.nan to avoid a new category error
-                if not df.at[person_id, 'li_bmi'] > 1:
-                    df.at[person_id, 'li_bmi'] = np.nan
-                else:
-                    df.at[person_id, 'li_bmi'] -= 1
-                df.at[person_id, 'nc_weight_loss_worked'] = True
+        if self.module.rng.random_sample() < self.module.parameters['pr_bmi_reduction']:
+            # for bmi equal to 1, we decrease it to np.nan to avoid a new category error
+            if not df.at[person_id, 'li_bmi'] > 1:
+                df.at[person_id, 'li_bmi'] = np.nan
+            else:
+                df.at[person_id, 'li_bmi'] -= 1
+            df.at[person_id, 'nc_weight_loss_worked'] = True
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1287,36 +956,25 @@ class CardioMetabolicDisorders_LoggingEvent(RegularEvent, PopulationScopeEventMi
         assert isinstance(module, CardioMetabolicDisorders)
 
     def apply(self, population):
-        # Create shortcut to the Demography module
+        m = self.module
         demog_module = self.sim.modules['Demography']
 
         # Log counts in the trackers
-        logger.info(key='incidence_count_by_condition',
-                    data=self.module.trackers['onset_condition'].report(),
-                    description=f"count of events occurring between each successive poll of logging event every "
-                                f"{self.repeat} months")
-        logger.info(key='incidence_count_by_incident_event',
-                    data=self.module.trackers['incident_event'].report(),
-                    description=f"count of incident events occurring between each successive poll of logging event "
-                                f"every "f"{self.repeat} months")
-        logger.info(key='incidence_count_by_prevalent_event',
-                    data=self.module.trackers['prevalent_event'].report(),
-                    description=f"count of prevalent events occurring between each successive poll of logging event "
-                                f"every "f"{self.repeat} months")
+        for key, tracker, kind in [('incidence_count_by_condition', 'onset_condition', 'events'),
+                                   ('incidence_count_by_incident_event', 'incident_event', 'incident events'),
+                                   ('incidence_count_by_prevalent_event', 'prevalent_event', 'prevalent events')]:
+            logger.info(key=key,
+                        data=m.trackers[tracker].report(),
+                        description=f"count of {kind} occurring between each successive poll of logging event every "
+                                    f"{self.repeat} months")
 
         # Reset trackers
-        for _tracker in self.module.trackers:
-            self.module.trackers[_tracker].reset()
+        for _tracker in m.trackers:
+            m.trackers[_tracker].reset()
 
         def age_cats(ages_in_years):
-            AGE_RANGE_CATEGORIES = self.sim.modules['Demography'].AGE_RANGE_CATEGORIES
-            AGE_RANGE_LOOKUP = self.sim.modules['Demography'].AGE_RANGE_LOOKUP
-
-            _age_cats = pd.Series(
-                pd.Categorical(ages_in_years.map(AGE_RANGE_LOOKUP),
-                               categories=AGE_RANGE_CATEGORIES, ordered=True)
-            )
-            return _age_cats
+            return pd.Series(pd.Categorical(ages_in_years.map(demog_module.AGE_RANGE_LOOKUP),
+                                            categories=demog_module.AGE_RANGE_CATEGORIES, ordered=True))
 
         # Function to prepare a groupby for logging
         def proportion_of_something_in_a_groupby_ready_for_logging(_df, something, groupbylist):
@@ -1336,107 +994,52 @@ class CardioMetabolicDisorders_LoggingEvent(RegularEvent, PopulationScopeEventMi
         # Output the person-years lived by single year of age in the past year
         df = population.props
         delta = pd.DateOffset(years=1)
-        for cond in self.module.conditions:
+        for name in m.conditions + m.events:
             # mask is a Series restricting dataframe to individuals who do not have the condition, which is passed to
             # demography module to calculate person-years lived without the condition
-            mask = (df.is_alive & ~df[f'nc_{cond}'])
+            mask = (df.is_alive & ~df[f'nc_{name}'])
             py = de.Demography.calc_py_lived_in_last_year(demog_module, delta, mask)
             py['age_range'] = age_cats(py.index)
             py = py.groupby('age_range').sum()
-            logger.info(key=f'person_years_{cond}', data=py.to_dict())
+            logger.info(key=f'person_years_{name}', data=py.to_dict())
 
-        for event in self.module.events:
-            # mask is a Series restricting dataframe to individuals who do not have the condition, which is passed to
-            # demography module to calculate person-years lived without the condition
-            mask = (df.is_alive & ~df[f'nc_{event}'])
-            py = de.Demography.calc_py_lived_in_last_year(demog_module, delta, mask)
-            py['age_range'] = age_cats(py.index)
-            py = py.groupby('age_range').sum()
-            logger.info(key=f'person_years_{event}', data=py.to_dict())
-
-        # Make some summary statistics for prevalence by age/sex for each condition
-        df = population.props
-
-        # Prevalence of conditions broken down by sex and age
-        for condition in self.module.conditions:
-            prev_age_sex = proportion_of_something_in_a_groupby_ready_for_logging(df, f'nc_{condition}',
-                                                                                  ['sex', 'age_range'])
-
-            # Prevalence of conditions broken down by sex and age
+        # Prevalence of conditions and events broken down by sex and age, and among adults aged 20 or older
+        adults = df.is_alive & (df.age_years >= 20)
+        for name in m.conditions + m.events:
+            is_condition = name in m.conditions
             logger.info(
-                key=f'{condition}_prevalence_by_age_and_sex',
+                key=f'{name}_prevalence_by_age_and_sex',
                 description='current fraction of the population classified as having condition, by sex and age',
-                data={'data': prev_age_sex}
+                data={'data': proportion_of_something_in_a_groupby_ready_for_logging(df, f'nc_{name}',
+                                                                                     ['sex', 'age_range'])}
             )
-
-            # Prevalence of conditions by adults aged 20 or older
-            adult_prevalence = {
-                'prevalence': len(df[df[f'nc_{condition}'] & df.is_alive & (df.age_years >= 20)]) / len(
-                    df[df.is_alive & (df.age_years >= 20)])}
-
+            n_with = len(df[df[f'nc_{name}'] & adults])
             logger.info(
-                key=f'{condition}_prevalence',
-                description='current fraction of the adult population classified as having condition',
-                data=adult_prevalence
+                key=f'{name}_prevalence',
+                description='current fraction of the adult population classified as having '
+                            + ('condition' if is_condition else 'event'),
+                data={'prevalence': n_with / len(df[adults])}
             )
-
-            if len(df[df[f'nc_{condition}'] & df.is_alive & (df.age_years >= 20)]) > 0:
-                diagnosed = {
-                    f'{condition}_diagnosis_prevalence': len(df[df[f'nc_{condition}_ever_diagnosed'] & df.is_alive & (
-                        df.age_years >= 20)]) / len(df[df[f'nc_{condition}'] & df.is_alive & (df.age_years >= 20)])
-                }
-            else:
-                diagnosed = {f'{condition}_diagnosis_prevalence': float("nan")}
-
-            logger.info(
-                key=f'{condition}_diagnosis_prevalence',
-                description='current fraction of the adult population diagnosed for the condition',
-                data=diagnosed
-            )
-
-            if len(df[df[f'nc_{condition}'] & df.is_alive & (df.age_years >= 20)]) > 0:
-                on_medication = {
-                    f'{condition}_medication_prevalence': len(df[df[f'nc_{condition}_on_medication'] & df.is_alive & (
-                        df.age_years >= 20)]) / len(df[df[f'nc_{condition}'] & df.is_alive & (df.age_years >= 20)])
-                }
-            else:
-                on_medication = {f'{condition}_medication_prevalence': float("nan")}
-
-            logger.info(
-                key=f'{condition}_medication_prevalence',
-                description='current fraction of the adult population being on medication for the condition',
-                data=on_medication
-            )
-
-        for event in self.module.events:
-            prev_age_sex = proportion_of_something_in_a_groupby_ready_for_logging(df, f'nc_{event}',
-                                                                                  ['sex', 'age_range'])
-
-            # Prevalence of events broken down by sex and age
-            logger.info(
-                key=f'{event}_prevalence_by_age_and_sex',
-                description='current fraction of the population classified as having condition, by sex and age',
-                data={'data': prev_age_sex}
-            )
-            # Prevalence of events by adults aged 20 or older
-            adult_prevalence = {
-                'prevalence': len(df[df[f'nc_{event}'] & df.is_alive & (df.age_years >= 20)]) / len(
-                    df[df.is_alive & (df.age_years >= 20)])}
-            logger.info(
-                key=f'{event}_prevalence',
-                description='current fraction of the adult population classified as having event',
-                data=adult_prevalence
-            )
+            if not is_condition:
+                continue
+            for what, desc in [('diagnosis', 'diagnosed for the condition'),
+                               ('medication', 'being on medication for the condition')]:
+                col = f'nc_{name}_ever_diagnosed' if what == 'diagnosis' else f'nc_{name}_on_medication'
+                logger.info(
+                    key=f'{name}_{what}_prevalence',
+                    description=f'current fraction of the adult population {desc}',
+                    data={f'{name}_{what}_prevalence': len(df[df[col] & adults]) / n_with if n_with > 0
+                          else float("nan")}
+                )
 
         # If param do_condition_combos = True, produce counters for number of co-morbidities by age and the combinations
         # of different conditions in the population
-        if self.module.do_condition_combos:
-            df.loc[df.is_alive, 'nc_n_conditions'] = df.loc[df.is_alive, self.module.condition_list].sum(axis=1)
-            n_comorbidities_all = pd.DataFrame(index=self.module.age_cats,
-                                               columns=list(range(0, len(self.module.condition_list) + 1)))
+        if m.do_condition_combos:
+            df.loc[df.is_alive, 'nc_n_conditions'] = df[m.condition_list].loc[df.is_alive].sum(axis=1)
+            n_comorbidities_all = pd.DataFrame(index=m.age_cats, columns=list(range(0, len(m.condition_list) + 1)))
             df = df[['age_range', 'nc_n_conditions']]
 
-            for num in range(0, len(self.module.condition_list) + 1):
+            for num in range(0, len(m.condition_list) + 1):
                 col = df.loc[df['nc_n_conditions'] == num].groupby(['age_range']).apply(lambda x: pd.Series(
                     {'count': x['nc_n_conditions'].count()}))
                 n_comorbidities_all.loc[:, num] = col['count']
@@ -1447,38 +1050,28 @@ class CardioMetabolicDisorders_LoggingEvent(RegularEvent, PopulationScopeEventMi
 
             logger.info(key='mm_prevalence_by_age_all',
                         description='annual summary of multi-morbidities by age for all',
-                        data=prop_comorbidities_all.to_dict()
-                        )
+                        data=prop_comorbidities_all.to_dict())
 
             # output combinations of different conditions
             df = population.props
-
-            combos = combinations(self.module.condition_list, 2)
-            condition_combos = list(combos)
-
             n_combos = pd.DataFrame(index=df['age_range'].value_counts().sort_index().index)
 
-            for i in range(0, len(condition_combos)):
+            for cond_a, cond_b in combinations(m.condition_list, 2):
                 df.loc[df.is_alive, 'nc_condition_combos'] = np.where(
-                    df.loc[df.is_alive, f'{condition_combos[i][0]}'] &
-                    df.loc[df.is_alive, f'{condition_combos[i][1]}'],
-                    True, False)
+                    df.loc[df.is_alive, cond_a] & df.loc[df.is_alive, cond_b], True, False)
                 col = df.loc[df.is_alive].groupby(['age_range'])['nc_condition_combos'].count()
-                n_combos.reset_index()
-                n_combos.loc[:, (f'{condition_combos[i][0]}' + '_' + f'{condition_combos[i][1]}')] = col.values
+                n_combos.loc[:, f'{cond_a}_{cond_b}'] = col.values
 
             # output proportions of different combinations of conditions
-
             prop_combos = n_combos.div(df.groupby(['age_range'])['age_range'].count(), axis=0)
             prop_combos.index = prop_combos.index.astype(str)
 
             logger.info(key='prop_combos',
                         description='proportion of combinations of morbidities',
-                        data=prop_combos.to_dict()
-                        )
+                        data=prop_combos.to_dict())
 
         # If param do_log_df = True, output entire dataframe for use in a logistic regression
-        if self.module.do_log_df:
+        if m.do_log_df:
             df = population.props
             columns_of_interest = ['is_alive', 'sex', 'age_range', 'li_urban', 'li_wealth', 'li_bmi', 'li_low_ex',
                                    'li_high_salt', 'li_high_sugar', 'li_ex_alc', 'li_tob', 'nc_diabetes',
@@ -1487,12 +1080,69 @@ class CardioMetabolicDisorders_LoggingEvent(RegularEvent, PopulationScopeEventMi
                         message='dataframe of CMD variables for logistic regression')
 
         # Update the risk score for everyone
-        self.module.update_risk_score()
+        m.update_risk_score()
 
 
 # ---------------------------------------------------------------------------------------------------------
 #   HEALTH SYSTEM INTERACTION EVENTS
 # ---------------------------------------------------------------------------------------------------------
+
+def _schedule_start_weight_loss_and_medication(hsi, person_id, condition):
+    """Schedule HSI_CardioMetabolicDisorders_StartWeightLossAndMedication for the person and condition."""
+    hsi.sim.modules['HealthSystem'].schedule_hsi_event(
+        hsi_event=HSI_CardioMetabolicDisorders_StartWeightLossAndMedication(
+            module=hsi.module, person_id=person_id, condition=condition),
+        priority=0,
+        topen=hsi.sim.date,
+        tclose=None
+    )
+
+
+def _test_for_condition(hsi, person_id, condition):
+    """Run a test to diagnose whether the person has the condition. If they do, record the diagnosis and schedule
+    the start of weight loss treatment and medication. Returns the result of the test."""
+    df = hsi.sim.population.props
+    dx_result = hsi.sim.modules['HealthSystem'].dx_manager.run_dx_test(
+        dx_tests_to_run=f'assess_{condition}', hsi_event=hsi)
+    df.at[person_id, f'nc_{condition}_date_last_test'] = hsi.sim.date
+    if dx_result:
+        # Record date of diagnosis:
+        df.at[person_id, f'nc_{condition}_date_diagnosis'] = hsi.sim.date
+        df.at[person_id, f'nc_{condition}_ever_diagnosed'] = True
+        _schedule_start_weight_loss_and_medication(hsi, person_id, condition)
+    return dx_result
+
+
+def _schedule_weight_loss_event(module, person_id):
+    """Schedule a post-weight loss event for individual to potentially lose weight in the next 6-12 months."""
+    p, date = module.parameters, module.sim.date
+    module.sim.schedule_event(CardioMetabolicDisordersWeightLossEvent(module, person_id),
+                              random_date(date + pd.DateOffset(months=p['weight_loss_min_wait_months']),
+                                          date + pd.DateOffset(months=p['weight_loss_max_wait_months']), module.rng))
+
+
+def _medication_available(hsi, dose):
+    """Check availability of medication for the condition of the HSI."""
+    return hsi.get_consumables(
+        item_codes={hsi.module.parameters[f'{hsi.condition}_hsi'].get('medication_item_code').astype(int): dose})
+
+
+def _maybe_seek_further_appt(hsi):
+    """If person 'decides to' seek another appointment, schedule a new HSI appointment for tomorrow.
+    NB. With a probability of 1.0, this will keep occurring, and the person will never give up coming back to
+    pick up medication."""
+    m = hsi.sim.modules['CardioMetabolicDisorders']
+    p = hsi.module.parameters
+    if m.rng.random_sample() < m.parameters[f'{hsi.condition}_hsi'].get(
+            'pr_seeking_further_appt_if_drug_not_available'):
+        hsi.sim.modules['HealthSystem'].schedule_hsi_event(
+            hsi_event=hsi,
+            topen=hsi.sim.date + pd.DateOffset(days=p['retry_appointment_start_delay_days']),
+            tclose=hsi.sim.date + pd.DateOffset(days=p['retry_appointment_deadline_days']),
+            priority=1
+        )
+
+
 class HSI_CardioMetabolicDisorders_CommunityTestingForHypertension(HSI_Event, IndividualScopeEventMixin):
     """
     This event is scheduled by HSI_GenericFirstApptAtFacilityLevel1 following presentation for care with any symptoms.
@@ -1508,36 +1158,13 @@ class HSI_CardioMetabolicDisorders_CommunityTestingForHypertension(HSI_Event, In
         self.ACCEPTED_FACILITY_LEVEL = '1a'
 
     def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        person = df.loc[person_id]
-        hs = self.sim.modules["HealthSystem"]
-
         # Ignore this event if the person is no longer alive:
-        if not person.is_alive:
-            return hs.get_blank_appt_footprint()
+        if not get_person_properties(self.sim.population.props, person_id, ['is_alive']).is_alive:
+            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
 
-        # Run a test to diagnose whether the person has condition:
+        # Run a test to diagnose whether the person has condition (and if so, start treatment):
         self.add_equipment({'Blood pressure machine'})
-        dx_result = hs.dx_manager.run_dx_test(
-            dx_tests_to_run='assess_hypertension',
-            hsi_event=self
-        )
-        df.at[person_id, 'nc_hypertension_date_last_test'] = self.sim.date
-        if dx_result:
-            # Record date of diagnosis:
-            df.at[person_id, 'nc_hypertension_date_diagnosis'] = self.sim.date
-            df.at[person_id, 'nc_hypertension_ever_diagnosed'] = True
-            # Schedule HSI_CardioMetabolicDisorders_StartWeightLossAndMedication event
-            hs.schedule_hsi_event(
-                hsi_event=HSI_CardioMetabolicDisorders_StartWeightLossAndMedication(
-                    module=self.module,
-                    person_id=person_id,
-                    condition='hypertension'
-                ),
-                priority=0,
-                topen=self.sim.date,
-                tclose=None
-            )
+        _test_for_condition(self, person_id, 'hypertension')
 
 
 class HSI_CardioMetabolicDisorders_Investigations(HSI_Event, IndividualScopeEventMixin):
@@ -1562,48 +1189,23 @@ class HSI_CardioMetabolicDisorders_Investigations(HSI_Event, IndividualScopeEven
     def do_for_each_condition(self, _c) -> bool:
         """What to do for each condition that will be investigated. Returns `bool` signalling whether a follow-up HSI
         has been scheduled."""
-        hs = self.sim.modules['HealthSystem']
-        df = self.sim.population.props
-        person_id = self.target
-
         # Do nothing if the condition is already diagnosed
-        if df.at[person_id, f'nc_{_c}_ever_diagnosed']:
+        if self.sim.population.props.at[self.target, f'nc_{_c}_ever_diagnosed']:
             return
 
         if _c == 'chronic_ischemic_heart_disease':
             self.add_equipment({'Electrocardiogram', 'Stethoscope'})
 
-        # Run a test to diagnose whether the person has condition:
-        dx_result = hs.dx_manager.run_dx_test(
-            dx_tests_to_run=f'assess_{_c}',
-            hsi_event=self
-        )
-        df.at[person_id, f'nc_{_c}_date_last_test'] = self.sim.date
-        if dx_result:
-            # Record date of diagnosis:
-            df.at[person_id, f'nc_{_c}_date_diagnosis'] = self.sim.date
-            df.at[person_id, f'nc_{_c}_ever_diagnosed'] = True
-            # Schedule HSI_CardioMetabolicDisorders_StartWeightLossAndMedication event
-            hs.schedule_hsi_event(
-                hsi_event=HSI_CardioMetabolicDisorders_StartWeightLossAndMedication(
-                    module=self.module,
-                    person_id=person_id,
-                    condition=f'{_c}'
-                ),
-                priority=0,
-                topen=self.sim.date,
-                tclose=None
-            )
-        return dx_result
+        # Run a test to diagnose whether the person has condition (and if so, start treatment):
+        return _test_for_condition(self, self.target, f'{_c}')
 
     def apply(self, person_id, squeeze_factor):
         df = self.sim.population.props
-        hs = self.sim.modules['HealthSystem']
         p = self.module.parameters
 
         # Ignore this event if the person is no longer alive:
         if not df.at[person_id, 'is_alive']:
-            return hs.get_blank_appt_footprint()
+            return self.sim.modules['HealthSystem'].get_blank_appt_footprint()
 
         # Do test and trigger treatment (if necessary) for each condition:
         if set(self.conditions_to_investigate).intersection(
@@ -1620,42 +1222,19 @@ class HSI_CardioMetabolicDisorders_Investigations(HSI_Event, IndividualScopeEven
             and (not df.at[person_id, 'nc_ever_weight_loss_treatment'])
         ):
             df.at[person_id, 'nc_ever_weight_loss_treatment'] = True
-            # Schedule a post-weight loss event for 6-12 months for individual to potentially lose weight:
-            self.sim.schedule_event(CardioMetabolicDisordersWeightLossEvent(self.module, person_id),
-                                    random_date(self.sim.date + pd.DateOffset(months=p['weight_loss_min_wait_months']),
-                                                self.sim.date + pd.DateOffset(months=p['weight_loss_max_wait_months']),
-                                                self.module.rng))
+            _schedule_weight_loss_event(self.module, person_id)
 
         # If the person did have any symptoms, and the main condition to investigate was not `hypertension`,
         # also run a test for hypertension (according to some probability),
         if (
             self.has_any_cmd_symptom
             and ('hypertension' not in self.conditions_to_investigate)
-            and (self.module.rng.rand() < self.module.parameters['hypertension_hsi']['pr_assessed_other_symptoms'])
+            and (self.module.rng.rand() < p['hypertension_hsi']['pr_assessed_other_symptoms'])
         ):
-            # Run a test to diagnose whether the person has condition:
+            # Run a test to diagnose whether the person has condition (and if so, start weight loss treatment (except
+            # for CKD) and medication):
             self.add_equipment({'Blood pressure machine'})
-            dx_result = hs.dx_manager.run_dx_test(
-                dx_tests_to_run='assess_hypertension',
-                hsi_event=self
-            )
-            df.at[person_id, 'nc_hypertension_date_last_test'] = self.sim.date
-            if dx_result:
-                # Record date of diagnosis:
-                df.at[person_id, 'nc_hypertension_date_diagnosis'] = self.sim.date
-                df.at[person_id, 'nc_hypertension_ever_diagnosed'] = True
-
-                # Start weight loss treatment (except for CKD) and medication for all conditions
-                hs.schedule_hsi_event(
-                    hsi_event=HSI_CardioMetabolicDisorders_StartWeightLossAndMedication(
-                        module=self.module,
-                        person_id=person_id,
-                        condition='hypertension'
-                    ),
-                    priority=0,
-                    topen=self.sim.date,
-                    tclose=None
-                )
+            _test_for_condition(self, person_id, 'hypertension')
 
 
 class HSI_CardioMetabolicDisorders_StartWeightLossAndMedication(HSI_Event, IndividualScopeEventMixin):
@@ -1674,86 +1253,54 @@ class HSI_CardioMetabolicDisorders_StartWeightLossAndMedication(HSI_Event, Indiv
         self.ACCEPTED_FACILITY_LEVEL = '3' if condition == 'chronic_kidney_disease' else '1b'
 
     def apply(self, person_id, squeeze_factor):
-
         df = self.sim.population.props
         person = df.loc[person_id]
         m = self.sim.modules['CardioMetabolicDisorders']
         p = self.module.parameters
+        hs = self.sim.modules['HealthSystem']
 
         # Don't advise those with CKD to lose weight, but do so for all other conditions if BMI is higher than normal
-        if (self.condition != 'chronic_kidney_disease' and
-            (df.at[person_id, 'li_bmi'] > p['bmi_threshold_weight_loss_advice'])):
+        if self.condition != 'chronic_kidney_disease' and (
+            df.at[person_id, 'li_bmi'] > p['bmi_threshold_weight_loss_advice']
+        ):
             self.add_equipment({'Weighing scale'})
-
-            self.sim.population.props.at[person_id, 'nc_ever_weight_loss_treatment'] = True
-            # Schedule a post-weight loss event for individual to potentially lose weight in next 6-12 months:
-            self.sim.schedule_event(CardioMetabolicDisordersWeightLossEvent(m, person_id),
-                                    random_date(self.sim.date + pd.DateOffset(months=p['weight_loss_min_wait_months']),
-                                                self.sim.date +
-                                                pd.DateOffset(months=p['weight_loss_max_wait_months']), m.rng))
+            df.at[person_id, 'nc_ever_weight_loss_treatment'] = True
+            _schedule_weight_loss_event(m, person_id)
 
         # If person is already on medication, do not do anything
         if person[f'nc_{self.condition}_on_medication']:
-            return self.sim.modules['HealthSystem'].get_blank_appt_footprint()
+            return hs.get_blank_appt_footprint()
         assert person[f'nc_{self.condition}_ever_diagnosed'], "The person is not diagnosed and so should not be " \
                                                               "receiving an HSI."
 
-        # Monthly doses of medications as follows. Diabetes - 1000mg metformin daily (1000*30.5),
-        # hypertension - 25mg hydrochlorothiazide daily (25*30.5), CKD 1 dialysis bag (estimate),
-        # lower back pain - 2400mg aspirin daily  (2400*30.5), CIHD - 75mg aspirin daily (75*30.5)
-        #todo adjust the dosages for diabetes second and third dosage
-        dose = {'diabetes': 30_500,
-                'hypertension': 610,
-                'chronic_kidney_disease': 12,  # 8 in a month: dialysis two times a week
-                'chronic_lower_back_pain': 73_200,
-                'chronic_ischemic_hd': 2288,
-                'ever_stroke': 2288,
-                'ever_heart_attack': 2288}
-
-        # Check availability of medication for condition
-        if self.get_consumables(item_codes=
-                                {self.module.parameters[f'{self.condition}_hsi'].get(
-                                    'medication_item_code').astype(int): dose[self.condition]}):
-
+        if _medication_available(self, _MONTHLY_DOSE[self.condition]):
             # If medication is available, flag as being on medication
             df.at[person_id, f'nc_{self.condition}_on_medication'] = True
             # Determine if the medication will work to prevent death
             df.at[person_id, f'nc_{self.condition}_medication_prevents_death'] = \
-                self.module.rng.rand() < self.module.parameters[f'{self.condition}_hsi'].pr_treatment_works
+                self.module.rng.rand() < p[f'{self.condition}_hsi'].pr_treatment_works
             # Schedule their next HSI for a refill of medication in one month
-            self.sim.modules['HealthSystem'].schedule_hsi_event(
+            refill_date = self.sim.date + DateOffset(months=p['medication_refill_interval_months'])
+            hs.schedule_hsi_event(
                 hsi_event=HSI_CardioMetabolicDisorders_Refill_Medication(person_id=person_id, module=self.module,
                                                                          condition=self.condition),
                 priority=1,
-                topen=self.sim.date + DateOffset(months=p['medication_refill_interval_months']),
-                tclose=self.sim.date + DateOffset(months=p['medication_refill_interval_months']) +
-                       DateOffset(days=p['medication_refill_deadline_window_days'])
+                topen=refill_date,
+                tclose=refill_date + DateOffset(days=p['medication_refill_deadline_window_days'])
             )
             # Schedule dialysis refill for those with chronic_kidney_disease and start
             # scheduling immediately, if possible
-            if self.condition == "chronic_kidney_disease":
-                if self.module.rng.random_sample() < self.module.parameters["prob_ckd_patient_gets_dialysis"]:
-                    self.sim.modules["HealthSystem"].schedule_hsi_event(
-                        hsi_event=HSI_CardioMetabolicDisorders_Dialysis_Refill(
-                            module=self.module,
-                            person_id=person_id
-                        ),
-                        priority=1,
-                        topen=self.sim.date,
-                        tclose=self.sim.date + pd.DateOffset(days=1)
-                    )
-        else:
-            # If person 'decides to' seek another appointment, schedule a new HSI appointment for tomorrow.
-            # NB. With a probability of 1.0, this will keep occurring, and the person will never give up coming back to
-            # pick up medication.
-            if (m.rng.random_sample() <
-                    m.parameters[f'{self.condition}_hsi'].get('pr_seeking_further_appt_if_drug_not_available')):
-                self.sim.modules['HealthSystem'].schedule_hsi_event(
-                    hsi_event=self,
-                    topen=self.sim.date + pd.DateOffset(days=p['retry_appointment_start_delay_days']),
-                    tclose=self.sim.date + pd.DateOffset(days=p['retry_appointment_deadline_days']),
-                    priority=1
+            if self.condition == "chronic_kidney_disease" and (
+                self.module.rng.random_sample() < p["prob_ckd_patient_gets_dialysis"]
+            ):
+                hs.schedule_hsi_event(
+                    hsi_event=HSI_CardioMetabolicDisorders_Dialysis_Refill(module=self.module, person_id=person_id),
+                    priority=1,
+                    topen=self.sim.date,
+                    tclose=self.sim.date + pd.DateOffset(days=1)
                 )
+        else:
+            _maybe_seek_further_appt(self)
 
 
 class HSI_CardioMetabolicDisorders_Refill_Medication(HSI_Event, IndividualScopeEventMixin):
@@ -1776,8 +1323,6 @@ class HSI_CardioMetabolicDisorders_Refill_Medication(HSI_Event, IndividualScopeE
     def apply(self, person_id, squeeze_factor):
         df = self.sim.population.props
         person = df.loc[person_id]
-        m = self.sim.modules['CardioMetabolicDisorders']
-        p = self.module.parameters
 
         assert person[f'nc_{self.condition}_ever_diagnosed'], "The person is not diagnosed and so should not be " \
                                                               "receiving an HSI."
@@ -1794,24 +1339,9 @@ class HSI_CardioMetabolicDisorders_Refill_Medication(HSI_Event, IndividualScopeE
             # Return the blank_appt_footprint() so that this HSI does not occupy any time resources
             return self.sim.modules['HealthSystem'].get_blank_appt_footprint()
 
-        # Monthly doses of medications as follows. Diabetes - 1000mg metformin daily (1000*30.5),
-        # hypertension - 25mg hydrochlorothiazide daily (25*30.5), CKD 2 dialysis sessions per week
-        # (8 sessions in a month),lower back pain - 2400mg aspirin daily  (2400*30.5),
-        # CIHD - 75mg aspirin daily (75*30.5)
-        dose = {'diabetes': 30_500,
-                'hypertension': 610,
-                'chronic_kidney_disease': 8,  # 8 in a month: dialysis two times a week
-                'chronic_lower_back_pain': 73_200,
-                'chronic_ischemic_hd': 2288,
-                'ever_stroke': 2288,
-                'ever_heart_attack': 2288}
-
-
-
-        # Check availability of medication for condition
-        if self.get_consumables(
-            item_codes={self.module.parameters[f'{self.condition}_hsi'].get('medication_item_code').astype(int)
-                        : dose[self.condition]}):
+        # Check availability of medication for condition (for CKD, 2 dialysis sessions per week, i.e. 8 in a month)
+        if _medication_available(self, 8 if self.condition == 'chronic_kidney_disease'
+                                 else _MONTHLY_DOSE[self.condition]):
             # Schedule their next HSI for a refill of medication, one month from now
             self.sim.modules['HealthSystem'].schedule_hsi_event(
                 hsi_event=self,
@@ -1822,22 +1352,11 @@ class HSI_CardioMetabolicDisorders_Refill_Medication(HSI_Event, IndividualScopeE
         else:
             # If medication was not available, the person ceases to be taking medication
             df.at[person_id, f'nc_{self.condition}_on_medication'] = False
-            # If person 'decides to' seek another appointment, schedule a new HSI appointment for tomorrow.
-            # NB. With a probability of 1.0, this will keep occurring, and the person will never give-up coming back to
-            # pick-up medication.
-            if (m.rng.random_sample() <
-                    m.parameters[f'{self.condition}_hsi'].get('pr_seeking_further_appt_if_drug_not_available')):
-                self.sim.modules['HealthSystem'].schedule_hsi_event(
-                    hsi_event=self,
-                    topen=self.sim.date + pd.DateOffset(days=p['retry_appointment_start_delay_days']),
-                    tclose=self.sim.date + pd.DateOffset(days=p['retry_appointment_deadline_days']),
-                    priority=1
-                )
+            _maybe_seek_further_appt(self)
 
     def did_not_run(self):
         # If this HSI event did not run, then the persons ceases to be taking medication
-        person_id = self.target
-        self.sim.population.props.at[person_id, f'nc_{self.condition}_on_medication'] = False
+        self.sim.population.props.at[self.target, f'nc_{self.condition}_on_medication'] = False
 
 
 class HSI_CardioMetabolicDisorders_Dialysis_Refill(HSI_Event, IndividualScopeEventMixin):
@@ -1851,8 +1370,13 @@ class HSI_CardioMetabolicDisorders_Dialysis_Refill(HSI_Event, IndividualScopeEve
         self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'Over5OPD': 1})
         self.ACCEPTED_FACILITY_LEVEL = '3'
 
-    def apply(self, person_id, squeeze_factor):
+    def _schedule_next_session(self):
+        """Schedule this HSI to happen again in 3 days time."""
+        next_session_date = self.sim.date + pd.DateOffset(days=3)
+        self.sim.modules['HealthSystem'].schedule_hsi_event(
+            self, topen=next_session_date, tclose=next_session_date + pd.DateOffset(days=1), priority=1)
 
+    def apply(self, person_id, squeeze_factor):
         df = self.sim.population.props
 
         if not df.at[person_id, 'is_alive'] or not df.at[person_id, 'nc_chronic_kidney_disease']:
@@ -1861,26 +1385,14 @@ class HSI_CardioMetabolicDisorders_Dialysis_Refill(HSI_Event, IndividualScopeEve
         # Increment total number of dialysis sessions the person has ever had in their lifetime
         df.at[person_id, 'nc_ckd_total_dialysis_sessions'] += 1
 
-
         self.add_equipment({'Chair', 'Dialysis Machine', 'Dialyser (Artificial Kidney)',
                             'Bloodlines', 'Dialysate solution', 'Dialysis water treatment system'})
-
-        next_session_date = self.sim.date + pd.DateOffset(days=3)
-        self.sim.modules['HealthSystem'].schedule_hsi_event(self,
-            topen=next_session_date,
-            tclose=next_session_date + pd.DateOffset(days=1),
-            priority=1
-        )
+        self._schedule_next_session()
 
     def never_ran(self) -> None:
-        """What to do if the event is never run by the HealthSystem"""
-        # Reschedule this HSI to happen again 3 days time.
-        next_session_date = self.sim.date + pd.DateOffset(days=3)
-        self.sim.modules['HealthSystem'].schedule_hsi_event(self,
-            topen=next_session_date,
-            tclose=next_session_date + pd.DateOffset(days=1),
-            priority=1
-        )
+        """What to do if the event is never run by the HealthSystem: reschedule"""
+        self._schedule_next_session()
+
 
 class HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment(HSI_Event, IndividualScopeEventMixin):
     """
@@ -1904,113 +1416,64 @@ class HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment(HSI_Event,
         """Do what is required to be done for each event that is being investigated."""
         person_id = self.target
         df = self.sim.population.props
+        p = self.module.parameters
 
         # Run a test to diagnose whether the person has condition:
         if _ev == 'ever_stroke':
-            self.add_equipment({'Computed Tomography (CT machine)',
-                                'CT scanner accessories',
-                                'Analyser, Blood Gas',
-                                'Knee continuous passive motion machine',
-                                'Knee continuous range of motion machine',
-                                'Dual ergometer',
-                                'Patellar reflex hammer',
-                                *self.healthcare_system.equipment.from_pkg_names('Emergency')
-                                })
-
+            self.add_equipment({'Computed Tomography (CT machine)', 'CT scanner accessories', 'Analyser, Blood Gas',
+                                'Knee continuous passive motion machine', 'Knee continuous range of motion machine',
+                                'Dual ergometer', 'Patellar reflex hammer',
+                                *self.healthcare_system.equipment.from_pkg_names('Emergency')})
         if _ev == 'ever_heart_attack':
-            self.add_equipment({'Electrocardiogram',
-                                'Analyser, Blood Gas',
+            self.add_equipment({'Electrocardiogram', 'Analyser, Blood Gas',
                                 *self.healthcare_system.equipment.from_pkg_names('Emergency')})
 
+        if not self.sim.modules['HealthSystem'].dx_manager.run_dx_test(dx_tests_to_run=f'assess_{_ev}',
+                                                                       hsi_event=self):
+            return
+        # Record date of diagnosis
+        df.at[person_id, f'nc_{_ev}_date_diagnosis'] = self.sim.date
+        df.at[person_id, f'nc_{_ev}_ever_diagnosed'] = True
+        if not p['prob_care_provided_given_seek_emergency_care'] > self.module.rng.random_sample():
+            return
 
-        dx_result = self.sim.modules['HealthSystem'].dx_manager.run_dx_test(
-            dx_tests_to_run=f'assess_{_ev}',
-            hsi_event=self
-        )
-        if dx_result:
-            # Record date of diagnosis
-            df.at[person_id, f'nc_{_ev}_date_diagnosis'] = self.sim.date
-            df.at[person_id, f'nc_{_ev}_ever_diagnosed'] = True
-            if self.module.parameters['prob_care_provided_given_seek_emergency_care'] > self.module.rng.random_sample():
-
-                # If care is provided....
-                dose = 20 if _ev == 'ever_stroke' else 40
-
-                if self.get_consumables(
-                    item_codes={self.module.parameters[f'{_ev}_hsi'].get(
-                        'emergency_medication_item_code').astype(int): dose}
-                ):
-                    logger.debug(key='debug', data='Treatment will be provided.')
-                    df.at[person_id, f'nc_{_ev}_on_medication'] = True
-                    df.at[person_id, f'nc_{_ev}_medication_prevents_death'] = \
-                        self.module.rng.rand() < self.module.parameters[f'{_ev}_hsi'].pr_treatment_works
-                    if df.at[person_id, f'nc_{_ev}_medication_prevents_death']:
-                        # Cancel the scheduled death data
-                        df.at[person_id, f'nc_{_ev}_scheduled_date_death'] = pd.NaT
-                        # Remove all symptoms of event instantly
-                        self.sim.modules['SymptomManager'].change_symptom(
-                            person_id=person_id,
-                            symptom_string=f'{_ev}_damage',
-                            add_or_remove='-',
-                            disease_module=self.module)
-                        # Start the person on regular medication
-                        self.sim.modules['HealthSystem'].schedule_hsi_event(
-                            hsi_event=HSI_CardioMetabolicDisorders_StartWeightLossAndMedication(
-                                module=self.module,
-                                person_id=person_id,
-                                condition=_ev
-                            ),
-                            priority=0,
-                            topen=self.sim.date,
-                            tclose=None
-                        )
-                else:
-                    # Consumables not available
-                    logger.debug(key='debug', data='Treatment will not be provided due to no available consumables')
+        # If care is provided....
+        if self.get_consumables(
+            item_codes={p[f'{_ev}_hsi'].get('emergency_medication_item_code').astype(int):
+                        20 if _ev == 'ever_stroke' else 40}
+        ):
+            logger.debug(key='debug', data='Treatment will be provided.')
+            df.at[person_id, f'nc_{_ev}_on_medication'] = True
+            df.at[person_id, f'nc_{_ev}_medication_prevents_death'] = \
+                self.module.rng.rand() < p[f'{_ev}_hsi'].pr_treatment_works
+            if df.at[person_id, f'nc_{_ev}_medication_prevents_death']:
+                # Cancel the scheduled death data
+                df.at[person_id, f'nc_{_ev}_scheduled_date_death'] = pd.NaT
+                # Remove all symptoms of event instantly
+                self.sim.modules['SymptomManager'].change_symptom(
+                    person_id=person_id,
+                    symptom_string=f'{_ev}_damage',
+                    add_or_remove='-',
+                    disease_module=self.module)
+                # Start the person on regular medication
+                _schedule_start_weight_loss_and_medication(self, person_id, _ev)
+        else:
+            # Consumables not available
+            logger.debug(key='debug', data='Treatment will not be provided due to no available consumables')
 
     def apply(self, person_id, squeeze_factor):
-        hs = self.sim.modules["HealthSystem"]
-        df = self.sim.population.props
-
-        logger.debug(
-            key='debug',
-            data=('This is HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment: '
-                  f'We are now ready to treat this person {person_id}.'),
-        )
-        logger.debug(
-            key='debug',
-            data=('This is HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment: '
-                  f'The squeeze-factor is {squeeze_factor}.'),
-        )
+        for msg in [f'We are now ready to treat this person {person_id}.', f'The squeeze-factor is {squeeze_factor}.']:
+            logger.debug(key='debug',
+                         data=f'This is HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment: {msg}')
         self.add_equipment(self.healthcare_system.equipment.from_pkg_names('ICU'))
 
         for _ev in self.events_to_investigate:
             self.do_for_each_event_to_be_investigated(_ev)
 
-        # Also run a test for hypertension according to some probability, since both events are related to hypertension:
+        # Also run a test for hypertension according to some probability, since both events are related to
+        # hypertension (and if so, start weight loss treatment medication for hypertension):
         if self.module.rng.rand() < self.module.parameters['hypertension_hsi']['pr_assessed_other_symptoms']:
-            # Run a test to diagnose whether the person has condition:
-            dx_result = hs.dx_manager.run_dx_test(
-                dx_tests_to_run='assess_hypertension',
-                hsi_event=self
-            )
-            df.at[person_id, 'nc_hypertension_date_last_test'] = self.sim.date
-            if dx_result:
-                # Record date of diagnosis:
-                df.at[person_id, 'nc_hypertension_date_diagnosis'] = self.sim.date
-                df.at[person_id, 'nc_hypertension_ever_diagnosed'] = True
-
-                # Start weight loss treatment medication for hypertension
-                hs.schedule_hsi_event(
-                    hsi_event=HSI_CardioMetabolicDisorders_StartWeightLossAndMedication(
-                        module=self.module,
-                        person_id=person_id,
-                        condition='hypertension'
-                    ),
-                    priority=0,
-                    topen=self.sim.date,
-                    tclose=None
-                )
+            _test_for_condition(self, person_id, 'hypertension')
 
     def did_not_run(self):
         logger.debug(key='debug', data='HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment: did not run')

@@ -23,21 +23,39 @@ def predict_for_dataframe(self, df, rng=None, **externals):
 import pandas as pd
 
 
+def _individual_risk(index, params, intercept_key, *effects):
+    """Returns (as a single row series, as expected by the caller of an individual level model) the value of the
+    parameter `intercept_key` multiplied, in turn, by the parameter `key` of each (applies, key) pair of `effects` for
+    which `applies` is true"""
+    result = params[intercept_key]
+    for applies, key in effects:
+        if applies:
+            result *= params[key]
+    return pd.Series(data=[result], index=index)
+
+
+def _scale_population(result, params, effects):
+    """Multiplies the rows of the series `result` selected by each (mask, key) pair of `effects` by the parameter `key`
+    and returns the result converted from odds to a probability"""
+    for mask, key in effects:
+        result[mask] *= params[key]
+    return result / (1 + result)
+
+
+def _age_band_effects(df, prefix):
+    """(mask, parameter key) pairs for the five year age bands from 20-24 to 45-49 used in the care seeking models"""
+    return [((df.age_years > lower - 1) & (df.age_years < lower + 5), f'{prefix}_{lower}_{lower + 4}')
+            for lower in range(20, 50, 5)]
+
+
 def predict_post_term_labour(self, df, rng=None, **externals):
     """
     Individual level linear model which predicts an individuals probability of post term labour. Risk is increased in
     women who are obses
     """
     person = df.iloc[0]
-    params = self.parameters
-    result = params['risk_post_term_labour']
-
-    if person['li_bmi'] == 4:
-        result *= params['rr_potl_bmi_30_35']
-    if person['li_bmi'] == 5:
-        result *= params['rr_potl_bmi_35+']
-
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(df.index, self.parameters, 'risk_post_term_labour', (person['li_bmi'] == 4, 'rr_potl_bmi_30_35'),
+                            (person['li_bmi'] == 5, 'rr_potl_bmi_35+'))
 
 
 def predict_parity(self, df, rng=None, **externals):
@@ -50,24 +68,18 @@ def predict_parity(self, df, rng=None, **externals):
 
     result += (df.age_years * params['effect_age_parity_lr2010'])
 
-    result[df.li_mar_stat == 2] += params['effect_mar_stat_2_parity_lr2010']
-    result[df.li_mar_stat == 3] += params['effect_mar_stat_3_parity_lr2010']
-    result[df.li_wealth == 1] += params['effect_wealth_lev_1_parity_lr2010']
-    result[df.li_wealth == 2] += params['effect_wealth_lev_2_parity_lr2010']
-    result[df.li_wealth == 3] += params['effect_wealth_lev_3_parity_lr2010']
-    result[df.li_wealth == 4] += params['effect_wealth_lev_4_parity_lr2010']
-
-    result[df.li_ed_lev == 2] += params['effect_edu_lev_2_parity_lr2010']
-    result[df.li_ed_lev == 3] += params['effect_edu_lev_3_parity_lr2010']
-
-    result[~df.li_urban] += params['effect_rural_parity_lr2010']
+    for mask, key in ((df.li_mar_stat == 2, 'effect_mar_stat_2_parity_lr2010'),
+                      (df.li_mar_stat == 3, 'effect_mar_stat_3_parity_lr2010'),
+                      *((df.li_wealth == lev, f'effect_wealth_lev_{lev}_parity_lr2010') for lev in (1, 2, 3, 4)),
+                      (df.li_ed_lev == 2, 'effect_edu_lev_2_parity_lr2010'),
+                      (df.li_ed_lev == 3, 'effect_edu_lev_3_parity_lr2010'),
+                      (~df.li_urban, 'effect_rural_parity_lr2010')):
+        result[mask] += params[key]
 
     # Return the result as a rounded integer (values are originally floats and can be negative)
     result = result.round()
     result.loc[result < 0] = 0
-    result = result.astype(int)
-
-    return result
+    return result.astype(int)
 
 
 def predict_obstruction_cpd_ip(self, df, rng=None, **externals):
@@ -77,18 +89,12 @@ def predict_obstruction_cpd_ip(self, df, rng=None, **externals):
      women whose foetus is macrosomic (>4kg)
     """
     person = df.iloc[0]
-    params = self.module.current_parameters
-    result = params['prob_obstruction_cpd']
-
     # Effect of stunting only applied if the module is registered
-    if 'Stunting' in self.module.sim.modules:
-        if person['un_HAZ_category'] != 'HAZ>=-2':
-            result *= params['rr_obstruction_cpd_stunted_mother']
-
-    if externals['macrosomia']:
-        result *= params['rr_obstruction_foetal_macrosomia']
-
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(
+        df.index, self.module.current_parameters, 'prob_obstruction_cpd',
+        ('Stunting' in self.module.sim.modules and person['un_HAZ_category'] != 'HAZ>=-2',
+         'rr_obstruction_cpd_stunted_mother'),
+        (externals['macrosomia'], 'rr_obstruction_foetal_macrosomia'))
 
 
 def predict_sepsis_chorioamnionitis_ip(self, df, rng=None, **externals):
@@ -98,17 +104,12 @@ def predict_sepsis_chorioamnionitis_ip(self, df, rng=None, **externals):
     decreased for women who have received antibiotics for PROM and in those who experienced clean delivery practices
     """
     person = df.iloc[0]
-    params = self.parameters
-    result = params['prob_sepsis_chorioamnionitis']
-
-    if person['ps_premature_rupture_of_membranes']:
-        result *= params['rr_sepsis_chorio_prom']
-    if person['ac_received_abx_for_prom'] or externals['received_abx_for_prom']:
-        result *= params['treatment_effect_maternal_chorio_abx_prom']
-    if externals['received_clean_delivery']:
-        result *= params['treatment_effect_maternal_infection_clean_delivery']
-
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(
+        df.index, self.parameters, 'prob_sepsis_chorioamnionitis',
+        (person['ps_premature_rupture_of_membranes'], 'rr_sepsis_chorio_prom'),
+        (person['ac_received_abx_for_prom'] or externals['received_abx_for_prom'],
+         'treatment_effect_maternal_chorio_abx_prom'),
+        (externals['received_clean_delivery'], 'treatment_effect_maternal_infection_clean_delivery'))
 
 
 def predict_sepsis_endometritis_pp(self, df, rng=None, **externals):
@@ -117,15 +118,10 @@ def predict_sepsis_endometritis_pp(self, df, rng=None, **externals):
     to endometritis during the postnatal period. Risk is increased in women who delivered via caesarean section and
     decreased in those who experienced clean delivery practices
     """
-    params = self.parameters
-    result = params['prob_sepsis_endometritis']
-
-    if externals['mode_of_delivery'] == 'caesarean_section':
-        result *= params['rr_sepsis_endometritis_post_cs']
-    if externals['received_clean_delivery']:
-        result *= params['treatment_effect_maternal_infection_clean_delivery']
-
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(
+        df.index, self.parameters, 'prob_sepsis_endometritis',
+        (externals['mode_of_delivery'] == 'caesarean_section', 'rr_sepsis_endometritis_post_cs'),
+        (externals['received_clean_delivery'], 'treatment_effect_maternal_infection_clean_delivery'))
 
 
 def predict_sepsis_skin_soft_tissue_pp(self, df, rng=None, **externals):
@@ -134,15 +130,10 @@ def predict_sepsis_skin_soft_tissue_pp(self, df, rng=None, **externals):
     to skin/soft tissue infection during the postnatal period.Risk is increased in women who delivered via caesarean
     section and decreased in those who experienced clean delivery practices
     """
-    params = self.parameters
-    result = params['prob_sepsis_skin_soft_tissue']
-
-    if externals['mode_of_delivery'] == 'caesarean_section':
-        result *= params['rr_sepsis_sst_post_cs']
-    if externals['received_clean_delivery']:
-        result *= params['treatment_effect_maternal_infection_clean_delivery']
-
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(
+        df.index, self.parameters, 'prob_sepsis_skin_soft_tissue',
+        (externals['mode_of_delivery'] == 'caesarean_section', 'rr_sepsis_sst_post_cs'),
+        (externals['received_clean_delivery'], 'treatment_effect_maternal_infection_clean_delivery'))
 
 
 def predict_sepsis_urinary_tract_pp(self, df, rng=None, **externals):
@@ -151,13 +142,9 @@ def predict_sepsis_urinary_tract_pp(self, df, rng=None, **externals):
     to urinary tract infection during the postnatal period. Risk is decreased in those who experienced clean
     delivery practices
     """
-    params = self.parameters
-    result = params['prob_sepsis_urinary_tract']
-
-    if externals['received_clean_delivery']:
-        result *= params['treatment_effect_maternal_infection_clean_delivery']
-
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(
+        df.index, self.parameters, 'prob_sepsis_urinary_tract',
+        (externals['received_clean_delivery'], 'treatment_effect_maternal_infection_clean_delivery'))
 
 
 def predict_sepsis_death(self, df, rng=None, **externals):
@@ -165,14 +152,8 @@ def predict_sepsis_death(self, df, rng=None, **externals):
     Individual level linear model which predicts an individuals probability of death due to postpartum sepsis.
     Probability of death is reduced in the presence of treatment.
     """
-    person = df.iloc[0]
-    params = self.parameters
-    result = params['cfr_pp_sepsis']
-
-    if person['la_sepsis_treatment']:
-        result *= params['sepsis_treatment_effect_md']
-
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(df.index, self.parameters, 'cfr_pp_sepsis',
+                            (df.la_sepsis_treatment.iloc[0], 'sepsis_treatment_effect_md'))
 
 
 def predict_eclampsia_death(self, df, rng=None, **externals):
@@ -182,17 +163,11 @@ def predict_eclampsia_death(self, df, rng=None, **externals):
     magnesium sulphate and IV antihypertensives
     """
     person = df.iloc[0]
-    params = self.parameters
-    result = params['cfr_eclampsia']
-
-    if person['la_eclampsia_treatment'] or person['ac_mag_sulph_treatment']:
-        result *= params['eclampsia_treatment_effect_md']
-
-    if person['la_maternal_hypertension_treatment'] or person['ac_iv_anti_htn_treatment']:
-        result *= params['anti_htns_treatment_effect_md']
-
-    # caller expects a series to be returned
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(
+        df.index, self.parameters, 'cfr_eclampsia',
+        (person['la_eclampsia_treatment'] or person['ac_mag_sulph_treatment'], 'eclampsia_treatment_effect_md'),
+        (person['la_maternal_hypertension_treatment'] or person['ac_iv_anti_htn_treatment'],
+         'anti_htns_treatment_effect_md'))
 
 
 def predict_severe_pre_eclamp_death(self, df, rng=None, **externals):
@@ -201,14 +176,10 @@ def predict_severe_pre_eclamp_death(self, df, rng=None, **externals):
     pre-eclampsia. Probability of death is reduced in the presence of treatment.
     """
     person = df.iloc[0]
-    params = self.parameters
-    result = params['cfr_severe_pre_eclamp']
-
-    if person['la_maternal_hypertension_treatment'] or person['ac_iv_anti_htn_treatment']:
-        result *= params['anti_htns_treatment_effect_md']
-
-    # caller expects a series to be returned
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(
+        df.index, self.parameters, 'cfr_severe_pre_eclamp',
+        (person['la_maternal_hypertension_treatment'] or person['ac_iv_anti_htn_treatment'],
+         'anti_htns_treatment_effect_md'))
 
 
 def predict_placental_abruption_ip(self, df, rng=None, **externals):
@@ -218,16 +189,10 @@ def predict_placental_abruption_ip(self, df, rng=None, **externals):
     via caesarean section and in women with gestational hypertension
     """
     person = df.iloc[0]
-    params = self.parameters
-    result = params['prob_placental_abruption_during_labour']
-
-    if person['la_previous_cs_delivery'] > 0:
-        result *= params['rr_placental_abruption_previous_cs']
-    if person['ps_htn_disorders'] != 'none':
-        result *= params['rr_placental_abruption_hypertension']
-
-    # caller expects a series to be returned
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(
+        df.index, self.parameters, 'prob_placental_abruption_during_labour',
+        (person['la_previous_cs_delivery'] > 0, 'rr_placental_abruption_previous_cs'),
+        (person['ps_htn_disorders'] != 'none', 'rr_placental_abruption_hypertension'))
 
 
 def predict_antepartum_haem_ip(self, df, rng=None, **externals):
@@ -255,17 +220,9 @@ def predict_antepartum_haem_death(self, df, rng=None, **externals):
     haemorrhage. Probability of death is reduced in the presence of treatment. Separate treatment effects are present
     for blood transfusion and caesarean delivery
     """
-    params = self.parameters
-    result = params['cfr_aph']
-
-    if externals['received_blood_transfusion']:
-        result *= params['aph_bt_treatment_effect_md']
-
-    if externals['mode_of_delivery'] == 'caesarean_section':
-        result *= params['aph_cs_treatment_effect_md']
-
-    # caller expects a series to be returned
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(
+        df.index, self.parameters, 'cfr_aph', (externals['received_blood_transfusion'], 'aph_bt_treatment_effect_md'),
+        (externals['mode_of_delivery'] == 'caesarean_section', 'aph_cs_treatment_effect_md'))
 
 
 def predict_pph_uterine_atony_pp(self, df, rng=None, **externals):
@@ -275,27 +232,15 @@ def predict_pph_uterine_atony_pp(self, df, rng=None, **externals):
      prophylactic treatment
     """
     person = df.iloc[0]
-    params = self.module.current_parameters
-    result = params['prob_pph_uterine_atony']
-
-    if externals['amtsl_given']:
-        result *= params['treatment_effect_amtsl']
-
-    if person['pn_htn_disorders'] != 'none':
-        result *= params['rr_pph_ua_hypertension']
-
-    if 'CardioMetabolicDisorders' in self.module.sim.modules:
-        if (person['pn_htn_disorders'] == 'none') and (person['nc_hypertension']):
-            result *= params['rr_pph_ua_hypertension']
-
-    if person['ps_multiple_pregnancy']:
-        result *= params['rr_pph_ua_multiple_pregnancy']
-    if person['la_placental_abruption'] or person['ps_placental_abruption']:
-        result *= params['rr_pph_ua_placental_abruption']
-    if externals['macrosomia']:
-        result *= params['rr_pph_ua_macrosomia']
-
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(
+        df.index, self.module.current_parameters, 'prob_pph_uterine_atony',
+        (externals['amtsl_given'], 'treatment_effect_amtsl'),
+        (person['pn_htn_disorders'] != 'none', 'rr_pph_ua_hypertension'),
+        ('CardioMetabolicDisorders' in self.module.sim.modules and
+         (person['pn_htn_disorders'] == 'none') and (person['nc_hypertension']), 'rr_pph_ua_hypertension'),
+        (person['ps_multiple_pregnancy'], 'rr_pph_ua_multiple_pregnancy'),
+        (person['la_placental_abruption'] or person['ps_placental_abruption'], 'rr_pph_ua_placental_abruption'),
+        (externals['macrosomia'], 'rr_pph_ua_macrosomia'))
 
 
 def predict_pph_retained_placenta_pp(self, df, rng=None, **externals):
@@ -304,13 +249,8 @@ def predict_pph_retained_placenta_pp(self, df, rng=None, **externals):
     haemorrhage due to an retained placenta following birth. Risk reduced by the presence of
     prophylactic treatment
     """
-    params = self.parameters
-    result = params['prob_pph_retained_placenta']
-
-    if externals['amtsl_given']:
-        result *= params['treatment_effect_amtsl']
-
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(df.index, self.parameters, 'prob_pph_retained_placenta',
+                            (externals['amtsl_given'], 'treatment_effect_amtsl'))
 
 
 def predict_postpartum_haem_pp_death(self, df, rng=None, **externals):
@@ -319,18 +259,12 @@ def predict_postpartum_haem_pp_death(self, df, rng=None, **externals):
     haemorrhage. Probability of death is reduced in the presence of treatment and increased in women with anaemia.
     Seperate treatment effects are present for surgical management or blood transfusion
     """
-    person = df.iloc[0]
-    params = self.module.current_parameters
-    treatment = self.module.pph_treatment.to_strings(person.la_postpartum_haem_treatment)
-    result = params['cfr_pp_pph']
-
-    if ('surgery' in treatment) or ('hysterectomy' in treatment):  # todo: replace bitset property with bool?
-        result *= params['pph_treatment_effect_surg_md']
-
-    if externals['received_blood_transfusion']:
-        result *= params['pph_bt_treatment_effect_md']
-
-    return pd.Series(data=[result], index=df.index)
+    treatment = self.module.pph_treatment.to_strings(df.la_postpartum_haem_treatment.iloc[0])
+    # todo: replace bitset property with bool?
+    return _individual_risk(
+        df.index, self.module.current_parameters, 'cfr_pp_pph',
+        (('surgery' in treatment) or ('hysterectomy' in treatment), 'pph_treatment_effect_surg_md'),
+        (externals['received_blood_transfusion'], 'pph_bt_treatment_effect_md'))
 
 
 def predict_uterine_rupture_ip(self, df, rng=None, **externals):
@@ -342,12 +276,12 @@ def predict_uterine_rupture_ip(self, df, rng=None, **externals):
     params = self.parameters
     result = pd.Series(data=params['prob_uterine_rupture'], index=df.index)
 
-    result[df.la_parity == 2] *= params['rr_ur_parity_2']
-    result[(df.la_parity > 2) & (df.la_parity < 5)] *= params['rr_ur_parity_3_or_4']
-    result[df.la_parity >= 5] *= params['rr_ur_parity_5+']
-
-    result[df.la_previous_cs_delivery > 0] *= params['rr_ur_prev_cs']
-    result[df.la_obstructed_labour] *= params['rr_ur_obstructed_labour']
+    for mask, key in ((df.la_parity == 2, 'rr_ur_parity_2'),
+                      ((df.la_parity > 2) & (df.la_parity < 5), 'rr_ur_parity_3_or_4'),
+                      (df.la_parity >= 5, 'rr_ur_parity_5+'),
+                      (df.la_previous_cs_delivery > 0, 'rr_ur_prev_cs'),
+                      (df.la_obstructed_labour, 'rr_ur_obstructed_labour')):
+        result[mask] *= params[key]
 
     return result
 
@@ -359,16 +293,10 @@ def predict_uterine_rupture_death(self, df, rng=None, **externals):
     interventions and blood transfusion
     """
     person = df.iloc[0]
-    params = self.parameters
-    result = params['cfr_uterine_rupture']
-
-    if person['la_uterine_rupture_treatment'] or person['la_has_had_hysterectomy']:
-        result *= params['ur_repair_treatment_effect_md']
-
-    if externals['received_blood_transfusion']:
-        result *= params['ur_treatment_effect_bt_md']
-
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(
+        df.index, self.parameters, 'cfr_uterine_rupture',
+        (person['la_uterine_rupture_treatment'] or person['la_has_had_hysterectomy'], 'ur_repair_treatment_effect_md'),
+        (externals['received_blood_transfusion'], 'ur_treatment_effect_bt_md'))
 
 
 def predict_intrapartum_still_birth(self, df, rng=None, **externals):
@@ -379,35 +307,18 @@ def predict_intrapartum_still_birth(self, df, rng=None, **externals):
     assisted vaginal delivery
     """
     person = df.iloc[0]
-    params = self.parameters
-    result = params['prob_ip_still_birth']
-
-    if not person['is_alive']:
-        result *= params['rr_still_birth_maternal_death']
-    if person['la_uterine_rupture']:
-        result *= params['rr_still_birth_ur']
-    if person['la_obstructed_labour']:
-        result *= params['rr_still_birth_ol']
-    if person['la_antepartum_haem'] != 'none':
-        result *= params['rr_still_birth_aph']
-    if person['ps_antepartum_haemorrhage'] != 'none':
-        result *= params['rr_still_birth_aph']
-
-    if person['ps_htn_disorders'] != 'none':
-        result *= params['rr_still_birth_hypertension']
-
-    if person['la_sepsis'] or person['ps_chorioamnionitis']:
-        result *= params['rr_still_birth_sepsis']
-    if person['ps_multiple_pregnancy']:
-        result *= params['rr_still_birth_multiple_pregnancy']
-
-    if externals['mode_of_delivery'] == 'caesarean_section':
-        result *= params['treatment_effect_cs_still_birth']
-
-    if externals['mode_of_delivery'] == 'instrumental':
-        result *= params['treatment_effect_avd_still_birth']
-
-    return pd.Series(data=[result], index=df.index)
+    return _individual_risk(
+        df.index, self.parameters, 'prob_ip_still_birth',
+        (not person['is_alive'], 'rr_still_birth_maternal_death'),
+        (person['la_uterine_rupture'], 'rr_still_birth_ur'),
+        (person['la_obstructed_labour'], 'rr_still_birth_ol'),
+        (person['la_antepartum_haem'] != 'none', 'rr_still_birth_aph'),
+        (person['ps_antepartum_haemorrhage'] != 'none', 'rr_still_birth_aph'),
+        (person['ps_htn_disorders'] != 'none', 'rr_still_birth_hypertension'),
+        (person['la_sepsis'] or person['ps_chorioamnionitis'], 'rr_still_birth_sepsis'),
+        (person['ps_multiple_pregnancy'], 'rr_still_birth_multiple_pregnancy'),
+        (externals['mode_of_delivery'] == 'caesarean_section', 'treatment_effect_cs_still_birth'),
+        (externals['mode_of_delivery'] == 'instrumental', 'treatment_effect_avd_still_birth'))
 
 
 def predict_probability_delivery_health_centre(self, df, rng=None, **externals):
@@ -419,29 +330,14 @@ def predict_probability_delivery_health_centre(self, df, rng=None, **externals):
     increased in married women and rural women
     """
     params = self.parameters
-    result = pd.Series(data=params['odds_deliver_in_health_centre'], index=df.index)
-
-    result[(df.age_years > 19) & (df.age_years < 25)] *= params['rrr_hc_delivery_age_20_24']
-    result[(df.age_years > 24) & (df.age_years < 30)] *= params['rrr_hc_delivery_age_25_29']
-    result[(df.age_years > 29) & (df.age_years < 35)] *= params['rrr_hc_delivery_age_30_34']
-    result[(df.age_years > 34) & (df.age_years < 40)] *= params['rrr_hc_delivery_age_35_39']
-    result[(df.age_years > 39) & (df.age_years < 45)] *= params['rrr_hc_delivery_age_40_44']
-    result[(df.age_years > 44) & (df.age_years < 50)] *= params['rrr_hc_delivery_age_45_49']
-
-    result[df.li_wealth == 1] *= params['rrr_hc_delivery_wealth_1']
-    result[df.li_wealth == 2] *= params['rrr_hc_delivery_wealth_2']
-    result[df.li_wealth == 3] *= params['rrr_hc_delivery_wealth_3']
-    result[df.li_wealth == 4] *= params['rrr_hc_delivery_wealth_4']
-
-    result[(df.la_parity > 2) & (df.la_parity < 5)] *= params['rrr_hc_delivery_parity_3_to_4']
-    result[(df.la_parity > 4)] *= params['rrr_hc_delivery_parity_>4']
-
-    result[~df.li_urban] *= params['rrr_hc_delivery_rural']
-
-    result[df.li_mar_stat == 2] *= params['rrr_hc_delivery_married']
-
-    result = result / (1 + result)
-    return result
+    return _scale_population(
+        pd.Series(data=params['odds_deliver_in_health_centre'], index=df.index), params,
+        [*_age_band_effects(df, 'rrr_hc_delivery_age'),
+         *((df.li_wealth == lev, f'rrr_hc_delivery_wealth_{lev}') for lev in (1, 2, 3, 4)),
+         ((df.la_parity > 2) & (df.la_parity < 5), 'rrr_hc_delivery_parity_3_to_4'),
+         ((df.la_parity > 4), 'rrr_hc_delivery_parity_>4'),
+         (~df.li_urban, 'rrr_hc_delivery_rural'),
+         (df.li_mar_stat == 2, 'rrr_hc_delivery_married')])
 
 
 def predict_probability_delivery_at_home(self, df, rng=None, **externals):
@@ -453,32 +349,16 @@ def predict_probability_delivery_at_home(self, df, rng=None, **externals):
      or secondary education, decreased in higher wealth and increased in higher parity
     """
     params = self.parameters
-    result = pd.Series(data=params['odds_deliver_at_home'], index=df.index)
-
-    result[(df.age_years > 19) & (df.age_years < 25)] *= params['rrr_hb_delivery_age_20_24']
-    result[(df.age_years > 24) & (df.age_years < 30)] *= params['rrr_hb_delivery_age_25_29']
-    result[(df.age_years > 29) & (df.age_years < 35)] *= params['rrr_hb_delivery_age_30_34']
-    result[(df.age_years > 34) & (df.age_years < 40)] *= params['rrr_hb_delivery_age_35_39']
-    result[(df.age_years > 39) & (df.age_years < 45)] *= params['rrr_hb_delivery_age_40_44']
-    result[(df.age_years > 44) & (df.age_years < 50)] *= params['rrr_hb_delivery_age_45_49']
-
-    result[~df.li_urban] *= params['rrr_hb_delivery_rural']
-
-    result[(df.la_parity > 2) & (df.la_parity < 5)] *= params['rrr_hb_delivery_parity_3_to_4']
-    result[(df.la_parity > 4)] *= params['rrr_hb_delivery_parity_>4']
-
-    result[df.li_ed_lev == 2] *= params['rrr_hb_delivery_primary_education']
-    result[df.li_ed_lev == 3] *= params['rrr_hb_delivery_secondary_education']
-
-    result[df.li_wealth == 1] *= params['rrr_hb_delivery_wealth_1']
-    result[df.li_wealth == 2] *= params['rrr_hb_delivery_wealth_2']
-    result[df.li_wealth == 3] *= params['rrr_hb_delivery_wealth_3']
-    result[df.li_wealth == 4] *= params['rrr_hb_delivery_wealth_4']
-
-    result[df.li_mar_stat == 3] *= params['rrr_hb_delivery_married']
-
-    result = result / (1 + result)
-    return result
+    return _scale_population(
+        pd.Series(data=params['odds_deliver_at_home'], index=df.index), params,
+        [*_age_band_effects(df, 'rrr_hb_delivery_age'),
+         (~df.li_urban, 'rrr_hb_delivery_rural'),
+         ((df.la_parity > 2) & (df.la_parity < 5), 'rrr_hb_delivery_parity_3_to_4'),
+         ((df.la_parity > 4), 'rrr_hb_delivery_parity_>4'),
+         (df.li_ed_lev == 2, 'rrr_hb_delivery_primary_education'),
+         (df.li_ed_lev == 3, 'rrr_hb_delivery_secondary_education'),
+         *((df.li_wealth == lev, f'rrr_hb_delivery_wealth_{lev}') for lev in (1, 2, 3, 4)),
+         (df.li_mar_stat == 3, 'rrr_hb_delivery_married')])
 
 
 def predict_postnatal_check(self, df, rng=None, **externals):
@@ -490,22 +370,14 @@ def predict_postnatal_check(self, df, rng=None, **externals):
     delivering in a facility and via caeasrean section and lower in women with higher parity
     """
     params = self.parameters
-    result = pd.Series(data=params['odds_will_attend_pnc'], index=df.index)
-
-    result[(df.age_years > 29) & (df.age_years < 36)] *= params['or_pnc_age_30_35']
-    result[(df.age_years >= 36)] *= params['or_pnc_age_>35']
-
-    result[~df.li_urban] *= params['or_pnc_rural']
-
-    result[df.li_wealth == 1] *= params['or_pnc_wealth_level_1']
-
-    result[(df.la_parity > 4)] *= params['or_pnc_parity_>4']
-
-    result[(df.ac_total_anc_visits_current_pregnancy > 3)] *= params['or_pnc_anc4+']
-
-    result[externals['mode_of_delivery'] == 'caesarean_section'] *= params['or_pnc_caesarean_delivery']
-    result[(externals['delivery_setting'] == 'health_centre') | (externals['delivery_setting'] == 'hospital')] \
-        *= params['or_pnc_facility_delivery']
-
-    result = result / (1 + result)
-    return result
+    return _scale_population(
+        pd.Series(data=params['odds_will_attend_pnc'], index=df.index), params,
+        [((df.age_years > 29) & (df.age_years < 36), 'or_pnc_age_30_35'),
+         ((df.age_years >= 36), 'or_pnc_age_>35'),
+         (~df.li_urban, 'or_pnc_rural'),
+         (df.li_wealth == 1, 'or_pnc_wealth_level_1'),
+         ((df.la_parity > 4), 'or_pnc_parity_>4'),
+         ((df.ac_total_anc_visits_current_pregnancy > 3), 'or_pnc_anc4+'),
+         (externals['mode_of_delivery'] == 'caesarean_section', 'or_pnc_caesarean_delivery'),
+         ((externals['delivery_setting'] == 'health_centre') | (externals['delivery_setting'] == 'hospital'),
+          'or_pnc_facility_delivery')])

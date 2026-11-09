@@ -106,7 +106,9 @@ def sample_outcome(probs: pd.DataFrame, rng: np.random.RandomState):
     """
 
     # Scaling to ensure that the sum in each row not exceed 1.0
-    probs = probs.apply(lambda row: (row / row.sum() if row.sum() >= 1.0 else row), axis=1)
+    # (`np.nansum` over the rows of a C-contiguous array gives exactly the same values as `row.sum()` for each row)
+    row_sums = np.nansum(np.ascontiguousarray(probs.to_numpy()), axis=1)
+    probs = probs.div(np.where(row_sums >= 1.0, row_sums, 1.0), axis=0)
     assert (probs.sum(axis=1) < (1.0 + 1e-6)).all(), "Probabilities across columns cannot sum to more than 1.0"
 
     # Compare uniform deviate to cumulative sum across columns, after including a "null" column (for no event).
@@ -213,7 +215,7 @@ class BitsetHandler:
 
     def _test(self, where, first, columns, test):
         """Apply `test` to the bitset value(s) for the rows in `where`."""
-        matched = test(self.df.loc[where, self._get_columns(columns)])
+        matched = test(self.df[self._get_columns(columns)].loc[where])
         return matched.iloc[0] if first else matched
 
     def has(
@@ -291,6 +293,13 @@ def random_date(start, end, rng):
 def str_to_pandas_date(date_string):
     """Convert a string with the format YYYY-MM-DD to a pandas Timestamp (aka TLO Date) object."""
     return pd.to_datetime(date_string, format="%Y-%m-%d")
+
+
+def get_person_properties(df: pd.DataFrame, person_id, columns: List[str]) -> pd.Series:
+    """Equivalent to ``df.loc[person_id, columns]`` for a dataframe with columns of mixed types (i.e. an object Series
+    holding the same values), but much faster for a dataframe with many columns, such as the population dataframe, as
+    only the requested columns are read."""
+    return pd.Series([df.at[person_id, c] for c in columns], index=columns, dtype=object, name=person_id)
 
 
 def hash_dataframe(dataframe: pd.DataFrame):

@@ -77,7 +77,7 @@ class HealthBurden(Module):
         dem = self.other('demography')
         ls = self.other('lifestyle')
         start = self.sim.t.start.to_pandas()
-        self.end_date = self.sim.t.stop.to_pandas() # TLO's end_date: the day after the last one simulated
+        self.end_date = self.sim.end_date # TLO's end_date: the day after the last one simulated
         self.end_day = (self.end_date - start).days
         self.years = list(range(start.year, self.end_date.year + 1))
         horizon = self.end_day + int(self.pars.Age_Limit_For_YLL * 366) + 1 # Every day someone could lose

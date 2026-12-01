@@ -271,9 +271,9 @@ class Demography(Module):
             py[s] += pd.Series(in_end[m]).groupby(y_end[m]).sum().reindex(py.index, fill_value=0).values
         return py
 
-    def update_results(self):
+    def record_events(self):
         """ Record today's deaths, once each has its cause (Starsim tells the modules: see their on_death()) """
-        super().update_results()
+        super().record_events()
         ppl = self.sim.people
         dying = ppl.dying()
         if not len(dying):

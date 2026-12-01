@@ -260,11 +260,6 @@ class Hiv(Module):
         c = self.prob_start_art_or_vs
         self.cascade = {(y, a): (vs, art) for y, a, vs, art in zip(c.year, c.age, c.adjusted_viral_suppression_on_art, c.prob_art_if_dx_updated)} # (year, age group) -> (viral suppression, ART start)
 
-    @property
-    def day(self):
-        """ Today, as days since the start (0 while initializing, where the base class gives -1) """
-        return max(self.sim.ti - 1, 0)
-
     # --- Initialisation
 
     def init_post(self):

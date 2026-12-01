@@ -82,8 +82,8 @@ class Schisto(Module):
         self.define_states(*states)
         self._alpha = self._lam = None # Per-person parameters for the next draw
         self.rng = ss.random(name='schisto')
-        self.rng_gamma = ss.gamma(a=lambda self, sim, uids: self._alpha, scale=1.0, name='schisto_harbouring')
-        self.rng_worms = ss.poisson(lam=lambda self, sim, uids: self._lam, name='schisto_new_worms')
+        self.rng_gamma = ss.gamma(shape=lambda self, sim, uids: self._alpha, scale=1.0, name='schisto_harbouring')
+        self.rng_worms = ss.poisson(mean=lambda self, sim, uids: self._lam, name='schisto_new_worms')
         self.rng_draws = ss.random(name='schisto_initial_worms') # Not per person: one draw per worm
         self.rng_delay = ss.uniform(low=p.delay_till_hsi_a_repeated, high=p.delay_till_hsi_b_repeated, name='schisto_retest_delay')
         self.test_hsi = HSI_Schisto_TestingFollowingSymptoms(self)

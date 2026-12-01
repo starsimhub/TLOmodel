@@ -322,7 +322,7 @@ class RTI(Module):
             self.cdf_by_region[r] = (idx, np.cumsum(probs / probs.sum()))
         code = self.sim.healthsystem.get_item_code_from_item_name
         self.items = {k: {code(name): q for name, q in items.items()} for k, items in CONSUMABLES.items()}
-        self.end_day = (self.sim.t.stop.to_pandas() - self.sim.t.start.to_pandas()).days + 1 # TLO's end_date + 1 day: never reached
+        self.end_day = (self.sim.end_date - self.sim.t.start.to_pandas()).days + 1 # TLO's end_date + 1 day: never reached
         self.p_mais = np.array([0.0] + [p[f'prob_death_MAIS{k}'] for k in range(1, 7)])
         months = lambda key: pd.DateOffset(months=int(p[key]))
         self.regular(self.poll, months=int(p.main_polling_frequency), start=months('main_polling_initialisation_delay_months'))

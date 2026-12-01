@@ -86,11 +86,6 @@ class Tb(Module):
         self.eol_hsi = HSI_Tb_EndOfLifeCare(self)
         return
 
-    @property
-    def day(self):
-        """ Today, as days since the start (0 while initializing, where the base class gives -1) """
-        return max(self.sim.ti - 1, 0)
-
     def init_post(self):
         super().init_post()
         p = self.pars

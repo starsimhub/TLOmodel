@@ -128,7 +128,7 @@ class Module(ss.Module):
     @property
     def day(self):
         """ Today, as days since the start of the sim (the unit of every per-person time in the port) """
-        return max(self.sim.ti - 1, 0) # 0 also while initializing
+        return self.sim.ti
 
     def regular(self, fn, months=0, days=0, years=0, start=None):
         """
@@ -195,9 +195,9 @@ class Sim(ss.Sim):
     """
     def __init__(self, modules, n=20_000, start='2010-01-01', stop='2015-01-01', seed=1, log_config=None, **kwargs):
         modules = self.with_age_update(self.sort_modules(modules))
-        # The last daily step runs from stop - 1 day to stop, so the last day simulated is the day before stop, as in TLO
-        super().__init__(n_agents=n, start=start, stop=stop, dt=ss.days(1), modules=modules, rand_seed=seed,
-                         use_aging=False, verbose=0, **kwargs)
+        self.end_date = pd.Timestamp(stop) # As TLO's; Starsim takes a step from every date including its own stop, so that is the day before
+        super().__init__(n_agents=n, start=start, stop=self.end_date - pd.Timedelta(days=1), dt=ss.days(1), modules=modules, rand_seed=seed,
+                         aging=False, verbose=0, **kwargs)
         self.log_filepath = self.configure_logging(**(log_config or {}))
         return
 
@@ -275,8 +275,8 @@ class Sim(ss.Sim):
         """ Today's date, as TLO's logs write it (the end date once the run is over, as TLO's `on_simulation_end()`) """
         t = self.__dict__.get('t')
         if self.__dict__.get('_finishing') or t is None or not getattr(t, 'initialized', True):
-            return pd.Timestamp(self.pars.stop if self.__dict__.get('_finishing') else self.pars.start).isoformat()
-        return t.timevec[max(t.ti - 1, 0)].to_pandas().isoformat()
+            return pd.Timestamp(self.end_date if self.__dict__.get('_finishing') else self.pars.start).isoformat()
+        return t.timevec[t.ti].to_pandas().isoformat()
 
     def finalize(self, *args, **kwargs):
         """ Finish the run, then close the log file (as TLO's `Simulation.finalise()`) """

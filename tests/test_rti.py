@@ -1,8 +1,7 @@
-import os
-from pathlib import Path
-
+import numpy as np
 import pandas as pd
 import pytest
+import starsim as ss
 
 from tlo import Date, Simulation
 from tlo.methods import (
@@ -18,7 +17,6 @@ from tlo.methods import (
     simplified_births,
     symptommanager,
 )
-from tlo.methods.hsi_generic_first_appts import HSI_GenericEmergencyFirstAppt
 
 # create simulation parameters
 start_date = Date(2010, 1, 1)
@@ -26,17 +24,9 @@ end_date = Date(2012, 1, 1)
 popsize = 1000
 
 
-def check_dtypes(simulation):
-    # check types of columns in dataframe, check they are the same, list those that aren't
-    df = simulation.population.props
-    orig = simulation.population.new_row
-    assert (df.dtypes == orig.dtypes).all(), ['where dtypes are not the same:', df.dtypes != orig.dtypes]
-
-
 def create_basic_rti_sim(population_size, seed):
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
     # create the basic outline of an rti simulation object
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
 
     sim.register(demography.Demography(),
                  enhanced_lifestyle.Lifestyle(),
@@ -52,7 +42,44 @@ def create_basic_rti_sim(population_size, seed):
     return sim
 
 
-@pytest.mark.slow
+def give_everyone_an_injury(sim, seed):
+    """ Give everyone one injury (every code at least once, with permanent injuries and 'none' replaced by a fractured
+    skull) and the emergency symptom, then schedule an emergency first appointment for each """
+    sim.initialise(end_date=end_date)
+    rti_module = sim.modules['RTI']
+    uids = sim.people.alive.uids
+    rng = np.random.default_rng(seed % 2**32)
+    # create a list of injuries to assign the individuals in the population
+    injuries_to_assign = np.array(rti.INJURY_CODES)
+    assert len(injuries_to_assign) == len(uids)
+    # Change permanent injuries in the simulation as they have no associated DALY weight, choose fractured skull, and
+    # give those who have no injury an injury, choose fractured skull
+    injuries_to_assign[np.char.startswith(injuries_to_assign, 'P') | (injuries_to_assign == 'none')] = '112'
+    rti_module.rt_injury_1[uids] = rti_module.rt_injury_1.code(list(injuries_to_assign))
+    # final check to ensure everyone has a non permanent injury so a daly weight can be assigned
+    df = sim.population.props
+    assert "none" not in df['rt_injury_1'].unique()
+    assert not df['rt_injury_1'].astype(str).str.contains('P').any()
+    # Assign people the emergency care triggering symptom so they enter the health system
+    sim.modules["SymptomManager"].change_symptom(uids, "severe_trauma", "+", rti_module)
+    # Assign an injury date, show that they have been injured
+    rti_module.rt_date_inj[uids] = sim.ti
+    rti_module.rt_road_traffic_inc[uids] = True
+    # Assign them a random ISS score and MAIS score
+    rti_module.rt_ISS_score[uids] = rng.integers(1, 76, size=len(uids))
+    rti_module.rt_MAIS_military_score[uids] = rng.integers(1, 6, size=len(uids))
+    # Assign them a date to check mortality without the health system
+    rti_module.rt_date_death_no_med[uids] = sim.ti + 14
+    # Assign an injury severity (replacing 'none' with a mild injury severity)
+    rti_module.rt_inj_severity[uids] = rng.choice(['mild', 'severe'], len(uids))
+    # Assign daly weights to the population (TLO's rti_assign_daly_weights())
+    rti_module.rt_disability[uids] = rti_module.initial_weight[rti_module.injuries(uids)].sum(axis=1)
+    rti_module.rt_debugging_DALY_wt[uids] = rti_module.rt_disability[uids]
+    rti_module.rt_disability[uids] = np.minimum(rti_module.rt_disability[uids], 1)
+    # Schedule the generic emergency appointment
+    sim.modules['HealthSystem'].schedule(sim.modules['HealthSeekingBehaviour'].emergency, uids, priority=0, topen=sim.ti)
+
+
 def test_run(seed):
     """
     This test runs a simulation with a functioning health system with full service availability and no set
@@ -62,12 +89,8 @@ def test_run(seed):
     sim = create_basic_rti_sim(popsize, seed)
     # run simulation
     sim.simulate(end_date=end_date)
-    # check datatypes are same through sim
-    check_dtypes(sim)
 
 
-
-@pytest.mark.slow
 def test_all_injuries_run(seed):
     """
     This test runs a simulation with a functioning health system with full service availability and no set
@@ -75,67 +98,22 @@ def test_all_injuries_run(seed):
     """
     # create sim object
     sim = create_basic_rti_sim(97, seed)
-    # create a list of injuries to assign the individuals in the population
-    injuries_to_assign = sim.modules['RTI'].INJURY_CODES
-    # assign injuries to the population at random
-    sim.population.props['rt_injury_1'] = injuries_to_assign
-    # change the datatype back to a category
-    sim.population.props['rt_injury_1'] = sim.population.props['rt_injury_1'].astype("category")
-    # Check that each injury appears at least once in the population, ensuring that as the simulation runs no new
-    # categorical variables will be assigned to rt_injury_1
-    assert len(set(sim.population.props['rt_injury_1'].dtypes.categories)
-               .intersection(set(sim.modules['RTI'].INJURY_CODES))) == len(set(sim.modules['RTI'].INJURY_CODES))
-    # Change permanent injuries in the simulation as they have no associated DALY weight, choose fractured skull
-    sim.population.props.loc[sim.population.props['rt_injury_1'].str.contains('P'), 'rt_injury_1'] = '112'
-    # give those who have no injury an injury, choose fractured skull
-    sim.population.props.loc[sim.population.props['rt_injury_1'] == 'none', 'rt_injury_1'] = '112'
-    # final check to ensure everyone has a non permanent injury so a daly weight can be assigned
-    assert "none" not in sim.population.props['rt_injury_1'].unique()
-    assert not sim.population.props['rt_injury_1'].str.contains('P').any()
-    # Assign people the emergency care triggering symptom so they enter the health system
-    sim.modules["SymptomManager"].change_symptom(
-        sim.population.props.index, "severe_trauma", "+", sim.modules["RTI"]
-    )
-    # Assign an injury date
-    sim.population.props['rt_date_inj'] = sim.start_date.as_unit('ns')
-    # Show that they have been injured
-    sim.population.props['rt_road_traffic_inc'] = True
-    # Assign them a random ISS score
-    sim.population.props['rt_ISS_score'] = sim.rng.randint(1, 76, size=len(sim.population.props))
-    # Assign them a random MAIS score
-    sim.population.props['rt_MAIS_military_score'] = sim.rng.randint(1, 6, size=len(sim.population.props))
-    # Assign them a date to check mortality without the health system
-    sim.population.props['rt_date_death_no_med'] = sim.start_date + pd.DateOffset(weeks=2)
-    # Assign an injury severity
-    sim.population.props['rt_inj_severity'] = sim.rng.choice(['none', 'mild', 'severe'], len(sim.population.props))
-    # Change the dtype back to category
-    sim.population.props['rt_inj_severity'] = sim.population.props['rt_inj_severity'].astype("category")
-    # replace those with an injury severity of 'none' with a mild injury severity
-    sim.population.props.loc[sim.population.props['rt_inj_severity'] == 'none', 'rt_inj_severity'] = 'mild'
-    # Assign daly weights to the population
-    sim.modules['RTI'].rti_assign_daly_weights(sim.population.props.index)
-    # Schedule the generic emergency appointment
-    for person_id in sim.population.props.index:
-        sim.modules['HealthSystem'].schedule_hsi_event(
-            hsi_event=HSI_GenericEmergencyFirstAppt(module=sim.modules['RTI'], person_id=person_id),
-            priority=0,
-            topen=sim.date
-        )
+    give_everyone_an_injury(sim, seed)
     # run simulation
-    sim.simulate(end_date=end_date)
-    # check datatypes are same through sim
-    check_dtypes(sim)
+    sim.run_simulation_to(to_date=end_date)
+    # Everyone was seen, and treated
+    counts = {k: v for year in sim.modules['HealthSystem'].counts.values() for k, v in year.items()}
+    assert counts.get('FirstAttendance_Emergency', 0) >= 97
+    assert counts.get('Rti_MedicalIntervention', 0) > 0
 
 
-@pytest.mark.slow
 def test_all_injuries_run_no_healthsystem(seed):
     """
     This test runs a simulation with a functioning health system with full service availability and no set
     constraints
     """
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
     # create sim object
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
 
     sim.register(demography.Demography(),
                  enhanced_lifestyle.Lifestyle(),
@@ -147,78 +125,26 @@ def test_all_injuries_run_no_healthsystem(seed):
                  simplified_births.SimplifiedBirths()
                  )
     sim.make_initial_population(n=97)
-    # create a list of injuries to assign the individuals in the population
-    injuries_to_assign = sim.modules['RTI'].INJURY_CODES
-    # assign injuries to the population at random
-    sim.population.props['rt_injury_1'] = injuries_to_assign
-    # change the datatype back to a category
-    sim.population.props['rt_injury_1'] = sim.population.props['rt_injury_1'].astype("category")
-    # Check that each injury appears at least once in the population, ensuring that as the simulation runs no new
-    # categorical variables will be assigned to rt_injury_1
-    assert len(set(sim.population.props['rt_injury_1'].dtypes.categories)
-               .intersection(set(sim.modules['RTI'].INJURY_CODES))) == len(set(sim.modules['RTI'].INJURY_CODES))
-    # Change permanent injuries in the simulation as they have no associated DALY weight, choose fractured skull
-    sim.population.props.loc[sim.population.props['rt_injury_1'].str.contains('P'), 'rt_injury_1'] = '112'
-    # give those who have no injury an injury, choose fractured skull
-    sim.population.props.loc[sim.population.props['rt_injury_1'] == 'none', 'rt_injury_1'] = '112'
-    # final check to ensure everyone has a non permanent injury so a daly weight can be assigned
-    assert "none" not in sim.population.props['rt_injury_1'].unique()
-    assert not sim.population.props['rt_injury_1'].str.contains('P').any()
-    # Assign people the emergency care triggering symptom so they enter the health system
-    sim.modules["SymptomManager"].change_symptom(
-        sim.population.props.index, "severe_trauma", "+", sim.modules["RTI"]
-    )
-    # Assign an injury date
-    sim.population.props['rt_date_inj'] = sim.start_date.as_unit('ns')
-    # Show that they have been injured
-    sim.population.props['rt_road_traffic_inc'] = True
-    # Assign them a random ISS score
-    sim.population.props['rt_ISS_score'] = sim.rng.randint(1, 76, size=len(sim.population.props))
-    # Assign them a random MAIS score
-    sim.population.props['rt_MAIS_military_score'] = sim.rng.randint(1, 6, size=len(sim.population.props))
-    # Assign them a date to check mortality without the health system
-    sim.population.props['rt_date_death_no_med'] = sim.start_date + pd.DateOffset(weeks=2)
-    # Assign an injury severity
-    sim.population.props['rt_inj_severity'] = sim.rng.choice(['none', 'mild', 'severe'], len(sim.population.props))
-    # Change the dtype back to category
-    sim.population.props['rt_inj_severity'] = sim.population.props['rt_inj_severity'].astype("category")
-    # replace those with an injury severity of 'none' with a mild injury severity
-    sim.population.props.loc[sim.population.props['rt_inj_severity'] == 'none', 'rt_inj_severity'] = 'mild'
-    # Assign daly weights to the population
-    sim.modules['RTI'].rti_assign_daly_weights(sim.population.props.index)
-    # Schedule the generic emergency appointment
-    for person_id in sim.population.props.index:
-        sim.modules['HealthSystem'].schedule_hsi_event(
-            hsi_event=HSI_GenericEmergencyFirstAppt(module=sim.modules['RTI'], person_id=person_id),
-            priority=0,
-            topen=sim.date
-        )
+    give_everyone_an_injury(sim, seed)
     # run simulation
-    sim.simulate(end_date=end_date)
-    # check datatypes are same through sim
-    check_dtypes(sim)
+    sim.run_simulation_to(to_date=end_date)
 
 
-@pytest.mark.slow
 def test_blocked_interventions(seed):
     sim = create_basic_rti_sim(popsize, seed)
     params = sim.modules['RTI'].parameters
     params['blocked_interventions'] = ['Minor Surgery']
     sim.simulate(end_date=end_date)
-    check_dtypes(sim)
     sim = create_basic_rti_sim(popsize, seed)
     params = sim.modules['RTI'].parameters
     params['blocked_interventions'] = ['Fracture Casts']
     sim.simulate(end_date=end_date)
-    check_dtypes(sim)
     sim = create_basic_rti_sim(popsize, seed)
     params = sim.modules['RTI'].parameters
     params['blocked_interventions'] = ['Minor Surgery', 'Fracture Casts']
     sim.simulate(end_date=end_date)
-    check_dtypes(sim)
 
 
-@pytest.mark.slow
 def test_module_properties(seed):
     """ A test to see whether the logical flows through the module are followed"""
     sim = create_basic_rti_sim(popsize, seed)
@@ -253,7 +179,7 @@ def test_module_properties(seed):
         the_result_of_test.append(
             [
                 df.loc[person, 'rt_date_inj'] < date
-                for date in df.loc[person, rti.RTI.DATE_TO_REMOVE_DALY_COLUMNS]
+                for date in df.loc[person, rti.RTI.DATE_COLUMNS]
                 if date is not pd.NaT
             ]
         )
@@ -266,17 +192,14 @@ def test_module_properties(seed):
         ] < date
         for date in df.loc[
             df.is_alive & df.rt_road_traffic_inc & ~df.rt_imm_death,
-            rti.RTI.DATE_TO_REMOVE_DALY_COLUMNS
+            rti.RTI.DATE_COLUMNS
         ]
     )
-    check_dtypes(sim)
 
 
-@pytest.mark.slow
 def test_with_more_modules(seed):
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
     # Run the simulation with multiple modules, see if any errors or unexpected changes to the datatypes occurs
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     # Register the core modules
     sim.register(demography.Demography(),
                  enhanced_lifestyle.Lifestyle(),
@@ -295,16 +218,12 @@ def test_with_more_modules(seed):
     sim.make_initial_population(n=popsize)
     # run the simulation
     sim.simulate(end_date=end_date)
-    # check datatypes
-    check_dtypes(sim)
 
 
-@pytest.mark.slow
 def test_run_health_system_high_squeeze(seed):
     """This test runs a simulation in which the contents of scheduled HSIs will not be performed because the squeeze
     factor is too high. Therefore it tests the logic in the did_not_run functions of the RTI HSIs"""
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     # Register the modules and change healthsystem parameters
     sim.register(demography.Demography(),
                  enhanced_lifestyle.Lifestyle(),
@@ -320,17 +239,13 @@ def test_run_health_system_high_squeeze(seed):
     sim.make_initial_population(n=popsize)
     # Run the simulation
     sim.simulate(end_date=end_date)
-    # check the datatypes
-    check_dtypes(sim)
 
 
-@pytest.mark.slow
 def test_run_health_system_events_wont_run(seed):
     """
     Test the model with no service availability
     """
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
 
     # Register the core modules, make service availability = []
 
@@ -347,10 +262,8 @@ def test_run_health_system_events_wont_run(seed):
     sim.make_initial_population(n=popsize)
     # Run the simulation
     sim.simulate(end_date=end_date)
-    check_dtypes(sim)
 
 
-@pytest.mark.slow
 def test_sim_high_incidence(seed):
     """
     Run the model with a high incidence, where many people are involved in road traffic injuries
@@ -366,11 +279,8 @@ def test_sim_high_incidence(seed):
     params['base_rate_injrti'] = orig_inc * 100
     # run simulation
     sim.simulate(end_date=end_date)
-    # check datatypes
-    check_dtypes(sim)
 
 
-@pytest.mark.slow
 def test_tiny_population(seed):
     """
     Run the model with a small population size
@@ -380,19 +290,15 @@ def test_tiny_population(seed):
     sim = create_basic_rti_sim(2, seed)
     # run simulation
     sim.simulate(end_date=end_date)
-    # check datatypes
-    check_dtypes(sim)
 
 
-@pytest.mark.slow
 def test_no_capabilities(seed):
     """
     Run the model with a capabilities coefficient of 0.0
     :return:
     """
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
     # Register the core modules, make capabilities coefficient = 0.0
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     sim.register(demography.Demography(),
                  enhanced_lifestyle.Lifestyle(),
                  healthburden.HealthBurden(),
@@ -406,20 +312,15 @@ def test_no_capabilities(seed):
     sim.make_initial_population(n=popsize)
     # Run the simulation
     sim.simulate(end_date=end_date)
-    # check the datatypes
-    check_dtypes(sim)
 
 
-@pytest.mark.slow
 def test_health_system_disabled(seed):
     """
     Test the model with the health system disabled
     :return:
     """
-    # get resource file path
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
     # create simulation object
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     # register modules, health system is disabled
     sim.register(demography.Demography(),
                  enhanced_lifestyle.Lifestyle(),
@@ -434,5 +335,3 @@ def test_health_system_disabled(seed):
     sim.make_initial_population(n=popsize)
     # run the simulation
     sim.simulate(end_date=end_date)
-    # check the datatypes
-    check_dtypes(sim)

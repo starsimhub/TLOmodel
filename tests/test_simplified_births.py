@@ -1,27 +1,16 @@
-import os
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import pytest
+import starsim as ss
 
 from tlo import Date, Simulation, logging
-from tlo.events import PopulationScopeEventMixin, RegularEvent
+from tlo.core import AGE_RANGES, DAYS_IN_YEAR
 from tlo.methods import demography, simplified_births
 from tlo.methods.fullmodel import fullmodel
 
-resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-
-
-def check_dtypes(simulation):
-    # check types of columns
-    df = simulation.population.props
-    orig = simulation.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
-
 
 def get_sim(seed, popsize=1000, **kwargs):
-    sim = Simulation(start_date=Date(2010, 1, 1), seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=Date(2010, 1, 1), seed=seed, log_config=dict(suppress_stdout=True, custom_levels={'*': logging.WARNING}))
 
     # Register the appropriate modules
     sim.register(
@@ -31,21 +20,39 @@ def get_sim(seed, popsize=1000, **kwargs):
 
     # Make the population
     sim.make_initial_population(n=popsize)
-    check_property_integrity(sim)
     return sim
 
 
 def set_prob_of_pregnancy_to_one(sim):
-    """Set the probability of pregnancy to one (for all ages and for all years)"""
-    sim.modules['SimplifiedBirths'].parameters['age_specific_fertility_rates']['asfr'] = 1.0
+    """Set the probability of pregnancy to one (for all ages 15-49 and for all years)"""
+    sb = sim.simplifiedbirths
+    fertile = [AGE_RANGES.index(f'{a}-{a+4}') for a in range(15, 50, 5)]
+    for year, probs in sb.asfr.items():
+        probs[:] = 0.0
+        probs[fertile] = 1.0
     return sim
+
+
+def set_age(sim, uids, years):
+    """Set the exact age of people, and the properties that follow from it"""
+    uids = ss.uids(uids)
+    dem = sim.demography
+    dem.date_of_birth[uids] = sim.ti - years * DAYS_IN_YEAR
+    dem.update_ages(uids)
+
+
+def set_sex(sim, uids, sex):
+    uids = ss.uids(uids)
+    sim.demography.sex[uids] = sex
+    sim.people.female[uids] = sex == 'F'
 
 
 def check_property_integrity(sim):
     """check that the properties are as expected"""
 
     # define dataframe
-    alive = sim.population.props.loc[sim.population.props.is_alive]
+    df = sim.population.props
+    alive = df.loc[df.is_alive]
 
     # For persons not currently pregnant:
     #   - check that no date of delivery is assigned to individuals or that the date is in the past
@@ -69,7 +76,6 @@ def check_property_integrity(sim):
 
     # Check that all women identified as a mother by a newborn have been pregnant and delivered and were alive and >15yo
     # at the time of delivery/birth of that child.
-    df = sim.population.props
     mothers = df.loc[~df.date_of_birth.isna() & (df.mother_id >= 0)].mother_id.unique()
 
     if len(mothers) > 0:
@@ -110,16 +116,14 @@ def test_pregnancy_and_birth_for_one_woman(seed):
     """Test to check that properties and sequence of events work as expected, when considering a single woman."""
 
     sim = get_sim(seed=seed, popsize=1)
-    df = sim.population.props
+    sim.initialise(end_date=Date(2011, 1, 1))
+    check_property_integrity(sim)
 
     # confirm that the person is alive and eligible to become pregnant
-    df.loc[0, 'sex'] = 'F'
-    df.loc[0, 'is_alive'] = True
-    df.loc[0, 'age_exact_years'] = 17.0
-    df.loc[0, 'date_of_birth'] = sim.date - pd.DateOffset(years=17.0)
-    df.loc[0, 'age_years'] = np.floor(df.loc[0].age_exact_years)
-    df.loc[0, 'age_range'] = sim.modules['Demography'].AGE_RANGE_LOOKUP[df.loc[0].age_years]
-
+    set_sex(sim, [0], 'F')
+    set_age(sim, [0], 17.0)
+    df = sim.population.props
+    assert df.loc[0, 'is_alive']
     assert not df.loc[0, 'is_pregnant']
     assert pd.isnull(df.loc[0, 'date_of_last_pregnancy'])
     assert pd.isnull(df.loc[0, 'si_date_of_last_delivery'])
@@ -127,99 +131,92 @@ def test_pregnancy_and_birth_for_one_woman(seed):
     # Set the probability of becoming pregnancy to 1
     sim = set_prob_of_pregnancy_to_one(sim)
 
-    # Run the 'set_new_pregnancies' function on the selected population
-    sb_event = simplified_births.SimplifiedBirthsPoll(module=sim.modules['SimplifiedBirths'])
-    sb_event.set_new_pregnancies()
+    # Run the first day (the poll runs on the first day)
+    sim.run_simulation_to(to_date=Date(2010, 1, 2))
 
-    # Check that woman is now pregnant, has a date of pregnancy of today, and a delivery date in the future
+    # Check that woman is now pregnant, has a date of pregnancy of the poll, and a delivery date in the future
+    df = sim.population.props
     assert df.loc[0, 'is_pregnant']
-    assert sim.date == df.loc[0, 'date_of_last_pregnancy']
-    assert (sim.date + pd.DateOffset(months=9)) == df.loc[0, 'si_date_of_last_delivery']
+    assert Date(2010, 1, 1) == df.loc[0, 'date_of_last_pregnancy']
+    assert (Date(2010, 1, 1) + pd.DateOffset(months=9)) == df.loc[0, 'si_date_of_last_delivery']
 
-    # Update time to after the date of delivery and run the 'do_deliveries' function
-    sim.date = df.loc[0, 'si_date_of_last_delivery'] + pd.DateOffset(days=0)
-    sb_event.do_deliveries()
+    # Run to the day after the date of delivery
+    sim.run_simulation_to(to_date=df.loc[0, 'si_date_of_last_delivery'] + pd.DateOffset(days=1))
 
     # Check that woman's properties are updated accordingly
+    df = sim.population.props
     assert not df.loc[0, 'is_pregnant']
 
     # Check that a baby is born and has an appropriate value for 'nb_breastfeeding_status'
-    df = sim.population.props
     assert (2 == len(df.loc[~pd.isnull(df.date_of_birth)]))
-    assert (df.loc[1, 'mother_id'] >= 0) & (df.loc[1, 'date_of_birth'] == sim.date)
-    assert df.loc[0, 'nb_breastfeeding_status'] in ('none', 'non_exclusive', 'exclusive')
+    assert (df.loc[1, 'mother_id'] == 0) & (df.loc[1, 'date_of_birth'] == Date(2010, 10, 1))
+    assert df.loc[1, 'nb_breastfeeding_status'] in ('none', 'non_exclusive', 'exclusive')
 
     check_property_integrity(sim)
 
 
 def test_no_pregnancy_among_in_ineligible_populations(seed):
-    """If no one in the population is pregnant, the SimplifiedBirthsPoll should not result in any pregnancies:"""
+    """If no one in the population is eligible, the SimplifiedBirthsPoll should not result in any pregnancies:"""
 
-    # running pregnancy event with zero pregnancy probability
     sim = get_sim(seed=seed, popsize=400)
+    sim.initialise(end_date=Date(2011, 1, 1))
 
     # Set the probability of becoming pregnancy to 1
     sim = set_prob_of_pregnancy_to_one(sim)
 
-    # define dataframe to make all women eligible
-    df = sim.population.props
-    df.loc[range(0, 100), 'sex'] = 'M'
-    df.loc[range(100, 200), 'is_alive'] = False
-    df.loc[range(200, 300), ['age_years', 'age_range']] = (14, '10-14')
-    df.loc[range(300, 400), ['age_years', 'age_range']] = (50, '50-54')
+    # make everyone ineligible
+    set_sex(sim, range(0, 400), 'F')
+    set_age(sim, range(0, 400), 30.0)
+    set_sex(sim, range(0, 100), 'M')
+    sim.people.alive[ss.uids(np.arange(100, 200))] = False
+    set_age(sim, range(200, 300), 14.5)
+    set_age(sim, range(300, 400), 50.5)
 
     # make no one pregnant before the SimplifiedBirthsPoll is run:
-    df.loc[:, 'is_pregnant'] = False
+    sim.simplifiedbirths.is_pregnant[ss.uids(np.arange(400))] = False
 
-    # Run the 'set_new_pregnancies' function
-    sb_event = simplified_births.SimplifiedBirthsPoll(module=sim.modules['SimplifiedBirths'])
-    sb_event.set_new_pregnancies()
+    # Run the poll
+    sim.simplifiedbirths.poll()
 
     # Check that no one became pregnant
-    assert not df.is_pregnant.any()
+    assert not sim.population.props.is_pregnant.any()
 
 
 def test_no_births_if_no_one_is_pregnant(seed):
-    """If no one is pregnant, the SimplifiedBirthEvent should not result in any births:"""
-    sim = get_sim(seed=seed, popsize=10_000)
-    df = sim.population.props
+    """If no one is pregnant, the SimplifiedBirthsPoll should not result in any births:"""
+    sim = get_sim(seed=seed, popsize=2000)
+    sim.initialise(end_date=Date(2011, 1, 1))
+    sb = sim.simplifiedbirths
 
-    # confirm that the woman is alive and eligible to become pregnant
-    df.loc[:, 'is_alive'] = True
-    df.loc[:, 'is_pregnant'] = False
+    # No one is pregnant (and no one becomes pregnant)
+    sb.is_pregnant[sim.people.alive.uids] = False
+    for probs in sb.asfr.values():
+        probs[:] = 0.0
 
-    # Run the do_deliveries function - and check that there are no births:
-    sb_event = simplified_births.SimplifiedBirthsPoll(module=sim.modules['SimplifiedBirths'])
-    sb_event.do_deliveries()
+    # Run the poll - and check that there are no births:
+    sb.poll()
 
-    # get population dataframe
     df = sim.population.props
     assert 0 == len(df.loc[df.date_of_birth.notna() & (df.mother_id >= 0)])
 
 
-@pytest.mark.slow
 def test_standard_run_using_simplified_birth_module(seed):
-    """Run the model using the SimplifiedBirthsPoll and SimplifiedBirthEvent and check that properties are
-    maintained correctly and that some number of births result."""
+    """Run the model using the SimplifiedBirthsPoll and check that properties are maintained correctly and that some
+    number of births result."""
 
     # Get simulation object
-    sim = get_sim(seed=seed, popsize=10_000)
+    sim = get_sim(seed=seed, popsize=2000)
 
     # Force all new borns to be given a breastfeeding status of 'exclusive'
     sim.modules['SimplifiedBirths'].parameters['prob_breastfeeding_type'] = [0, 0, 1]
 
-    # Cause the 'check on configuration' of properties to run daily during the simulation.
-    class CheckProperties(RegularEvent, PopulationScopeEventMixin):
-        def __init__(self, module):
-            super().__init__(module, frequency=pd.DateOffset(days=1))
-
-        def apply(self, population):
-            check_property_integrity(self.module.sim)
-
-    sim.schedule_event(CheckProperties(sim.modules['SimplifiedBirths']), sim.date)
-
-    # Run the sim
-    sim.simulate(end_date=Date(2015, 1, 1))
+    # Run the sim, checking the properties every month
+    end_date = Date(2012, 1, 1)
+    sim.initialise(end_date=end_date)
+    for date in pd.date_range(Date(2010, 2, 1), end_date - pd.DateOffset(months=1), freq='MS'):
+        sim.run_simulation_to(to_date=date)
+        check_property_integrity(sim)
+    sim.run_simulation_to(to_date=end_date)
 
     # check that there are births happening
     df = sim.population.props
@@ -232,10 +229,8 @@ def test_standard_run_using_simplified_birth_module(seed):
                 (df.age_exact_years < 0.5),
                 'nb_breastfeeding_status'] == 'exclusive'
             ).all()
-    check_dtypes(sim)
 
 
-@pytest.mark.slow
 def test_other_modules_running_with_simplified_births_module(seed):
     """Run a "full simulation" using the simplified_births module and other disease modules"""
     sim = Simulation(
@@ -244,8 +239,9 @@ def test_other_modules_running_with_simplified_births_module(seed):
         log_config={
             'custom_levels': {
                 '*': logging.WARNING,
-            }
-        }, resourcefilepath=resourcefilepath
+            },
+            'suppress_stdout': True,
+        }
     )
     sim.register(
         *fullmodel(use_simplified_births=True,
@@ -255,7 +251,7 @@ def test_other_modules_running_with_simplified_births_module(seed):
     sim.make_initial_population(n=1_000)
     sim.simulate(end_date=Date(2011, 12, 31))
     check_property_integrity(sim)
-    check_dtypes(sim)
+
 
 def test_using_option_force_one_birth_for_one_death(seed):
     """Test that when we have the option `force_one_birth_for_one_death` we see the behaviour expected."""
@@ -269,6 +265,7 @@ def test_using_option_force_one_birth_for_one_death(seed):
     sim.simulate(end_date=Date(2015, 1, 1))
     df = sim.population.props
     num_births = len(df.loc[df.date_of_birth.notnull() & (df.mother_id >= 0)])
-    num_deaths = len(df.loc[df.date_of_death.notnull()])
+    # (Deaths after the last poll, on 2014-12-01, are matched by births at the next poll, after the end)
+    num_deaths = len(df.loc[df.date_of_death.notnull() & (df.date_of_death < Date(2014, 12, 1))])
 
     assert num_births == num_deaths

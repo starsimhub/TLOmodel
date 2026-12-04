@@ -76,12 +76,13 @@ def initialise(
 
 
 def reset():
-    """Reset global logging state to values at initial import."""
-    global _get_simulation_date, _loggers
-    while len(_loggers) > 0:
-        name, _ = _loggers.popitem()
-        _logging.root.manager.loggerDict.pop(name, None)  # pylint: disable=E1101
-    _loggers.clear()
+    """Reset global logging state to values at initial import.
+
+    The loggers stay registered (each module keeps the logger it made at import), so the next `initialise()` resets them
+    too; otherwise they would keep the headers already written, and leave them out of the next log file."""
+    global _get_simulation_date
+    for logger in _loggers.values():
+        logger.reset_attributes()
     _get_simulation_date = _mock_simulation_date_getter
 
 

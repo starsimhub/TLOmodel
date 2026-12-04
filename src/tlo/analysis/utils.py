@@ -19,7 +19,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import scipy.stats as st
-import squarify
 
 from tlo import Date, Simulation, logging, util
 from tlo.logging.reader import LogData
@@ -519,24 +518,24 @@ def compute_summary_statistics(
         central_measure = 'median'
 
     stats = dict()
-    grouped_results = results.groupby(axis=1, by='draw', sort=False)
+    grouped_results = results.T.groupby(level='draw', sort=False)
 
     if central_measure == 'mean':
-        stats['central'] = grouped_results.mean()
+        stats['central'] = grouped_results.mean().T
     elif central_measure == 'median':
-        stats['central'] = grouped_results.median()
+        stats['central'] = grouped_results.median().T
     else:
         raise ValueError(f"Unknown stat: {central_measure}")
 
     if not use_standard_error:
         lower_quantile = (1. - width_of_range) / 2.
-        stats["lower"] = grouped_results.quantile(lower_quantile)
-        stats["upper"] = grouped_results.quantile(1 - lower_quantile)
+        stats["lower"] = grouped_results.quantile(lower_quantile).T
+        stats["upper"] = grouped_results.quantile(1 - lower_quantile).T
     else:
         #  Use standard error concept whereby we're using the intervals to express a 95% CI on the value of the mean.
         #  This will make width of uncertainty become narrower with more runs.
-        std_deviation = grouped_results.std()
-        num_runs_per_draw = grouped_results.size().T
+        std_deviation = grouped_results.std().T
+        num_runs_per_draw = grouped_results.size()
         std_error = std_deviation.div(np.sqrt(num_runs_per_draw))
         z_value = st.norm.ppf(1 - (1. - width_of_range) / 2.)
         stats["lower"] = stats['central'] - z_value * std_error
@@ -1129,6 +1128,7 @@ def squarify_neat(sizes: np.array, label: np.array, colormap: Callable = None, n
     # Suppress labels for all but the `numlabels` largest entries.
     to_label = set(pd.Series(index=label, data=sizes).sort_values(ascending=False).iloc[0:numlabels].index)
 
+    import squarify # Only needed here
     squarify.plot(
         sizes=sizes,
         label=[_label if _label in to_label else '' for _label in label],

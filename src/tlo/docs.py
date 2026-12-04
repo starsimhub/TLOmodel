@@ -5,8 +5,7 @@ from inspect import isclass, iscode, isframe, isfunction, ismethod, ismodule, is
 from os import walk
 
 from tlo import Module
-from tlo.events import Event
-from tlo.methods.healthsystem import HSI_Event
+from tlo.methods.healthsystem import HSI
 
 
 def get_package_name(dirpath):
@@ -90,7 +89,7 @@ def get_classes_in_module(fqn, module_obj):
             # only generate documentation for tlo subclasses (considers other classes internal implementation detail)
             bases = inspect.getmro(obj)
             # skip this filtering if we're working with classes for testing
-            if fqn.startswith("test_docs_data") or any(base in bases for base in [Module, Event, HSI_Event]):
+            if fqn.startswith("test_docs_data") or any(base in bases for base in [Module, HSI]):
                 # print(name)  # e.g. MockitisEvent
                 # print(obj)  # e.g. <class 'tlo.methods.mockitis.MockitisEvent'>
                 source, start_line = inspect.getsourcelines(obj)

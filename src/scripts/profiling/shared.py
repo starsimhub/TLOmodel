@@ -9,8 +9,7 @@ try:
 except ImportError:
     psutil = None
 
-from tlo import DateOffset, Simulation, logging
-from tlo.events import PopulationScopeEventMixin, RegularEvent
+from tlo import Module, Simulation, logging
 from tlo.util import hash_dataframe
 
 logger = logging.getLogger("tlo.profiling")
@@ -42,13 +41,18 @@ def memory_statistics() -> dict[str, float]:
     }
 
 
-class LogProgress(RegularEvent, PopulationScopeEventMixin):
-    def __init__(self, module, frequency_months=3):
-        super().__init__(module, frequency=DateOffset(months=frequency_months))
+class LogProgress(Module):
+    """ Logs the time taken and the memory used, every few months (for profiling) """
+    def __init__(self, name='logprogress', frequency_months=3):
+        super().__init__(name=name)
+        self.frequency_months = frequency_months
         self.time = time.time()
 
-    def apply(self, population):
-        df = population.props
+    def init_post(self):
+        super().init_post()
+        self.regular(self.log, months=self.frequency_months)
+
+    def log(self):
         now = time.time()
         duration = (now - self.time) / 60  # minutes
         self.time = now
@@ -57,17 +61,16 @@ class LogProgress(RegularEvent, PopulationScopeEventMixin):
             data={
                 "time": datetime.datetime.now().isoformat(),
                 "duration_minutes": duration,
-                "pop_df_number_alive": df.is_alive.sum(),
-                "pop_df_rows": len(df),
-                "pop_df_mem_MiB": df.memory_usage(index=True, deep=True).sum() / 2**20,
+                "number_alive": len(self.sim.people.alive.uids),
+                "number_ever": int(self.sim.people.uid.len_used),
                 **memory_statistics(),
             },
         )
 
 
 def schedule_profile_log(sim: Simulation, frequency_months: int = 3) -> None:
-    """Schedules the log progress event, used only for profiling"""
-    sim.schedule_event(LogProgress(sim.modules["Demography"], frequency_months), sim.start_date)
+    """Registers the module that logs progress, used only for profiling (call before the simulation is initialised)"""
+    sim.register(LogProgress(frequency_months=frequency_months), sort_modules=False, check_all_dependencies=False)
 
 
 def print_checksum(sim: Simulation) -> None:

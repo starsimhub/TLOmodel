@@ -1,6 +1,3 @@
-import os
-from pathlib import Path
-
 import pandas as pd
 import pytest
 
@@ -18,12 +15,6 @@ from tlo.methods import (
 )
 
 # %% Setup:
-try:
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-except NameError:
-    # running interactively
-    resourcefilepath = Path('./resources')
-
 # parameters for whole suite of tests:
 start_date = Date(2010, 1, 1)
 popsize = 10000
@@ -34,7 +25,7 @@ def make_simulation_healthsystemdisabled(seed):
     """Make the simulation with:
     * the demography module with the OtherDeathsPoll not running
     """
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
 
     # Register the appropriate modules
     sim.register(demography.Demography(),
@@ -54,7 +45,7 @@ def make_simulation_nohsi(seed):
     """Make the simulation with:
     * the healthsystem enable but with no service availabilty (so no HSI run)
     """
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
 
     # Register the appropriate modules
     sim.register(demography.Demography(),
@@ -122,17 +113,20 @@ def make_treamtment_perfectly_effective(sim):
 def get_population_of_interest(sim):
     # Function to make filtering the simulation population for the population of interest easier
     # Population of interest in this module is living females aged 15 and above
-    population_of_interest = \
-        sim.population.props.is_alive & (sim.population.props.age_years >= 15) & (sim.population.props.sex == 'F')
-    return population_of_interest
+    uids = adults(sim, 15)
+    return uids[sim.people.female[uids]]
 
 
 # %% Checks:
-def check_dtypes(sim):
-    # check types of columns
-    df = sim.population.props
-    orig = sim.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
+def adults(sim, min_age=15):
+    """ The people alive aged `min_age` or over """
+    uids = sim.people.alive.uids
+    return uids[sim.demography.age_years[uids] >= min_age]
+
+
+def yll(sim, cause):
+    """ The years of life lost to a cause so far (TLO's `HealthBurden.years_life_lost`) """
+    return sim.modules['HealthBurden'].yll[''][cause].sum()
 
 
 def check_configuration_of_population(sim):
@@ -190,7 +184,7 @@ def test_initial_config_of_pop_high_prevalence(seed):
     sim = make_simulation_healthsystemdisabled(seed=seed)
     sim = make_high_init_prev(sim)
     sim.make_initial_population(n=popsize)
-    check_dtypes(sim)
+    sim.initialise(end_date=Date(2010, 1, 2))
     check_configuration_of_population(sim)
 
 
@@ -199,7 +193,7 @@ def test_initial_config_of_pop_zero_prevalence(seed):
     sim = make_simulation_healthsystemdisabled(seed=seed)
     sim = zero_out_init_prev(sim)
     sim.make_initial_population(n=popsize)
-    check_dtypes(sim)
+    sim.initialise(end_date=Date(2010, 1, 2))
     check_configuration_of_population(sim)
     df = sim.population.props
     assert (df.loc[df.is_alive].brc_status == 'none').all()
@@ -209,11 +203,10 @@ def test_initial_config_of_pop_usual_prevalence(seed):
     """Tests of the the way the population is configured: with usual initial prevalence values"""
     sim = make_simulation_healthsystemdisabled(seed=seed)
     sim.make_initial_population(n=popsize)
-    check_dtypes(sim)
+    sim.initialise(end_date=Date(2010, 1, 2))
     check_configuration_of_population(sim)
 
 
-@pytest.mark.slow
 def test_run_sim_from_high_prevalence(seed):
     """Run the simulation from the usual prevalence values and high rates of incidence and check configuration of
     properties at the end"""
@@ -222,14 +215,12 @@ def test_run_sim_from_high_prevalence(seed):
     sim = incr_rates_of_progression(sim)
     sim = incr_rate_of_onset_lgd(sim)
     sim.make_initial_population(n=popsize)
-    check_dtypes(sim)
+    sim.initialise(end_date=Date(2012, 1, 1))
     check_configuration_of_population(sim)
-    sim.simulate(end_date=Date(2012, 1, 1))
-    check_dtypes(sim)
+    sim.run_simulation_to(to_date=Date(2012, 1, 1))
     check_configuration_of_population(sim)
 
 
-@pytest.mark.slow
 def test_check_progression_through_stages_is_happening(seed):
     """Put all people into the first stage, let progression happen (with no treatment effect) and check that people end
     up in late stages and some die of this cause.
@@ -251,15 +242,15 @@ def test_check_progression_through_stages_is_happening(seed):
 
     # make initial population
     sim.make_initial_population(n=popsize)
+    sim.initialise(end_date=Date(2010, 8, 1))
 
     # force that all persons aged over 15 are in the stage 1 to begin with:
     population_of_interest = get_population_of_interest(sim)
-    sim.population.props.loc[population_of_interest, "brc_status"] = 'stage1'
+    sim.modules['BreastCancer'].brc_status[population_of_interest] = 'stage1'
     check_configuration_of_population(sim)
 
     # Simulate
-    sim.simulate(end_date=Date(2010, 8, 1))
-    check_dtypes(sim)
+    sim.run_simulation_to(to_date=Date(2010, 8, 1))
     check_configuration_of_population(sim)
 
     # check that there are now some people in each of the later stages:
@@ -271,8 +262,7 @@ def test_check_progression_through_stages_is_happening(seed):
     # assert (df.loc[condition].brc_status.value_counts().drop(index='none') > 0).all()
 
     # check that some people have died of breast cancer
-    yll = sim.modules['HealthBurden'].years_life_lost
-    assert yll['BreastCancer'].sum() > 0
+    assert yll(sim, 'BreastCancer') > 0
 
     # check that people are being diagnosed, going onto treatment and palliative care:
     assert (df.brc_date_diagnosis > start_date).any()
@@ -280,7 +270,6 @@ def test_check_progression_through_stages_is_happening(seed):
     assert (df.brc_date_palliative_care > start_date).any()
 
 
-@pytest.mark.slow
 def test_that_there_is_no_treatment_without_the_hsi_running(seed):
     """Put all people into the first stage, let progression happen (with no treatment effect) and check that people end
     up in late stages and some die of this cause.
@@ -299,15 +288,15 @@ def test_that_there_is_no_treatment_without_the_hsi_running(seed):
 
     # make initial population
     sim.make_initial_population(n=popsize)
+    sim.initialise(end_date=Date(2010, 7, 1))
 
     # force that all persons aged over 15 are in stage 1 to begin with:
     population_of_interest = get_population_of_interest(sim)
-    sim.population.props.loc[population_of_interest, "brc_status"] = 'stage1'
+    sim.modules['BreastCancer'].brc_status[population_of_interest] = 'stage1'
     check_configuration_of_population(sim)
 
     # Simulate
-    sim.simulate(end_date=Date(2010, 7, 1))
-    check_dtypes(sim)
+    sim.run_simulation_to(to_date=Date(2010, 7, 1))
     check_configuration_of_population(sim)
 
     # check that there are now some people in each of the later stages:
@@ -316,8 +305,7 @@ def test_that_there_is_no_treatment_without_the_hsi_running(seed):
     assert (df.loc[df.is_alive].brc_status.value_counts().drop(index='none') > 0).all()
 
     # check that some people have died of breast cancer
-    yll = sim.modules['HealthBurden'].years_life_lost
-    assert yll['BreastCancer'].sum() > 0
+    assert yll(sim, 'BreastCancer') > 0
 
     # w/o healthsystem - check that people are NOT being diagnosed, going onto treatment and palliative care:
     assert not (df.brc_date_diagnosis > start_date).any()
@@ -326,7 +314,6 @@ def test_that_there_is_no_treatment_without_the_hsi_running(seed):
     assert not (df.brc_date_palliative_care > start_date).any()
 
 
-@pytest.mark.slow
 def test_check_progression_through_stages_is_blocked_by_treatment(seed):
     """Put all people into the first stage but on treatment, let progression happen, and check that people do move into
     a late stage or die"""
@@ -346,28 +333,28 @@ def test_check_progression_through_stages_is_blocked_by_treatment(seed):
 
     # make inital popuation
     sim.make_initial_population(n=popsize)
+    sim.initialise(end_date=Date(2010, 7, 1))
 
     # force that all persons aged over 15 are in stage 1 to begin with:
     # get the population of interest
     population_of_interest = get_population_of_interest(sim)
-    sim.population.props.loc[population_of_interest, "brc_status"] = 'stage1'
+    sim.modules['BreastCancer'].brc_status[population_of_interest] = 'stage1'
 
     # force that they are all symptomatic
     sim.modules['SymptomManager'].change_symptom(
-        person_id=population_of_interest.index[population_of_interest].tolist(),
-        symptom_string='breast_lump_discernible',
+        uids=population_of_interest,
+        symptom='breast_lump_discernible',
         add_or_remove='+',
         disease_module=sim.modules['BreastCancer']
     )
     # force that they are all diagnosed and already on treatment:
-    sim.population.props.loc[population_of_interest, "brc_date_diagnosis"] = sim.date
-    sim.population.props.loc[population_of_interest, "brc_date_treatment"] = sim.date
-    sim.population.props.loc[population_of_interest, "brc_stage_at_which_treatment_given"] = 'stage1'
+    sim.modules['BreastCancer'].brc_date_diagnosis[population_of_interest] = sim.ti
+    sim.modules['BreastCancer'].brc_date_treatment[population_of_interest] = sim.ti
+    sim.modules['BreastCancer'].brc_stage_at_which_treatment_given[population_of_interest] = 'stage1'
     check_configuration_of_population(sim)
 
     # Simulate
-    sim.simulate(end_date=Date(2010, 7, 1))
-    check_dtypes(sim)
+    sim.run_simulation_to(to_date=Date(2010, 7, 1))
     check_configuration_of_population(sim)
 
     # check that there are not any people in each of the later stages and everyone is still in 'stage1':
@@ -376,10 +363,9 @@ def test_check_progression_through_stages_is_blocked_by_treatment(seed):
     df = sim.population.props
     assert len(df.loc[df.is_alive & (df.age_years >= 15) & (df.sex == 'F'), "brc_status"]) > 0
     assert (df.loc[df.is_alive & (df.age_years >= 15), "brc_status"].isin(["none", "stage1"])).all()
-    assert (df.loc[population_of_interest.index[population_of_interest].tolist(), "brc_status"] == "stage1").all()
+    assert (df.loc[population_of_interest, "brc_status"] == "stage1").all()
 
     # check that no people have died of breast cancer
     # this is working in the program - I'm not sure why test is failing
 
-    yll = sim.modules['HealthBurden'].years_life_lost
-    assert 'YLL_BreastCancer_BreastCancer' not in yll.columns
+    assert yll(sim, 'BreastCancer') == 0

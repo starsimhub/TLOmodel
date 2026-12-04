@@ -15,7 +15,6 @@ import tlo.methods
 from tlo import Module
 from tlo.analysis.utils import _standardize_short_treatment_id
 from tlo.dependencies import DependencyGetter, is_valid_tlo_module_subclass
-from tlo.methods import Metadata
 
 try:
     import pydot
@@ -61,6 +60,11 @@ SHORT_TREATMENT_ID_TO_COLOR_MAP_EXTRA = MappingProxyType({
 })
 
 
+
+def is_disease_module(module_class):
+    """ Whether a module is of a disease: it declares causes of death or disability """
+    return bool(module_class.CAUSES_OF_DEATH or module_class.CAUSES_OF_DISABILITY)
+
 def get_color_short_treatment_id_extra_modules(short_treatment_id: str) -> str:
     """Return the colour (as matplotlib string) assigned to this shorted TREATMENT_ID.
 
@@ -79,9 +83,8 @@ def get_properties(
     :param module: ``Module`` subclass to get properties for.
     :return: Set of ``Module`` subclass names corresponding to properties of ``module``.
     """
-    if hasattr(module, 'PROPERTIES'):
-        return module.PROPERTIES
-    return None
+    module = module() if isinstance(module, type) else module
+    return {state.name for state in module.state_list} or None
 
 
 def check_properties_in_module(module: Any, properties: Set[str]) -> Set[str]:
@@ -198,7 +201,7 @@ def construct_property_dependency_graph(
             node_attributes["shape"] = "invtrapezium"  # Cancer modules
             cancer_modules_subgraph.add_node(pydot.Node(name, **node_attributes))
 
-        elif Metadata.DISEASE_MODULE not in module_class.METADATA:
+        elif not is_disease_module(module_class):
             node_attributes.update(other_module_node_defaults)
             node_attributes["shape"] = "ellipse"  # Other modules
             other_module_subgraph.add_node(pydot.Node(name, **node_attributes))

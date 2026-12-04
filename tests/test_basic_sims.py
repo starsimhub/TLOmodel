@@ -1,35 +1,79 @@
-import os
-from pathlib import Path
-
+"""
+Basic simulations of a toy module of random deaths and one of random births (TLO's `tlo.test` modules, which are now
+written here), on top of Demography
+"""
+import numpy as np
 import pandas as pd
+import pytest
+import starsim as ss
 
-from tlo import Date, DateOffset, Module, Property, Simulation, Types, logging
-from tlo.events import PopulationScopeEventMixin, RegularEvent
-from tlo.test import random_birth, random_death
+from tlo import Date, DateOffset, Module, Simulation, logging
+from tlo.methods import demography
 
-resourcefilepath = Path(os.path.dirname(__file__)) / "../resources"
+
+class RandomDeath(Module):
+    """ Each month, each person alive dies with a given probability """
+    INIT_DEPENDENCIES = {'Demography'}
+
+    def __init__(self, name='randomdeath', death_probability=0.0):
+        super().__init__(name=name)
+        self.define_pars(death_probability=death_probability)
+        self.rng = ss.random(name='random_death')
+
+    def init_post(self):
+        super().init_post()
+        self.regular(self.poll, months=1, start=DateOffset(months=1))
+
+    def poll(self):
+        alive = self.sim.people.alive.uids
+        self.sim.demography.do_death(alive[self.rng.rvs(alive) < self.pars.death_probability], 'Other')
+
+
+class RandomBirth(Module):
+    """ Each month, each woman alive who is not pregnant becomes pregnant with a given probability, and gives birth 9 months later """
+    INIT_DEPENDENCIES = {'Demography'}
+
+    def __init__(self, name='randombirth', pregnancy_probability=0.0):
+        super().__init__(name=name)
+        self.define_pars(pregnancy_probability=pregnancy_probability)
+        self.define_states(
+            ss.BoolArr('is_pregnant', default=False),
+            ss.FloatArr('ti_birth'),
+        )
+        self.rng = ss.random(name='random_birth')
+
+    def init_post(self):
+        super().init_post()
+        self.regular(self.poll, months=1, start=DateOffset(months=1))
+
+    def poll(self):
+        women = (self.sim.people.alive & self.sim.people.female & ~self.is_pregnant).uids
+        pregnant = women[self.rng.rvs(women) < self.pars.pregnancy_probability]
+        self.is_pregnant[pregnant] = True
+        self.ti_birth[pregnant] = self.days_from_now(months=9)
+
+    def step(self):
+        mothers = (self.sim.people.alive & (self.ti_birth == self.day)).uids
+        self.is_pregnant[mothers] = False
+        self.ti_birth[mothers] = np.nan
+        self.sim.do_births(mothers)
+
 
 def test_individual_death():
     # Create a new simulation to orchestrate matters
-    sim = Simulation(start_date=Date(2010, 1, 1), seed=1, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=Date(2010, 1, 1), seed=1, log_config=dict(suppress_stdout=True))
 
-    # Register just a test module with random death
-    # Note: this approach would allow us to give a different name if desired,
-    # so the same module could appear twice, e.g. with different parameters.
-    # Not sure if that would be helpful, but...!
-    rd = random_death.RandomDeath(name='rd')
-    sim.register(rd)
-    assert sim.modules['rd'] is rd
-    sim.modules['rd'].parameters['death_probability'] = 0.1
-    # We can also use attribute-style access if the name doesn't clash
+    # Register a test module with random death
+    rd = RandomDeath()
+    sim.register(demography.Demography(), rd)
+    assert sim.modules['RandomDeath'] is rd
+    sim.modules['RandomDeath'].parameters['death_probability'] = 0.1
     assert rd.parameters['death_probability'] == 0.1
-    rd.parameters['death_probability'] = 0.2
-
-    # Seed the random number generators (manually)
-    sim.modules['rd'].rng.seed(1)
+    rd.parameters['death_probability'] = 1.0  # Everyone dies at the first poll
 
     # Create a population of 2 individuals
     sim.make_initial_population(n=2)
+    sim.initialise(end_date=Date(2010, 5, 1))
     df = sim.population.props
     assert len(df) == 2
 
@@ -42,190 +86,94 @@ def test_individual_death():
     pd.testing.assert_series_equal(
         pd.Series([True, True]),
         df.is_alive,
-        check_names=False)
+        check_names=False,
+        check_index=False)
 
     # Simulate for 4 months
     assert sim.date == Date(2010, 1, 1)
-    sim.simulate(end_date=Date(2010, 5, 1))
+    sim.run_simulation_to(to_date=Date(2010, 5, 1))
     assert sim.date == Date(2010, 5, 1)
 
-    # Check death dates match reference data
-    pd.testing.assert_series_equal(
-        pd.Series([False, False]),
-        df.is_alive,
-        check_names=False)
-    pd.testing.assert_series_equal(
-        pd.Series([Date(2010, 3, 1), Date(2010, 4, 1)]),
-        df.date_of_death,
-        check_names=False)
+    # Check both died at the first poll (the population is a copy, made on each access)
+    df = sim.population.props
+    assert not df.is_alive.any()
+    assert (df.date_of_death == Date(2010, 2, 1)).all()
 
 
+@pytest.mark.filterwarnings(r"ignore:\s*A death .* was requested after")  # Requested between days, so it happens on the next day
 def test_single_step_death():
     # This demonstrates how to test the implementation of a single event in isolation
 
     # Set up minimal simulation
-    sim = Simulation(start_date=Date(2010, 1, 1), seed=1, resourcefilepath=resourcefilepath)
-    rd = random_death.RandomDeath(name='rd')
-    rd.parameters['death_probability'] = 0.1
-    sim.register(rd)
-    sim.modules['rd'].rng.seed(1)
-    sim.make_initial_population(n=10)
+    sim = Simulation(start_date=Date(2010, 1, 1), seed=1, log_config=dict(suppress_stdout=True))
+    rd = RandomDeath(death_probability=0.5)
+    sim.register(demography.Demography(), rd)
+    sim.make_initial_population(n=100)
+    sim.initialise(end_date=Date(2010, 3, 1))
+    sim.run_simulation_to(to_date=Date(2010, 1, 2))
+    alive_before = sim.people.alive.uids
 
-    # Create and fire the event of interest
-    event = random_death.RandomDeathEvent(rd, rd.parameters['death_probability'])
-    sim.fire_single_event(event, Date(2010, 2, 1))
+    # Run the event of interest, then the day for its deaths to happen
+    sim.modules['RandomDeath'].poll()
+    sim.run_simulation_to(to_date=Date(2010, 1, 3))
 
-    # Check it has behaved as expected
-    assert sim.date == Date(2010, 2, 1)
-
-    pd.testing.assert_series_equal(
-        pd.Series([True, True, False, True, True, False, True, True, True, True]),
-        sim.population.props.is_alive,
-        check_names=False
-    )
-
-
-def test_make_test_property(seed):
-    # This tests the Population.make_test_property method
-    sim = Simulation(start_date=Date(2010, 1, 1), seed=seed, resourcefilepath=resourcefilepath)
-    sim.make_initial_population(n=3)
-    # There should be no properties
-    pop = sim.population
-    assert len(pop.props.columns) == 0
-    # Create one
-    pop.make_test_property('test', Types.BOOL)
-    # Check it's there
-    assert len(pop.props.columns) == 1
-    pd.testing.assert_series_equal(
-        pd.Series([False, False, False]),
-        sim.population.props.test,
-        check_names=False
-    )
+    # Check it has behaved as expected: about half died, on that day
+    df = sim.population.props
+    died = ~df.is_alive[alive_before]
+    assert 30 < died.sum() < 70
+    assert (df.date_of_death[died[died].index] == Date(2010, 1, 2)).all()
 
 
 def test_birth_and_death():
     # This combines both population-scope and individual-scope events,
     # with more complex logic.
     # Create a new simulation to orchestrate matters
-    sim = Simulation(start_date=Date(1950, 1, 1), seed=2, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=Date(2010, 1, 1), seed=2, log_config=dict(suppress_stdout=True))
 
     # Register modules
-    rb = random_birth.RandomBirth(name='rb')
-    rb.parameters['pregnancy_probability'] = 0.1
-    rd = random_death.RandomDeath(name='rd')
-    rd.parameters['death_probability'] = 0.01
-    sim.register(rb, rd)
-    assert sim.modules['rb'] is rb
-    assert sim.modules['rd'] is rd
+    rb = RandomBirth(pregnancy_probability=0.1)
+    rd = RandomDeath(death_probability=0.01)
+    sim.register(demography.Demography(), rb, rd)
+    assert sim.modules['RandomBirth'] is rb
+    assert sim.modules['RandomDeath'] is rd
 
-    # Seed the random number generators
-    sim.modules['rd'].rng.seed(2)
-    sim.modules['rb'].rng.seed(2)
-
-    # Create a population of 10 individuals
-    sim.make_initial_population(n=10)
-    assert len(sim.population.props) == 10
+    # Create a population of 200 individuals
+    sim.make_initial_population(n=200)
+    sim.initialise(end_date=Date(2012, 1, 1))
+    assert len(sim.population.props) == 200
 
     # Simulate for 2 years
-    assert sim.date == Date(1950, 1, 1)
-    sim.simulate(end_date=Date(1952, 1, 1))
-    assert sim.date == Date(1952, 1, 1)
+    assert sim.date == Date(2010, 1, 1)
+    sim.run_simulation_to(to_date=Date(2012, 1, 1))
+    assert sim.date == Date(2012, 1, 1)
 
-    # Test further population indexing
-    pd.testing.assert_series_equal(
-        pd.Series([True, False], index=[4, 5]),
-        sim.population.props.loc[4:5, 'is_alive'],
-        check_names=False)
-    pd.testing.assert_frame_equal(
-        pd.DataFrame({'is_alive': [True, True], 'is_pregnant': [False, True]}, index=[8, 9]),
-        sim.population.props.loc[8:9, ('is_alive', 'is_pregnant')],
-        check_names=False)
-    pd.testing.assert_frame_equal(
-        pd.DataFrame({'is_alive': [False], 'is_pregnant': [False]}, index=[6]),
-        sim.population.props.loc[[6], ('is_alive', 'is_pregnant')],
-        check_names=False)
-
-    # Check birth stats match reference data
-    assert len(sim.population.props) == 20
-
-    # Check no-one gave birth after dying
+    # Check there were births and deaths
     df = sim.population.props
+    assert len(df) > 200
+    assert not df.is_alive.all()
 
-    for person in df.itertuples():
-        if not person.is_alive:
-            for child_index in person.children:
-                assert df.loc[child_index, 'date_of_birth'] <= person.date_of_death
+    # Check no-one gave birth after dying, and each child's mother is a woman
+    children = df.loc[df.mother_id >= 0]
+    mothers = df.loc[children.mother_id]
+    assert (mothers.sex == 'F').all()
+    assert (children.date_of_birth.values <= mothers.date_of_death.fillna(sim.end_date).values).all()
 
-    # Check people can't become pregnant while already pregnant
-    for person in df.itertuples():
-        # Iterate over pairs of adjacent children
-        for child1i, child2i in zip(person.children[:-1], person.children[1:]):
-            child1, child2 = df.at[child1i, 'date_of_birth'], \
-                             df.at[child2i, 'date_of_birth']
-            # Children earlier in the list are born earlier
-            assert child1 < child2
-            # Birth dates need to be at least 9 months apart
-            assert child1 + DateOffset(months=9) <= child2
-
-
-def test_regular_event_with_end(seed):
-    # A small module (that does nothing) and event with end date
-    class MyModule(Module):
-        PROPERTIES = {'last_run': Property(Types.DATE, '')}
-
-        def read_parameters(self, data_folder): pass
-
-        def initialise_population(self, population): pass
-
-        def initialise_simulation(self, sim): pass
-
-        def on_birth(self, mother, child): pass
-
-    class MyEvent(PopulationScopeEventMixin, RegularEvent):
-        def __init__(self, module, end_date):
-            # This regular event runs every day but ends as specified
-            super().__init__(module=module, frequency=DateOffset(days=1), end_date=end_date)
-
-        def apply(self, population):
-            population.props.loc[0, 'last_run'] = self.module.sim.date
-
-    class MyOtherEvent(PopulationScopeEventMixin, RegularEvent):
-        def __init__(self, module):
-            # This regular event runs every day and does not end
-            super().__init__(module=module, frequency=DateOffset(days=1))
-
-        def apply(self, population):
-            pass
-
-    sim = Simulation(start_date=Date(2010, 1, 1), seed=seed, resourcefilepath=resourcefilepath)
-
-    my_module = MyModule()
-    sim.register(my_module)
-    sim.make_initial_population(n=1)
-
-    my_event = MyEvent(my_module, end_date=Date(2010, 3, 1))
-    my_other_event = MyOtherEvent(my_module)
-
-    sim.schedule_event(my_event, sim.date + DateOffset(days=1))
-    sim.schedule_event(my_other_event, sim.date + DateOffset(days=1))
-    sim.simulate(end_date=Date(2011, 1, 1))
-
-    # The last update to the data frame is the last event run (not the end of the simulation)
-    assert sim.population.props.loc[0, 'last_run'] == pd.Timestamp(Date(2010, 3, 1))
-    # The last event the simulation ran was my_other_event that doesn't have end date
-    assert sim.date == pd.Timestamp(Date(2011, 1, 1))
+    # Check people can't become pregnant while already pregnant: births at least 9 months apart
+    for _, births in children.groupby('mother_id').date_of_birth:
+        births = births.sort_values()
+        assert (births.iloc[:-1].values + pd.Timedelta(days=9 * 28) <= births.iloc[1:].values).all()
 
 
 def test_show_progress_bar(capfd, seed):
     start_date = Date(2010, 1, 1)
     end_date = Date(2010, 2, 1)
-    sim = Simulation(start_date=start_date, seed=seed, show_progress_bar=True, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, show_progress_bar=True)
     logger = logging.getLogger('tlo')
-    assert len(logger.handlers) == 0
-    rd = random_death.RandomDeath(name='rd')
-    sim.register(rd)
-    sim.modules['rd'].parameters['death_probability'] = 0.1
+    assert not [h for h in logger.handlers if type(h).__name__ == 'StreamHandler']  # No logs to stdout
+    rd = RandomDeath()
+    sim.register(demography.Demography(), rd)
+    sim.modules['RandomDeath'].parameters['death_probability'] = 0.1
     sim.make_initial_population(n=1)
     sim.simulate(end_date=end_date)
     captured = capfd.readouterr()
-    assert "Simulation progress" in captured.out
+    assert "%" in captured.out and "2010-01-" in captured.out  # Starsim's progress bar, by date

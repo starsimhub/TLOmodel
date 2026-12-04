@@ -1,4 +1,3 @@
-import os
 import pickle
 from collections.abc import Mapping
 from io import StringIO
@@ -7,10 +6,9 @@ from pathlib import Path
 import pandas as pd
 from pytest import fixture
 
-from tlo import Date, Simulation, logging
+from tlo import Date, logging
 from tlo.analysis.utils import parse_log_file
 
-resourcefilepath = Path(os.path.dirname(__file__)) / "../resources"
 
 @fixture(scope="session")
 def log_input():
@@ -44,65 +42,69 @@ def log_input():
     return log_input
 
 
-@fixture(scope="class")
-def class_scoped_seed(request):
-    return request.config.getoption("--seed")
+class SimulationDate:
+    """ The simulation date the logs read, advanced by the test (in place of a simulation) """
+    def __init__(self):
+        self.date = Date(2010, 1, 1)
+
+    def advance(self):
+        self.date = self.date + pd.DateOffset(days=1)
+
+    def __call__(self):
+        return self.date.isoformat()
 
 
 @fixture(scope="class")
-def log_path(tmpdir_factory, log_input, class_scoped_seed):
+def log_path(tmpdir_factory, log_input):
     """
-    Runs simulation of mock disease, returns the logfile path
+    Writes the data to a log file, as a simulation's logs would be, and returns the logfile path
     :param log_input: dataframe to log from
     :param tmpdir_factory: tmpdir_factory for logfile
     :return: logfile path
     """
+    sim = SimulationDate()
+    logging.initialise(add_stdout_handler=False, simulation_date_getter=sim)
+    path = Path(tmpdir_factory.mktemp("logs")) / 'logfile.log'
+    handler = logging.set_output_file(path)
 
-    # imagine we have a simulation
-    sim = Simulation(start_date=Date(2010, 1, 1),
-                     seed=class_scoped_seed,
-                     log_config={'filename': 'logfile', 'directory': tmpdir_factory.mktemp("logs")},
-                     resourcefilepath=resourcefilepath)
-
-    # a logger connected to that simulation
+    # a logger
     logger = logging.getLogger('tlo.test')
     logger.setLevel(logging.INFO)
 
     # log data as dicts
     for index, row in log_input.iterrows():
         logger.info(key='rows_as_dicts', data=row.to_dict())
-        sim.date = sim.date + pd.DateOffset(days=1)
+        sim.advance()
 
     # log data as single-row dataframe
     for index in range(len(log_input)):
         logger.info(key='rows_as_individuals', data=log_input.loc[[index]])
-        sim.date = sim.date + pd.DateOffset(days=1)
+        sim.advance()
 
     # log data as fixed length list
     for item in log_input.col8_fixed_list.values:
         logger.info(key='a_fixed_length_list', data=item)
-        sim.date = sim.date + pd.DateOffset(days=1)
+        sim.advance()
 
     # log data as variable length list
     for item in log_input.col6_list.values:
         logger.info(key='a_variable_length_list',
                     data={'list_header': item})
-        sim.date = sim.date + pd.DateOffset(days=1)
+        sim.advance()
 
     # test logging of strings
     logger.info(key='string_value',
                 data='I am a message.')
-    sim.date = sim.date + pd.DateOffset(days=1)
+    sim.advance()
 
     # test categorical
     for item in log_input.col4_cat:
         logger.info(key='categorical',
                     data={'cat': pd.Categorical([item], categories=['cat1', 'cat2'])})
 
-    # end the simulation
-    sim.simulate(end_date=sim.date)
-
-    return sim.log_filepath
+    handler.close()
+    logging.reset()
+    return path
 
 
 @fixture(scope="class")

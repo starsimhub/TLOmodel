@@ -13,8 +13,8 @@ import pandas as pd
 import starsim as ss
 from tlo import logging
 
-from .core import Module, read_pars, resources
-from .healthsystem import HSI
+from tlo.core import Module, read_pars, resources
+from tlo.methods.healthsystem import HSI
 
 __all__ = ['Cancer', 'cancer_item_codes', 'Investigation', 'StartTreatment', 'PostTreatmentCheck', 'PalliativeCare']
 

@@ -1,101 +1,88 @@
-import os
-from pathlib import Path
+import numpy as np
+import starsim as ss
 
-import pandas as pd
-
-from tlo import Date, Simulation
-from tlo.methods import (
-    care_of_women_during_pregnancy,
-    labour,
-    newborn_outcomes,
-    pregnancy_helper_functions,
-)
+from tlo import Date, Simulation, logging
+from tlo.lm import props_of
+from tlo.methods import pregnancy_helper_functions
 from tlo.methods.fullmodel import fullmodel
-from tlo.methods.hsi_event import FacilityInfo
+from tlo.methods.healthsystem import HSI
 
 start_date = Date(2010, 1, 1)
 
-# The resource files
-try:
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-except NameError:
-    # running interactively
-    resourcefilepath = 'resources'
+
+class HSI_Dummy(HSI):
+    """A dummy HSI, to test that consumables truly are unavailable when using standard method"""
+    TREATMENT_ID = 'Dummy'
+    FOOTPRINTS = [{}]
+
+    def apply(self, uids, info):
+        pass
 
 
-def get_dummy_hsi(sim, mother_id, id, fl):
-    """create dummy HSI to test that consumables truly are unavailable when using standard method"""
-    from tlo.events import IndividualScopeEventMixin
-    from tlo.methods.hsi_event import HSI_Event
+def get_dummy_hsi(sim, fl):
+    hsi = HSI_Dummy(sim.modules['CareOfWomenDuringPregnancy'])
+    hsi.level = fl
+    return hsi
 
-    class HSI_Dummy(HSI_Event, IndividualScopeEventMixin):
-        def __init__(self, module, person_id):
-            super().__init__(module, person_id=person_id)
 
-            self.TREATMENT_ID = 'Dummy'
-            self.EXPECTED_APPT_FOOTPRINT = sim.modules['HealthSystem'].get_blank_appt_footprint()
-            self.ACCEPTED_FACILITY_LEVEL = fl
-            self.ALERT_OTHER_DISEASES = []
-
-        def apply(self, person_id, squeeze_factor):
-            pass
-
-    # Pass some facility info to the HSI so it will run
-    hsi_event = HSI_Dummy(module=sim.modules['CareOfWomenDuringPregnancy'], person_id=mother_id)
-    hsi_event.facility_info = FacilityInfo(id=id,
-                                           name=f'Facility_Level_{fl}_Balaka',
-                                           level=fl,
-                                           region='Southern')
-
-    return hsi_event
-
-def test_interventions_are_delivered_as_expected_not_during_analysis(seed):
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+def make_sim(seed, cw=None, lab=None, preg=None):
+    """The full model, with parameters changed ({name: value} for CareOfWomenDuringPregnancy, Labour and
+    PregnancySupervisor), run for one day"""
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True,
+                                                                         custom_levels={'*': logging.WARNING}))
     sim.register(*fullmodel())
     sim.make_initial_population(n=100)
+    for name, pars in [('CareOfWomenDuringPregnancy', cw), ('Labour', lab), ('PregnancySupervisor', preg)]:
+        for k, v in (pars or {}).items():
+            sim.modules[name].parameters[k] = v
+    sim.initialise(end_date=Date(2011, 1, 1))
+    sim.run_simulation_to(to_date=Date(2010, 1, 2))
+    return sim
 
-    cw_params = sim.modules['CareOfWomenDuringPregnancy'].parameters
-    cw_params['sensitivity_bp_monitoring'] = 1.0
-    cw_params['specificity_bp_monitoring'] = 1.0
-    cw_params['sensitivity_urine_protein_1_plus'] = 1.0
-    cw_params['specificity_urine_protein_1_plus'] = 1.0
-    cw_params['sensitivity_poc_hb_test'] = 1.0
-    cw_params['specificity_poc_hb_test'] = 1.0
-    cw_params['sensitivity_fbc_hb_test'] = 1.0
-    cw_params['specificity_fbc_hb_test'] = 1.0
-    cw_params['sensitivity_blood_test_glucose'] = 1.0
-    cw_params['specificity_blood_test_glucose'] = 1.0
-    cw_params['sensitivity_blood_test_syphilis'] = 1.0
-    cw_params['specificity_blood_test_syphilis'] = 1.0
 
-    sim.simulate(end_date=Date(2010, 1, 2))
+def get_mother(sim):
+    """A woman of reproductive age, with an entry in the mni"""
+    d, ppl = sim.demography, sim.people
+    alive = ppl.alive.uids
+    women = alive[ppl.female[alive] & (d.age_years[alive] > 14) & (d.age_years[alive] < 50)]
+    one = ss.uids(women[:1])
+    sim.pregnancysupervisor.mni.reset(one)
+    return one
 
-    df = sim.population.props
-    women_repro = df.loc[df.is_alive & (df.sex == 'F') & (df.age_years > 14) & (df.age_years < 50)]
-    mother_id = women_repro.index[0]
 
+def set_cons(sim, item_codes, value):
+    """Override the availability of some items, from today (TLO's override and refresh of the consumables)"""
+    hs = sim.healthsystem
+    hs.override_availability_of_consumables({k: value for k in item_codes})
+    hs._cons_day = None
+    return item_codes
+
+
+def apply(hsi, one, level):
+    hsi.level = level
+    out = hsi.apply(one, np.zeros(len(one), dtype=np.int64))
+    hsi.level = hsi.FACILITY_LEVEL
+    return out
+
+
+def test_interventions_are_delivered_as_expected_not_during_analysis(seed):
+    tests = ['bp_monitoring', 'urine_protein_1_plus', 'poc_hb_test', 'fbc_hb_test', 'blood_test_glucose',
+             'blood_test_syphilis']
+    cw = {f'{k}_{t}': 1.0 for t in tests for k in ['sensitivity', 'specificity']}
+    sim = make_sim(seed, cw=cw)
+    one = get_mother(sim)
     int_function = pregnancy_helper_functions.check_int_deliverable
-
-    hsi_event = get_dummy_hsi(sim, mother_id, id=0, fl=0)
+    hsi_event = get_dummy_hsi(sim, fl='0')
+    ps, cow = sim.pregnancysupervisor, sim.careofwomenduringpregnancy
 
     def override_dummy_cons(value):
-        updated_cons = {k: value for (k, v) in
-                        sim.modules['Labour'].item_codes_lab_consumables['delivery_core'].items()}
-        sim.modules['HealthSystem'].override_availability_of_consumables(updated_cons)
-        sim.modules['HealthSystem'].consumables._refresh_availability_of_consumables(date=sim.date)
-        return sim.modules['Labour'].item_codes_lab_consumables['delivery_core']
+        return set_cons(sim, sim.labour.items['delivery_core'], value)
 
-    pparams = sim.modules['PregnancySupervisor'].current_parameters
-
-    for intervention in pparams['all_interventions']:
-        assert not int_function(sim.modules['PregnancySupervisor'], intervention, hsi_event, q_param=[0.0],
-                              cons=override_dummy_cons(0.0))
-        assert not int_function(sim.modules['PregnancySupervisor'], intervention, hsi_event, q_param=[1.0],
-                              cons=override_dummy_cons(0.0))
-        assert not int_function(sim.modules['PregnancySupervisor'], intervention, hsi_event, q_param=[0.0],
-                                cons=override_dummy_cons(1.0))
-        assert int_function(sim.modules['PregnancySupervisor'], intervention, hsi_event, q_param=[1.0],
-                                cons=override_dummy_cons(1.0))
+    for intervention in ps.current_parameters['all_interventions']:
+        assert not int_function(ps, hsi_event, one, name=intervention, q_param=[0.0], cons=override_dummy_cons(0.0))[0]
+        assert not int_function(ps, hsi_event, one, name=intervention, q_param=[1.0], cons=override_dummy_cons(0.0))[0]
+        assert not int_function(ps, hsi_event, one, name=intervention, q_param=[0.0], cons=override_dummy_cons(1.0))[0]
+        assert int_function(ps, hsi_event, one, name=intervention, q_param=[1.0], cons=override_dummy_cons(1.0))[0]
 
     dx_tests = [('ps_htn_disorders', 'severe_pre_eclamp', 'bp_measurement', 'blood_pressure_measurement'),
                 ('ps_htn_disorders', 'severe_pre_eclamp', 'urine_dipstick', 'urine_dipstick_protein'),
@@ -105,106 +92,57 @@ def test_interventions_are_delivered_as_expected_not_during_analysis(seed):
                 ('ps_syphilis', True, 'syphilis_test', 'blood_test_syphilis'),
                 ('pn_anaemia_following_pregnancy', 'moderate', 'full_blood_count', 'full_blood_count_hb_pn')]
 
-    for test in dx_tests:
-        df.at[mother_id, test[0]] = test[1]
-        assert int_function(sim.modules['CareOfWomenDuringPregnancy'],
-                            test[2], hsi_event, q_param=[1.0],
-                            cons=override_dummy_cons(1.0), dx_test=test[3])
-
-        assert not int_function(sim.modules['CareOfWomenDuringPregnancy'],
-                            test[2], hsi_event, q_param=[0.0],
-                            cons=override_dummy_cons(1.0), dx_test=test[3])
-
-        assert not int_function(sim.modules['CareOfWomenDuringPregnancy'],
-                                test[2], hsi_event, q_param=[1.0],
-                                cons=override_dummy_cons(0.0), dx_test=test[3])
+    for prop, value, name, dx_test in dx_tests:
+        props_of(sim)[prop][one] = value
+        assert int_function(cow, hsi_event, one, name=name, q_param=[1.0], cons=override_dummy_cons(1.0),
+                            dx_test=dx_test)[0]
+        assert not int_function(cow, hsi_event, one, name=name, q_param=[0.0], cons=override_dummy_cons(1.0),
+                                dx_test=dx_test)[0]
+        assert not int_function(cow, hsi_event, one, name=name, q_param=[1.0], cons=override_dummy_cons(0.0),
+                                dx_test=dx_test)[0]
 
 
 def test_interventions_are_delivered_as_expected_during_analysis(seed):
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    sim.register(*fullmodel())
-    sim.make_initial_population(n=100)
-
-    pparams = sim.modules['PregnancySupervisor'].parameters
-    pparams['analysis_year'] = 2010
-    pparams['interventions_analysis'] = True
-
-    sim.simulate(end_date=Date(2010, 1, 2))
-
-    pparams = sim.modules['PregnancySupervisor'].current_parameters
+    sim = make_sim(seed, preg=dict(analysis_year=2010, interventions_analysis=True))
+    ps = sim.pregnancysupervisor
+    pparams = ps.current_parameters
     assert pparams['ps_analysis_in_progress']
 
-    df = sim.population.props
-    women_repro = df.loc[df.is_alive & (df.sex == 'F') & (df.age_years > 14) & (df.age_years < 50)]
-    mother_id = women_repro.index[0]
-
+    one = get_mother(sim)
     int_function = pregnancy_helper_functions.check_int_deliverable
-    hsi_event = get_dummy_hsi(sim, mother_id, id=0, fl=0)
+    hsi_event = get_dummy_hsi(sim, fl='0')
 
     def override_dummy_cons(value):
-        updated_cons = {k: value for (k, v) in
-                        sim.modules['Labour'].item_codes_lab_consumables['delivery_core'].items()}
-        sim.modules['HealthSystem'].override_availability_of_consumables(updated_cons)
-        sim.modules['HealthSystem'].consumables._refresh_availability_of_consumables(date=sim.date)
-        return sim.modules['Labour'].item_codes_lab_consumables['delivery_core']
+        return set_cons(sim, sim.labour.items['delivery_core'], value)
 
-    for intervention in sim.modules['PregnancySupervisor'].parameters['all_interventions']:
+    for intervention in ps.parameters['all_interventions']:
         pparams['interventions_under_analysis'] = [intervention]
         pparams['intervention_analysis_availability'] = 1.0
 
-        assert int_function(sim.modules['PregnancySupervisor'], intervention, hsi_event, q_param=[0.0],
-                            cons=override_dummy_cons(0.0))
-
-        assert int_function(sim.modules['PregnancySupervisor'], intervention, hsi_event, q_param=[1.0],
-                            cons=override_dummy_cons(0.0))
-
-        assert int_function(sim.modules['PregnancySupervisor'], intervention, hsi_event, q_param=[0.0],
-                     cons=override_dummy_cons(1.0))
+        assert int_function(ps, hsi_event, one, name=intervention, q_param=[0.0], cons=override_dummy_cons(0.0))[0]
+        assert int_function(ps, hsi_event, one, name=intervention, q_param=[1.0], cons=override_dummy_cons(0.0))[0]
+        assert int_function(ps, hsi_event, one, name=intervention, q_param=[0.0], cons=override_dummy_cons(1.0))[0]
 
         pparams['intervention_analysis_availability'] = 0.0
-
-        assert not int_function(sim.modules['PregnancySupervisor'], intervention, hsi_event, q_param=[1.0],
-                            cons=override_dummy_cons(1.0))
+        assert not int_function(ps, hsi_event, one, name=intervention, q_param=[1.0], cons=override_dummy_cons(1.0))[0]
 
 
 def test_analysis_analysis_events_run_as_expected_and_update_parameters(seed):
     """Test that the analysis events run when scheduled and that they update the correct parameters as expected
     when they run"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    sim.register(*fullmodel())
-
-    lparams = sim.modules['Labour'].parameters
-    pparams = sim.modules['PregnancySupervisor'].parameters
-
-    # set the events to run 1/1/2010
-    lparams['analysis_year'] = 2010
-    pparams['analysis_year'] = 2010
-
-    # set some availability probability
     new_avail_prob = 0.5
     new_avail_odds = 1.5
+    preg = dict(analysis_year=2010, alternative_anc_coverage=True, alternative_anc_quality=True,
+                anc_availability_probability=new_avail_prob)
+    lab = dict(analysis_year=2010, alternative_bemonc_availability=True, alternative_cemonc_availability=True,
+               bemonc_availability=new_avail_prob, cemonc_availability=new_avail_prob, alternative_pnc_coverage=True,
+               alternative_pnc_quality=True, pnc_availability_probability=new_avail_prob,
+               pnc_availability_odds=new_avail_odds)
+    sim = make_sim(seed, lab=lab, preg=preg)
 
-    # set variables that trigger updates within analysis events
-    pparams['alternative_anc_coverage'] = True
-    pparams['alternative_anc_quality'] = True
-    pparams['anc_availability_probability'] = new_avail_prob
-
-    lparams['alternative_bemonc_availability'] = True
-    lparams['alternative_cemonc_availability'] = True
-    lparams['bemonc_availability'] = new_avail_prob
-    lparams['cemonc_availability'] = new_avail_prob
-    lparams['alternative_pnc_coverage'] = True
-    lparams['alternative_pnc_quality'] = True
-    lparams['pnc_availability_probability'] = new_avail_prob
-    lparams['pnc_availability_odds'] = new_avail_odds
-
-    # store the parameters determining care seeking before the change
-    unchanged_odds_anc = pparams['odds_early_init_anc4'][0]
-    unchanged_odds_pnc = lparams['odds_will_attend_pnc'][0]
-
-    # run the model for 1 day
-    sim.make_initial_population(n=100)
-    sim.simulate(end_date=Date(2010, 1, 2))
+    # the parameters determining care seeking before the change
+    unchanged_odds_anc = sim.modules['PregnancySupervisor'].parameters['odds_early_init_anc4'][0]
+    unchanged_odds_pnc = sim.modules['Labour'].parameters['odds_will_attend_pnc'][0]
 
     p_current_params = sim.modules['PregnancySupervisor'].current_parameters
     l_current_params = sim.modules['Labour'].current_parameters
@@ -220,35 +158,18 @@ def test_analysis_analysis_events_run_as_expected_and_update_parameters(seed):
 
     # Now check corrent labour/newborn/postnatal parameters have been updated
     assert l_current_params['prob_intervention_delivered_anaemia_assessment_pnc'] == new_avail_prob
-
     assert l_current_params['odds_will_attend_pnc'] != unchanged_odds_pnc
     assert l_current_params['prob_timings_pnc'] == [1.0, 0.0]
-
     assert nbparams['prob_pnc_check_newborn'] == \
            l_current_params['pnc_availability_odds'] / (l_current_params['pnc_availability_odds'] + 1)
     assert nbparams['prob_timings_pnc_newborns'] == [1.0, 0.0]
 
 
 def test_analysis_analysis_events_run_as_expected_when_using_sensitivity_max_parameters(seed):
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    sim.register(*fullmodel())
-    lparams = sim.modules['Labour'].parameters
-    pparams = sim.modules['PregnancySupervisor'].parameters
-
-    # set the events to run 1/1/2010
-    lparams['analysis_year'] = 2010
-    pparams['analysis_year'] = 2010
-
-    # set variables that trigger updates within analysis events
-    pparams['sens_analysis_max'] = True
-    lparams['sba_sens_analysis_max'] = True
-    lparams['pnc_sens_analysis_max'] = True
-
     pnc_avail_prob = 1.0
-    lparams['pnc_availability_probability'] = pnc_avail_prob
-
-    sim.make_initial_population(n=100)
-    sim.simulate(end_date=Date(2010, 1, 2))
+    sim = make_sim(seed, preg=dict(analysis_year=2010, sens_analysis_max=True),
+                   lab=dict(analysis_year=2010, sba_sens_analysis_max=True, pnc_sens_analysis_max=True,
+                            pnc_availability_probability=pnc_avail_prob))
 
     p_current_params = sim.modules['PregnancySupervisor'].current_parameters
     c_current_params = sim.modules['CareOfWomenDuringPregnancy'].current_parameters
@@ -260,10 +181,8 @@ def test_analysis_analysis_events_run_as_expected_when_using_sensitivity_max_par
     assert l_current_params['la_analysis_in_progress']
 
     # Check ANC max
-    for parameter in ['prob_seek_anc5', 'prob_seek_anc6',
-                      'prob_seek_anc7', 'prob_seek_anc8']:
+    for parameter in ['prob_seek_anc5', 'prob_seek_anc6', 'prob_seek_anc7', 'prob_seek_anc8']:
         assert c_current_params[parameter] == 1.0
-
     assert p_current_params['prob_seek_care_pregnancy_complication'] == 1.0
 
     # Check labour max
@@ -273,7 +192,6 @@ def test_analysis_analysis_events_run_as_expected_when_using_sensitivity_max_par
     assert l_current_params['prob_timings_pnc'] == [pnc_avail_prob, (1 - pnc_avail_prob)]
     assert l_current_params['prob_careseeking_for_complication_pn'] == pnc_avail_prob
     assert pn_current_params['prob_care_seeking_postnatal_emergency'] == pnc_avail_prob
-
     assert nb_current_params['prob_pnc_check_newborn'] == pnc_avail_prob
     assert nb_current_params['prob_timings_pnc_newborns'] == [pnc_avail_prob, (1 - pnc_avail_prob)]
     assert nb_current_params['prob_care_seeking_for_complication'] == pnc_avail_prob
@@ -281,24 +199,9 @@ def test_analysis_analysis_events_run_as_expected_when_using_sensitivity_max_par
 
 
 def test_analysis_analysis_events_run_as_expected_when_using_sensitivity_min_parameters(seed):
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    sim.register(*fullmodel())
-    lparams = sim.modules['Labour'].parameters
-    pparams = sim.modules['PregnancySupervisor'].parameters
-
-    # set the events to run 1/1/2010
-    lparams['analysis_year'] = 2010
-    pparams['analysis_year'] = 2010
-
-    # set variables that trigger updates within analysis events
-    pparams['sens_analysis_min'] = True
-    lparams['pnc_sens_analysis_min'] = True
-
     pnc_avail_prob = 0.0
-    lparams['pnc_availability_probability'] = pnc_avail_prob
-
-    sim.make_initial_population(n=100)
-    sim.simulate(end_date=Date(2010, 1, 2))
+    sim = make_sim(seed, preg=dict(analysis_year=2010, sens_analysis_min=True),
+                   lab=dict(analysis_year=2010, pnc_sens_analysis_min=True, pnc_availability_probability=pnc_avail_prob))
 
     p_current_params = sim.modules['PregnancySupervisor'].current_parameters
     l_current_params = sim.modules['Labour'].current_parameters
@@ -307,14 +210,12 @@ def test_analysis_analysis_events_run_as_expected_when_using_sensitivity_min_par
 
     assert p_current_params['ps_analysis_in_progress']
     assert l_current_params['la_analysis_in_progress']
-
     assert p_current_params['prob_seek_care_pregnancy_complication'] == 0.0
 
     # Check PNC min
     assert l_current_params['prob_timings_pnc'] == [pnc_avail_prob, (1 - pnc_avail_prob)]
     assert l_current_params['prob_careseeking_for_complication_pn'] == pnc_avail_prob
     assert pn_current_params['prob_care_seeking_postnatal_emergency'] == pnc_avail_prob
-
     assert nb_current_params['prob_pnc_check_newborn'] == pnc_avail_prob
     assert nb_current_params['prob_timings_pnc_newborns'] == [pnc_avail_prob, (1 - pnc_avail_prob)]
     assert nb_current_params['prob_care_seeking_for_complication'] == pnc_avail_prob
@@ -324,408 +225,208 @@ def test_analysis_analysis_events_run_as_expected_when_using_sensitivity_min_par
 def test_analysis_events_force_availability_of_consumables_when_scheduled_in_anc(seed):
     """Test that when analysis is being conducted during a simulation that consumable availability is determined
     via some pre-defined analysis parameter and not via the health system within the ANC HSIs"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    sim.register(*fullmodel())
-    sim.make_initial_population(n=100)
-
-    # Set the analysis event to run on the first day of the simulation
-    pparams = sim.modules['PregnancySupervisor'].parameters
-    pparams['analysis_year'] = 2010
-    pparams['alternative_anc_quality'] = True
-    pparams['anc_availability_probability'] = 1.0
-
-    cparams = sim.modules['CareOfWomenDuringPregnancy'].parameters
-    cparams['sensitivity_blood_test_syphilis'] = [1.0, 1.0]
-    cparams['specificity_blood_test_syphilis'] = [1.0, 1.0]
-
-    sim.simulate(end_date=Date(2010, 1, 2))
+    sim = make_sim(seed, preg=dict(analysis_year=2010, alternative_anc_quality=True, anc_availability_probability=1.0),
+                   cw=dict(sensitivity_blood_test_syphilis=[1.0, 1.0], specificity_blood_test_syphilis=[1.0, 1.0]))
+    co, ps, cow = sim.contraception, sim.pregnancysupervisor, sim.careofwomenduringpregnancy
 
     # check the event ran
-    assert sim.modules['PregnancySupervisor'].current_parameters['ps_analysis_in_progress']
+    assert ps.current_parameters['ps_analysis_in_progress']
 
-    df = sim.population.props
-    women_repro = df.loc[df.is_alive & (df.sex == 'F') & (df.age_years > 14) & (df.age_years < 50)]
-    mother_id = women_repro.index[0]
+    one = get_mother(sim)
+    mother_id = one[0]
 
     # Set key pregnancy variables so ANC will run
-    df.at[mother_id, 'is_pregnant'] = True
-    df.at[mother_id, 'date_of_last_pregnancy'] = start_date
-    df.at[mother_id, 'ps_gestational_age_in_weeks'] = 26
-    df.at[mother_id, 'ps_date_of_anc1'] = start_date + pd.DateOffset(days=2)
-    df.at[mother_id, 'li_bmi'] = 1
-    df.at[mother_id, 'la_parity'] = 0
-    df.at[mother_id, 'ps_syphilis'] = True
-
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], mother_id)
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['Labour'], mother_id)
+    co.is_pregnant[one] = True
+    co.date_of_last_pregnancy[one] = 0
+    ps.ps_gestational_age_in_weeks[one] = 26
+    ps.ps_date_of_anc1[one] = sim.ti + 2
+    sim.lifestyle.li_bmi[one] = 1
+    sim.labour.la_parity[one] = 0
+    ps.ps_syphilis[one] = True
 
     for params in ['prob_adherent_ifa', 'prob_intervention_delivered_syph_test']:
-        sim.modules['CareOfWomenDuringPregnancy'].current_parameters[params] = 1.0
+        cow.current_parameters[params] = 1.0
 
     # Override the availability of the consumables within the health system- set to 0. If analysis was not running no
     # interventions requiring these consumable would run
-    module = sim.modules['CareOfWomenDuringPregnancy']
-    iron = module.item_codes_preg_consumables['iron_folic_acid']
-    protein = module.item_codes_preg_consumables['balanced_energy_protein']
-    calcium = module.item_codes_preg_consumables['calcium']
-    syph_test = module.item_codes_preg_consumables['syphilis_test']
-    syph_treat = module.item_codes_preg_consumables['syphilis_treatment']
-
-    for cons in 'iron_folic_acid', 'balanced_energy_protein', 'calcium', 'syphilis_test', 'syphilis_treatment':
-        updated_cons = {k: v * 0 for (k, v) in module.item_codes_preg_consumables[cons].items()}
-        sim.modules['HealthSystem'].override_availability_of_consumables(updated_cons)
-
-    # refresh the consumables
-    sim.modules['HealthSystem'].consumables._refresh_availability_of_consumables(date=sim.date)
-
-    # create dummy HSI to test that consumables truly are unavailable when using standard method
-    hsi_event = get_dummy_hsi(sim, mother_id, id=0, fl=0)
+    names = ['iron_folic_acid', 'balanced_energy_protein', 'calcium', 'syphilis_test', 'syphilis_treatment']
+    for cons in names:
+        set_cons(sim, cow.items[cons], 0.0)
 
     # check that none of the consumables are available
-    for cons in iron, protein, calcium, syph_test, syph_treat:
-        available = hsi_event.get_consumables(item_codes=cons)
-        assert not available
+    hsi_event = get_dummy_hsi(sim, fl='0')
+    for cons in names:
+        assert not hsi_event.get_consumables(one, item_codes=cow.items[cons])[0]
 
-    # Then run normal ANC event to check that the analysis logic ensure that consumable availability has been set to 1.0
-    # as described above - meaning all interventions will be delivered
-    first_anc = care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_FirstAntenatalCareContact(
-        module=sim.modules['CareOfWomenDuringPregnancy'], person_id=mother_id)
-    first_anc.facility_info = FacilityInfo(id=1,
-                                           name='Facility_Level_1a_Balaka',
-                                           level='1a',
-                                           region='Southern')
-    first_anc.apply(person_id=mother_id, squeeze_factor=0.0)
+    # Then run the ANC HSI: the analysis logic ensures that all interventions will be delivered
+    apply(cow.anc[1], one, '1a')
 
-    # Check that the function in pregnancy_helper_functions has correctly circumnavigated the availability of the
-    # consumable and the intervention has been delivered
-    assert df.at[mother_id, 'ac_receiving_iron_folic_acid']
-    assert df.at[mother_id, 'ac_receiving_bep_supplements']
-    assert df.at[mother_id, 'ac_receiving_calcium_supplements']
-    assert not df.at[mother_id, 'ps_syphilis']
+    assert cow.ac_receiving_iron_folic_acid[mother_id]
+    assert cow.ac_receiving_bep_supplements[mother_id]
+    assert cow.ac_receiving_calcium_supplements[mother_id]
+    assert not ps.ps_syphilis[mother_id]
+
+
+def set_up_woman_in_labour_with_complications(sim):
+    co, ps, la = sim.contraception, sim.pregnancysupervisor, sim.labour
+    mni = ps.mni
+    one = get_mother(sim)
+
+    # Set key pregnancy variables so SBA will run
+    co.is_pregnant[one] = True
+    la.la_currently_in_labour[one] = True
+    co.date_of_last_pregnancy[one] = sim.ti - 33 * 7
+    ps.ps_gestational_age_in_weeks[one] = 35
+
+    # Add some complications so that treatment should be delivered
+    ps.ps_premature_rupture_of_membranes[one] = True
+    ps.ps_htn_disorders[one] = 'severe_pre_eclamp'
+    la.la_obstructed_labour[one] = True
+    la.la_sepsis[one] = True
+
+    mni.cpd[one] = False
+    mni.new_onset_spe[one] = True
+    mni.labour_state[one] = 'late_preterm_labour'
+    la.current_parameters['prob_progression_severe_pre_eclamp'] = 0.0
+    return one
 
 
 def test_analysis_events_force_availability_of_consumables_for_sba_analysis(seed):
     """Test that when analysis is being conducted during a simulation that consumable availability is determined
     via some pre-defined analysis parameter and not via the health system within the SBA HSIs"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    sim.register(*fullmodel())
-
-    # Set the analysis event to run at simulation start
-    lparams = sim.modules['Labour'].parameters
-    lparams['analysis_year'] = 2010
-    lparams['alternative_bemonc_availability'] = True
-    lparams['alternative_cemonc_availability'] = True
-
-    # Set availability
-    lparams['bemonc_availability'] = 1.0
-    lparams['cemonc_availability'] = 1.0
-
-    sim.make_initial_population(n=100)
-    sim.simulate(end_date=Date(2010, 1, 2))
-
-    params = sim.modules['Labour'].current_parameters
+    sim = make_sim(seed, lab=dict(analysis_year=2010, alternative_bemonc_availability=True,
+                                  alternative_cemonc_availability=True, bemonc_availability=1.0,
+                                  cemonc_availability=1.0))
+    la = sim.labour
+    params = la.current_parameters
     assert params['la_analysis_in_progress']
 
-    df = sim.population.props
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-    women_repro = df.loc[df.is_alive & (df.sex == 'F') & (df.age_years > 14) & (df.age_years < 50)]
-    mother_id = women_repro.index[0]
-
-    # Set key pregnancy variables so SBA will run
-    df.at[mother_id, 'is_pregnant'] = True
-    df.at[mother_id, 'la_currently_in_labour'] = True
-    df.at[mother_id, 'date_of_last_pregnancy'] = start_date - pd.DateOffset(weeks=33)
-    df.at[mother_id, 'ps_gestational_age_in_weeks'] = 35
-
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], mother_id)
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['Labour'], mother_id)
-
-    # Add some complications so that treatment should be delivered
-    df.at[mother_id, 'ps_premature_rupture_of_membranes'] = True
-    df.at[mother_id, 'ps_htn_disorders'] = 'severe_pre_eclamp'
-    df.at[mother_id, 'la_obstructed_labour'] = True
-
-    df.at[mother_id, 'la_sepsis'] = True
-
-    mni[mother_id]['cpd'] = False
-    mni[mother_id]['new_onset_spe'] = True
-    mni[mother_id]['labour_state'] = 'late_preterm_labour'
-
-    params['prob_progression_severe_pre_eclamp'] = 0.0
+    mni = sim.pregnancysupervisor.mni
+    one = set_up_woman_in_labour_with_complications(sim)
+    mother_id = one[0]
 
     # Override the availability of the consumables within the health system. set to 0.
-    module = sim.modules['Labour']
-    abx_prom = module.item_codes_lab_consumables['abx_for_prom']
-    steroids = module.item_codes_lab_consumables['antenatal_steroids']
-    cbp = module.item_codes_lab_consumables['delivery_core']
-    ol = module.item_codes_lab_consumables['vacuum']
-    mag_sulf = module.item_codes_lab_consumables['magnesium_sulfate']
-    htns = module.item_codes_lab_consumables['iv_antihypertensives']
-    seps = module.item_codes_lab_consumables['maternal_sepsis_core']
-    resus = module.item_codes_lab_consumables['resuscitation']
+    names = ['abx_for_prom', 'antenatal_steroids', 'delivery_core', 'vacuum', 'magnesium_sulfate', 'iv_antihypertensives',
+             'maternal_sepsis_core', 'resuscitation']
+    for cons in names:
+        set_cons(sim, la.items[cons], 0.0)
 
-    for cons in abx_prom, steroids, cbp, ol, mag_sulf, htns, seps, resus:
-        for item in cons:
-            sim.modules['HealthSystem'].override_availability_of_consumables(
-                {item: 0.0})
-
-    # refresh the consumables
-    sim.modules['HealthSystem'].consumables._refresh_availability_of_consumables(date=sim.date)
-
-    # create dummy HSI to test that consumables truly are unavailable when using standard method
-    hsi_event = get_dummy_hsi(sim, mother_id, id=3, fl=2)
-    for cons in abx_prom, steroids, cbp, ol, mag_sulf, htns, seps, resus:
-        available = hsi_event.get_consumables(item_codes=cons)
-        assert not available
+    hsi_event = get_dummy_hsi(sim, fl='2')
+    for cons in names:
+        assert not hsi_event.get_consumables(one, item_codes=la.items[cons])[0]
 
     # Ensure AVD can occur
     params['prob_successful_assisted_vaginal_delivery'] = 1.0
 
-    # Next define the actual HSI of interest
-    sba = labour.HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour(
-        module=sim.modules['Labour'], person_id=mother_id, facility_level_of_this_hsi=2)
-    sba.facility_info = FacilityInfo(id=3,
-                                     name='Facility_Level_2_Balaka',
-                                     level='2',
-                                     region='Southern')
-
-    sba.apply(person_id=mother_id, squeeze_factor=0.0)
+    apply(la.sba_hsi, one, '2')
 
     # Check that the interventions are delivered as expected
-    assert mni[mother_id]['abx_for_prom_given']
-    assert mni[mother_id]['corticosteroids_given']
-    assert df.at[mother_id, 'la_severe_pre_eclampsia_treatment']
-    assert df.at[mother_id, 'la_maternal_hypertension_treatment']
-    assert mni[mother_id]['mode_of_delivery'] == 'instrumental'
-    assert df.at[mother_id, 'la_sepsis_treatment']
-    assert mni[mother_id]['clean_birth_practices']
-    assert mni[mother_id]['neo_will_receive_resus_if_needed']
+    assert mni.abx_for_prom_given[mother_id]
+    assert mni.corticosteroids_given[mother_id]
+    assert la.la_severe_pre_eclampsia_treatment[mother_id]
+    assert la.la_maternal_hypertension_treatment[mother_id]
+    assert mni.mode_of_delivery[mother_id] == 'instrumental'
+    assert la.la_sepsis_treatment[mother_id]
+    assert mni.clean_birth_practices[mother_id]
+    assert mni.neo_will_receive_resus_if_needed[mother_id]
 
     # Now repeat to test the CEmONC event
     params['success_rate_uterine_repair'] = 1.0
+    la.la_uterine_rupture[one] = True
+    mni.referred_for_surgery[one] = True
+    mni.referred_for_blood[one] = True
+    mni.referred_for_cs[one] = True
+    mni.cs_indication[one] = 'ur'
 
-    df.at[mother_id, 'la_uterine_rupture'] = True
-    mni[mother_id]['referred_for_surgery'] = True
-    mni[mother_id]['referred_for_blood'] = True
-    mni[mother_id]['referred_for_cs'] = True
-    mni[mother_id]['cs_indication'] = 'ur'
+    for cons in ['caesarean_delivery_core', 'blood_transfusion']:
+        set_cons(sim, la.items[cons], 0.0)
+        assert not hsi_event.get_consumables(one, item_codes=la.items[cons])[0]
 
-    cs = module.item_codes_lab_consumables['caesarean_delivery_core']
-    blood = module.item_codes_lab_consumables['blood_transfusion']
+    apply(la.cemonc['intrapartum'], one, '2')
 
-    for cons in cs, blood:
-        for item in cons:
-            sim.modules['HealthSystem'].override_availability_of_consumables(
-                {item: 0.0})
-
-    # refresh the consumables
-    sim.modules['HealthSystem'].consumables._refresh_availability_of_consumables(date=sim.date)
-
-    for cons in cs, blood:
-        available = hsi_event.get_consumables(item_codes=cons)
-        assert not available
-
-    cemonc = labour.HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare(
-        module=sim.modules['Labour'], person_id=mother_id, timing='intrapartum', facility_level_of_this_hsi='1b')
-    cemonc.facility_info = FacilityInfo(id=3,
-                                        name='Facility_Level_2_Balaka',
-                                        level='2',
-                                        region='Southern')
-
-    cemonc.apply(person_id=mother_id, squeeze_factor=0.0)
-
-    assert mni[mother_id]['mode_of_delivery'] == 'caesarean_section'
-    assert df.at[mother_id, 'la_uterine_rupture_treatment']
-    assert mni[mother_id]['received_blood_transfusion']
+    assert mni.mode_of_delivery[mother_id] == 'caesarean_section'
+    assert la.la_uterine_rupture_treatment[mother_id]
+    assert mni.received_blood_transfusion[mother_id]
 
 
 def test_analysis_events_force_availability_of_consumables_for_pnc_analysis(seed):
     """Test that when analysis is being conducted during a simulation that consumable availability is determined
     via some pre-defined analysis parameter and not via the health system within the PNC HSIs"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    sim.register(*fullmodel())
+    sim = make_sim(seed, lab=dict(analysis_year=2010, alternative_pnc_coverage=True, alternative_pnc_quality=True,
+                                  pnc_availability_probability=1.0))
+    la = sim.labour
+    assert la.current_parameters['la_analysis_in_progress']
+    mni = sim.pregnancysupervisor.mni
 
-    # Set the analysis event to run at simulation start
-    lparams = sim.modules['Labour'].parameters
-    lparams['analysis_year'] = 2010
-    lparams['alternative_pnc_coverage'] = True
-    lparams['alternative_pnc_quality'] = True
+    one = get_mother(sim)
+    mother_id = one[0]
+    la.la_is_postpartum[one] = True
+    la.la_date_most_recent_delivery[one] = sim.ti
+    mni.will_receive_pnc[one] = 'early'
 
-    # Set availability
-    lparams['pnc_availability_probability'] = 1.0
-
-    sim.make_initial_population(n=100)
-    sim.simulate(end_date=Date(2010, 1, 2))
-
-    params = sim.modules['Labour'].current_parameters
-    assert params['la_analysis_in_progress']
-
-    df = sim.population.props
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-    women_repro = df.loc[df.is_alive & (df.sex == 'F') & (df.age_years > 14) & (df.age_years < 50)]
-    mother_id = women_repro.index[0]
-
-    # Set key pregnancy variables so SBA will run
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], mother_id)
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['Labour'], mother_id)
-    df.at[mother_id, 'la_is_postpartum'] = True
-    df.at[mother_id, 'la_date_most_recent_delivery'] = sim.date
-    mni[mother_id]['will_receive_pnc'] = 'early'
-
-    # This MNI variable blocks death being calculated which resets treatment variables - therfore setting as true
-    # allows for test on treatment variables after the event runs
-    mni[mother_id]['referred_for_surgery'] = True
+    # This blocks death being calculated, which resets treatment variables
+    mni.referred_for_surgery[one] = True
 
     # set some complications
-    df.at[mother_id, 'la_sepsis_pp'] = True
+    la.la_sepsis_pp[one] = True
 
-    module = sim.modules['Labour']
-    sep_cons = module.item_codes_lab_consumables['maternal_sepsis_core']
+    set_cons(sim, la.items['maternal_sepsis_core'], 0.0)
+    hsi_event = get_dummy_hsi(sim, fl='2')
+    assert not hsi_event.get_consumables(one, item_codes=la.items['maternal_sepsis_core'])[0]
 
-    for item in sep_cons:
-        sim.modules['HealthSystem'].override_availability_of_consumables({item: 0.0})
+    apply(la.pnc_hsi, one, '2')
 
-    # refresh the consumables
-    sim.modules['HealthSystem'].consumables._refresh_availability_of_consumables(date=sim.date)
-
-    hsi_event = get_dummy_hsi(sim, mother_id, id=3, fl=2)
-    for cons in sep_cons:
-        available = hsi_event.get_consumables(item_codes=cons)
-        assert not available
-
-    # Next define the actual HSI of interest
-    pnc = labour.HSI_Labour_ReceivesPostnatalCheck(
-            module=sim.modules['Labour'], person_id=mother_id)
-    pnc.facility_info = FacilityInfo(id=3,
-                                     name='Facility_Level_2_Balaka',
-                                     level='2',
-                                     region='Southern')
-
-    pnc.apply(person_id=mother_id, squeeze_factor=0.0)
-
-    assert df.at[mother_id, 'la_sepsis_treatment']
+    assert la.la_sepsis_treatment[mother_id]
 
 
 def test_analysis_events_force_availability_of_consumables_for_newborn_hsi(seed):
     """Test that when analysis is being conducted during a simulation that consumable availability is determined
-    via some pre-defined analysis parameter and not via the health system within the newborn HSIs"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    sim.register(*fullmodel())
-    sim.make_initial_population(n=100)
+    via some pre-defined analysis parameter and not via the health system within the newborn HSIs. (TLO's test set
+    'analysis_date', which isn't a parameter, so the analysis didn't run there: here 'analysis_year' is set.)"""
+    sim = make_sim(seed, lab=dict(analysis_year=2010, alternative_bemonc_availability=True, alternative_pnc_coverage=True,
+                                  alternative_pnc_quality=True, pnc_availability_probability=1.0,
+                                  bemonc_availability=1.0))
+    co, ps, nb = sim.contraception, sim.pregnancysupervisor, sim.newbornoutcomes
+    mni = ps.mni
 
-    # Set the analysis event to run at simulation start
-    lparams = sim.modules['Labour'].parameters
-    lparams['analysis_date'] = Date(2010, 1, 1)
-    lparams['alternative_bemonc_availability'] = True
-    lparams['alternative_pnc_coverage'] = True
-    lparams['alternative_pnc_quality'] = True
+    one = get_mother(sim)
+    co.date_of_last_pregnancy[one] = sim.ti
+    ps.ps_gestational_age_in_weeks[one] = 38
+    co.is_pregnant[one] = True
+    co.co_contraception[one] = 'not_using'
 
-    # Set availability
-    lparams['pnc_availability_probability'] = 1.0
-    lparams['bemonc_availability'] = 1.0
-
-    sim.simulate(end_date=Date(2010, 1, 2))
-
-    df = sim.population.props
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-    mother_id = df.loc[df.is_alive & (df.sex == "F") & (df.age_years > 14) & (df.age_years < 50)].index[0]
-    df.at[mother_id, 'date_of_last_pregnancy'] = sim.date
-    df.at[mother_id, 'ps_gestational_age_in_weeks'] = 38
-    df.at[mother_id, 'is_pregnant'] = True
-    df.at[mother_id, 'co_contraception'] = "not_using"
-
-    # Populate the minimum set of keys within the mni dict so the on_birth function will run
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], mother_id)
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['Labour'], mother_id)
-
-    # Set the variable that the mother has delivered at home
-    mni[mother_id]['delivery_setting'] = 'hospital'
-    child_id = sim.do_birth(mother_id)
-    sim.modules['NewbornOutcomes'].on_birth(mother_id, child_id)
+    # The mother has delivered in hospital
+    mni.delivery_setting[one] = 'hospital'
+    child = sim.do_births(one)
+    child_id = child[0]
 
     # set comps
-    df.at[child_id, 'nb_encephalopathy'] = 'severe_enceph'
+    nb.nb_encephalopathy[child] = 'severe_enceph'
+    sim.postnatalsupervisor.pn_sepsis_early_neonatal[child] = True
 
-    # refresh the consumables
-    sim.modules['HealthSystem'].consumables._refresh_availability_of_consumables(date=sim.date)
-    hsi_event = get_dummy_hsi(sim, mother_id, id=3, fl=2)
+    sepsis_care = nb.items['sepsis_supportive_care_core']
+    set_cons(sim, sepsis_care, 0.0)
+    hsi_event = get_dummy_hsi(sim, fl='2')
+    assert not hsi_event.get_consumables(child, item_codes=sepsis_care)[0]
 
-    # set postnatal comps
-    df.at[child_id, 'pn_sepsis_early_neonatal'] = True
+    apply(nb.pnc_hsi, child, '2')
 
-    sepsis_care = sim.modules['NewbornOutcomes'].item_codes_nb_consumables['sepsis_supportive_care_core']
-    for item in sepsis_care:
-        sim.modules['HealthSystem'].override_availability_of_consumables({item: 0.0})
-
-    sim.modules['HealthSystem'].consumables._refresh_availability_of_consumables(date=sim.date)
-
-    available = hsi_event.get_consumables(item_codes=sepsis_care)
-    assert not available
-
-    # Next define the actual HSI of interest
-    nb_pnc = newborn_outcomes.HSI_NewbornOutcomes_ReceivesPostnatalCheck(
-        module=sim.modules['NewbornOutcomes'], person_id=child_id)
-    nb_pnc.facility_info = FacilityInfo(id=3,
-                                        name='Facility_Level_2_Balaka',
-                                        level='2',
-                                        region='Southern')
-
-    nb_pnc.apply(person_id=mother_id, squeeze_factor=0.0)
-
-    assert df.at[child_id, 'nb_supp_care_neonatal_sepsis']
+    assert nb.nb_supp_care_neonatal_sepsis[child_id]
 
 
 def test_analysis_events_circumnavigates_sf_and_competency_parameters(seed):
     """Test that the analysis event correctly overrides the parameters which controle whether the B/CEmONC signal
     functions can run"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    sim.register(*fullmodel())
-
-    # Set the analysis event to run at simulation start
-    lparams = sim.modules['Labour'].parameters
-    lparams['analysis_year'] = 2010
-    lparams['alternative_bemonc_availability'] = True
-    lparams['alternative_cemonc_availability'] = True
-
-    # Set availability
-    lparams['bemonc_availability'] = 1.0
-    lparams['cemonc_availability'] = 1.0
-
-    sim.make_initial_population(n=100)
-    sim.simulate(end_date=Date(2010, 1, 2))
-
-    params = sim.modules['Labour'].current_parameters
+    sim = make_sim(seed, lab=dict(analysis_year=2010, alternative_bemonc_availability=True,
+                                  alternative_cemonc_availability=True, bemonc_availability=1.0,
+                                  cemonc_availability=1.0))
+    la = sim.labour
+    params = la.current_parameters
     assert params['la_analysis_in_progress']
+    mni = sim.pregnancysupervisor.mni
 
-    df = sim.population.props
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-    women_repro = df.loc[df.is_alive & (df.sex == 'F') & (df.age_years > 14) & (df.age_years < 50)]
-    mother_id = women_repro.index[0]
-
-    # Set key pregnancy variables so SBA will run
-    df.at[mother_id, 'is_pregnant'] = True
-    df.at[mother_id, 'la_currently_in_labour'] = True
-    df.at[mother_id, 'date_of_last_pregnancy'] = start_date - pd.DateOffset(weeks=33)
-    df.at[mother_id, 'ps_gestational_age_in_weeks'] = 35
-
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], mother_id)
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['Labour'], mother_id)
-
-    # Add some complications so that treatment should be delivered
-    df.at[mother_id, 'ps_premature_rupture_of_membranes'] = True
-    df.at[mother_id, 'ps_htn_disorders'] = 'severe_pre_eclamp'
-    df.at[mother_id, 'la_obstructed_labour'] = True
-    df.at[mother_id, 'la_sepsis'] = True
-
-    mni[mother_id]['cpd'] = False
-    mni[mother_id]['new_onset_spe'] = True
-    mni[mother_id]['labour_state'] = 'late_preterm_labour'
-
-    params['prob_progression_severe_pre_eclamp'] = 0.0
+    one = set_up_woman_in_labour_with_complications(sim)
+    mother_id = one[0]
 
     # Override sf parameters which would block intervention delivery if analysis wasnt being conducted
     params['prob_hcw_avail_iv_abx'] = 0.0
@@ -737,19 +438,8 @@ def test_analysis_events_circumnavigates_sf_and_competency_parameters(seed):
     # Ensure AVD can occur
     params['prob_successful_assisted_vaginal_delivery'] = 1.0
 
-    # Next define the actual HSI of interest
-    from tlo.methods.hsi_event import FacilityInfo
+    apply(la.sba_hsi, one, '2')
 
-    # run the event and check the interventions were delivered as expected
-    sba = labour.HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour(
-        module=sim.modules['Labour'], person_id=mother_id, facility_level_of_this_hsi=2)
-    sba.facility_info = FacilityInfo(id=3,
-                                     name='Facility_Level_2_Balaka',
-                                     level='2',
-                                     region='Southern')
-
-    sba.apply(person_id=mother_id, squeeze_factor=0.0)
-
-    assert df.at[mother_id, 'la_severe_pre_eclampsia_treatment']
-    assert mni[mother_id]['mode_of_delivery'] == 'instrumental'
-    assert df.at[mother_id, 'la_sepsis_treatment']
+    assert la.la_severe_pre_eclampsia_treatment[mother_id]
+    assert mni.mode_of_delivery[mother_id] == 'instrumental'
+    assert la.la_sepsis_treatment[mother_id]

@@ -1,860 +1,328 @@
 """
-The core demography module and its associated events.
-* Sets initial population size
-* Determines the 'is_alive', age-related, and residential location properties.
-* Runs the OtherDeathPoll which represents the deaths due to causes other than those represented by disease modules.
+Demography: the initial population by district, age and sex, ageing, deaths from causes no module represents, and
+the record of every death (as TLO's `tlo.methods.demography`).
 """
-
-import math
-from collections import defaultdict
-from pathlib import Path
-from types import MappingProxyType
-from typing import Optional, Union
-
 import numpy as np
 import pandas as pd
+import sciris as sc
+import starsim as ss
+from tlo import logging
 
-from tlo import (
-    DAYS_IN_MONTH,
-    DAYS_IN_YEAR,
-    Date,
-    DateOffset,
-    Module,
-    Parameter,
-    Property,
-    Types,
-    logging,
-)
-from tlo.events import Event, IndividualScopeEventMixin, PopulationScopeEventMixin, RegularEvent
-from tlo.logging.helpers import get_dataframe_row_as_dict_for_logging
-from tlo.methods.causes import (
-    Cause,
-    collect_causes_from_disease_modules,
-    create_mappers_from_causes_to_label,
-    get_gbd_causes_not_represented_in_disease_modules,
-)
-from tlo.util import DEFAULT_MOTHER_ID, create_age_range_lookup, get_person_id_to_inherit_from
+from tlo.core import AGE_RANGES, DAYS_IN_MONTH, DAYS_IN_YEAR, Cause, DateArr, Module, cause_mappers, read_pars, resources
+from tlo.lm import props_of
 
-# Standard logger
-logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
+__all__ = ['Demography', 'AgeUpdate']
 
-# Detailed logger
-logger_detail = logging.getLogger(f"{__name__}.detail")
-logger_detail.setLevel(logging.INFO)
-
-# Population scale factor logger
+logger = logging.getLogger('tlo.methods.demography')
 logger_scale_factor = logging.getLogger('tlo.methods.population')
-logger_scale_factor.setLevel(logging.INFO)
+logger_detail = logging.getLogger('tlo.methods.demography.detail')
 
-# Limits for setting up age range categories
-MIN_AGE_FOR_RANGE = 0
-MAX_AGE_FOR_RANGE = 100
-AGE_RANGE_SIZE = 5
 MAX_AGE = 120
 
 
-# Fnc to swap the contents of row1 and row2 in dataframe df, leaving all other rows unaffected.
-def swap_rows(df, row1, row2):
-    df.iloc[row1], df.iloc[row2] = df.iloc[row2].copy(), df.iloc[row1].copy()
-    return df
-
-
-def age_at_date(
-    date: Union[Date, pd.DatetimeIndex, pd.Series],
-    date_of_birth: Union[Date, pd.DatetimeIndex, pd.Series]
-) -> float:
-    """Compute exact age in years given a date of birth `dob` and date `date`."""
-    # Assume a fixed number of days in all years, ignoring variations due to leap years
-    return (date - date_of_birth) / pd.Timedelta(days=DAYS_IN_YEAR)
+class AgeUpdate(Module):
+    """
+    TLO's daily `AgeUpdateEvent`. In TLO it runs after the day's regular events (whose places in the queue are older)
+    and before care seeking and the health system, so `Simulation` puts it there.
+    """
+    PINNED = 1
+    def step(self):
+        if self.day > 0:
+            self.sim.demography.update_ages()
 
 
 class Demography(Module):
     """
-    The core demography module.
+    The population: who is where, how old, and who dies of what
+
+    Args:
+        equal_allocation_by_district (bool): give every district the same number of people (as in TLO)
     """
-
-    def __init__(self, name=None, equal_allocation_by_district: bool = False):
-        super().__init__(name)
-        self.equal_allocation_by_district = equal_allocation_by_district
-        self.initial_model_to_data_popsize_ratio = None  # will store scaling factor
-        self.popsize_by_year = dict()  # will store total population size each year
-        self.causes_of_death = dict()  # will store all the causes of death that are possible in the simulation
-        self.gbd_causes_of_death = set()  # will store all the causes of death defined in the GBD data
-        self.gbd_causes_of_death_not_represented_in_disease_modules = set()
-        #  will store causes of death in GBD not represented in the simulation
-        self.other_death_poll = None  # will hold pointer to the OtherDeathPoll object
-        self.districts = None  # will store all the districts in a list
-
     OPTIONAL_INIT_DEPENDENCIES = {'ImprovedHealthSystemAndCareSeekingScenarioSwitcher'}
-    # <-- this forces that module to be the first registered module, if it's registered.
+    def __init__(self, name='demography', equal_allocation_by_district=False, path=resources, **kwargs):
+        super().__init__(name=name)
+        self.equal_allocation_by_district = equal_allocation_by_district
+        d = path / 'demography'
+        self.define_pars(**read_pars(d / 'ResourceFile_Demography_parameters.csv'))
+        self.update_pars(**kwargs)
+        self.pop_2010 = pd.read_csv(d / 'ResourceFile_Population_2010.csv')
+        self.frac_births_male = pd.read_csv(d / 'ResourceFile_Pop_Frac_Births_Male.csv').set_index('Year')['frac_births_male']
+        self.mortality = pd.read_csv(d / 'ResourceFile_Pop_DeathRates_Expanded_WPP.csv')
+        self.gbd_deaths = pd.read_csv(path / 'gbd' / 'ResourceFile_CausesOfDeath_GBD2019.csv').set_index(['Sex', 'Age_Grp'])
 
-    AGE_RANGE_CATEGORIES, AGE_RANGE_LOOKUP = create_age_range_lookup(
-        min_age=MIN_AGE_FOR_RANGE,
-        max_age=MAX_AGE_FOR_RANGE,
-        range_size=AGE_RANGE_SIZE)
-
-    # Convert AGE_RANGE_LOOKUP to read-only mapping to avoid accidental updates
-    AGE_RANGE_LOOKUP = MappingProxyType(dict(AGE_RANGE_LOOKUP))
-
-    # We should have 21 age range categories
-    assert len(AGE_RANGE_CATEGORIES) == 21
-
-    # Here we declare parameters for this module. Each parameter has a name, data type,
-    # and longer description.
-    PARAMETERS = {
-        'max_age_initial': Parameter(Types.INT, 'The oldest age (in whole years) in the initial population'),
-        'pop_2010': Parameter(Types.DATA_FRAME, 'Population in 2010 for initialising population'),
-        'district_num_to_district_name': Parameter(Types.DICT, 'Mapping from district_num to district name'),
-        'district_num_to_region_name': Parameter(Types.DICT, 'Mapping from district_num to region name'),
-        'districts_in_region': Parameter(Types.DICT, 'Set of districts (by name) that are within a region (by name)'),
-        'all_cause_mortality_schedule': Parameter(Types.DATA_FRAME, 'All-cause age-specific mortality rates from WPP'),
-        'fraction_of_births_male': Parameter(Types.REAL, 'Birth Sex Ratio'),
-        'gbd_causes_of_death_data': Parameter(Types.DATA_FRAME,
-                                              'Proportion of deaths in each age/sex group attributable to each possible'
-                                              ' cause of death in the GBD dataset.'),
-    }
-
-    # Next we declare the properties of individuals that this module provides.
-    # Again each has a name, type and description. In addition, properties may be marked
-    # as optional if they can be undefined for a given individual.
-    PROPERTIES = {
-        'is_alive': Property(Types.BOOL, 'Whether this individual is alive'),
-        'date_of_birth': Property(Types.DATE, 'Date of birth of this individual'),
-        'date_of_death': Property(Types.DATE, 'Date of death of this individual'),
-        'sex': Property(Types.CATEGORICAL, 'Male or female', categories=['M', 'F']),
-        'mother_id': Property(Types.INT, 'Unique identifier of mother of this individual'),
-
-        # the categories of these properties are set in `pre_initialise_population`
-        'cause_of_death': Property(
-            Types.CATEGORICAL,
-            'The cause of death of this individual (the tlo_cause defined by the module)',
-            categories=['SET_AT_RUNTIME']
-        ),
-
-        'district_num_of_residence': Property(
-            Types.CATEGORICAL,
-            'The district number in which the person is resident',
-            categories=['SET_AT_RUNTIME']
-        ),
-
-        'district_of_residence': Property(
-            Types.CATEGORICAL,
-            'The district (name) of residence (mapped from district_num_of_residence).',
-            categories=['SET_AT_RUNTIME']
-        ),
-
-        'region_of_residence': Property(
-            Types.CATEGORICAL,
-            'The region of residence (mapped from district_num_of_residence).',
-            categories=['SET_AT_RUNTIME']
-        ),
-
-        # Age calculation is handled by demography module
-        'age_exact_years': Property(Types.REAL, 'The age of the individual in exact years'),
-        'age_years': Property(Types.INT, 'The age of the individual in years'),
-        'age_range': Property(Types.CATEGORICAL,
-                              'The age range category of the individual',
-                              categories=AGE_RANGE_CATEGORIES),
-        'age_days': Property(Types.INT, 'The age of the individual in whole days'),
-    }
-
-    def read_parameters(self, resourcefilepath: Optional[Path] = None):
-        """Load the parameters from `ResourceFile_Demography_parameters.csv` and data from other `ResourceFiles`."""
-
-        # General parameters
-        self.load_parameters_from_dataframe(pd.read_csv(
-            resourcefilepath / 'demography' / 'ResourceFile_Demography_parameters.csv')
+        districts = self.pop_2010[['District_Num', 'District', 'Region']].drop_duplicates().sort_values('District_Num')
+        self.districts = districts.District.tolist() # By district number
+        self.regions = self.pop_2010.Region.unique().tolist()
+        self.region_of_district = np.array([self.regions.index(r) for r in districts.Region])
+        self.define_states(
+            ss.FloatArr('date_of_birth', label='Date of birth, in days since the start of the sim'),
+            ss.FloatArr('date_of_death', label='Date of death, in days since the start of the sim'),
+            ss.Arr('cause_of_death', dtype=object, label="The TLO cause of death (set by do_death())"),
+            ss.CatArr('sex', ['M', 'F']),
+            ss.IntArr('mother_id', default=-10_000_000), # TLO's DEFAULT_MOTHER_ID, for the starting population
+            ss.CatArr('district_of_residence', self.districts), # Its code is also the district number
+            ss.CatArr('district_num_of_residence', list(range(len(self.districts)))),
+            ss.CatArr('region_of_residence', self.regions),
+            ss.IntArr('age_years', default=0),
+            ss.CatArr('age_range', AGE_RANGES, default=AGE_RANGES[0]),
+            ss.IntArr('age_days', default=0),
+            ss.FloatArr('ti_other_death', label='Day of a scheduled death from other causes'),
         )
+        self.rng_choose = ss.random(name='init_people')
+        self.rng_birthday = ss.randint(0, 365, name='birthday')
+        self.rng_death = ss.random(name='other_death')
+        self.rng_death_day = ss.randint(0, 30, name='other_death_day')
+        self.rng_sex = ss.random(name='newborn_sex')
+        self.deaths = [] # One dataframe of deaths per day with any, as TLO's 'death' log
+        self.population = [] # The yearly counts, as TLO's 'population' log
+        return
 
-        # Initial population size:
-        self.parameters['pop_2010'] = pd.read_csv(
-            resourcefilepath / 'demography' / 'ResourceFile_Population_2010.csv'
-        )
 
-        # Lookup dicts to map from district_num_of_residence (in the df) and District name and Region name
-        self.districts = self.parameters['pop_2010']['District'].drop_duplicates().to_list()
-        self.parameters['district_num_to_district_name'] = \
-            self.parameters['pop_2010'][['District_Num', 'District']].drop_duplicates() \
-                .set_index('District_Num')['District'] \
-                .to_dict()
-
-        self.parameters['district_num_to_region_name'] = \
-            self.parameters['pop_2010'][['District_Num', 'Region']].drop_duplicates() \
-                .set_index('District_Num')['Region'] \
-                .to_dict()
-
-        districts_in_region = defaultdict(set)
-        for _district in self.parameters['pop_2010'][['District', 'Region']].drop_duplicates().itertuples():
-            districts_in_region[_district.Region].add(_district.District)
-        self.parameters['districts_in_region'] = districts_in_region
-
-        # Fraction of babies that are male
-        self.parameters['fraction_of_births_male'] = pd.read_csv(
-            resourcefilepath / 'demography' / 'ResourceFile_Pop_Frac_Births_Male.csv'
-        ).set_index('Year')['frac_births_male']
-
-        # All-Cause Mortality schedule:
-        self.parameters['all_cause_mortality_schedule'] = pd.read_csv(
-            resourcefilepath / 'demography' / 'ResourceFile_Pop_DeathRates_Expanded_WPP.csv'
-        )
-
-        # GBD Dataset for Causes of Death
-        self.parameters['gbd_causes_of_death_data'] = pd.read_csv(
-            resourcefilepath / 'gbd' / 'ResourceFile_CausesOfDeath_GBD2019.csv'
-        ).set_index(['Sex', 'Age_Grp'])
-
-    def pre_initialise_population(self):
-        """
-        1) Store all the cause of death represented in the imported GBD data
-        2) Process the declarations of causes of death made by the disease modules
-        3) Define categorical properties for 'cause_of_death', 'region_of_residence' and 'district_of_residence'
-        """
-
-        # 1) Store all the cause of death represented in the imported GBD data
-        self.gbd_causes_of_death = set(self.parameters['gbd_causes_of_death_data'].columns)
-
-        # 2) Process the declarations of causes of death made by the disease modules
+    def init_post(self):
+        super().init_post()
         self.process_causes_of_death()
-
-        # 3) Define categorical properties for 'cause_of_death', 'region_of_residence' and 'district_of_residence'
-        # Nb. This couldn't be done before categories for each of these has been determined following read-in of data
-        # and initialising of other modules.
-        self.PROPERTIES['cause_of_death'] = Property(
-            Types.CATEGORICAL,
-            'The cause of death of this individual (the tlo_cause defined by the module)',
-            categories=list(self.causes_of_death.keys())
-        )
-        self.PROPERTIES['district_num_of_residence'] = Property(
-            Types.CATEGORICAL,
-            'The district (name) of residence (mapped from district_num_of_residence).',
-            categories=sorted(self.parameters['district_num_to_region_name']),
-        )
-        self.PROPERTIES['district_of_residence'] = Property(
-            Types.CATEGORICAL,
-            'The district (name) of residence (mapped from district_num_of_residence).',
-            categories=self.parameters['pop_2010']['District'].unique().tolist()
-        )
-        self.PROPERTIES['region_of_residence'] = Property(
-            Types.CATEGORICAL,
-            'The region of residence (mapped from district_num_of_residence).',
-            categories=self.parameters['pop_2010']['Region'].unique().tolist()
-        )
-
-    def initialise_population(self, population):
-        """Set properties for this module and compute the initial population scaling factor"""
-        df = population.props
-
-        init_pop = self.parameters['pop_2010']
-        init_pop['prob'] = init_pop['Count'] / init_pop['Count'].sum()
-
-        init_pop = self._edit_init_pop_to_prevent_persons_greater_than_max_age(
-            init_pop,
-            max_age=self.parameters['max_age_initial']
-        )
-        if self.equal_allocation_by_district:
-            init_pop = self._edit_init_pop_so_that_equal_number_in_each_district(init_pop)
-
-        # randomly pick from the init_pop sheet, to allocate characteristic to each person in the df
-        demog_char_to_assign = init_pop.iloc[self.rng.choice(init_pop.index.values,
-                                                             size=len(df),
-                                                             replace=True,
-                                                             p=init_pop.prob)][
-            ['District', 'District_Num', 'Region', 'Sex', 'Age']] \
-            .reset_index(drop=True)
-
-        # make a date of birth that is consistent with the allocated age of each person
-        demog_char_to_assign['days_since_last_birthday'] = self.rng.randint(0, 365, len(demog_char_to_assign))
-
-        demog_char_to_assign['date_of_birth'] = [
-            self.sim.date - DateOffset(years=int(demog_char_to_assign['Age'][i]),
-                                       days=int(demog_char_to_assign['days_since_last_birthday'][i]))
-            for i in demog_char_to_assign.index]
-
-        # Assign the characteristics
-        df.is_alive.values[:] = True
-        df.loc[df.is_alive, 'date_of_birth'] = demog_char_to_assign['date_of_birth']
-        df.loc[df.is_alive, 'date_of_death'] = pd.NaT
-        df.loc[df.is_alive, 'cause_of_death'] = np.nan
-        df.loc[df.is_alive, 'sex'] = demog_char_to_assign['Sex']
-        df.loc[df.is_alive, 'mother_id'] = DEFAULT_MOTHER_ID  # Motherless, and their characterists are not inherited
-        df.loc[df.is_alive, 'district_num_of_residence'] = demog_char_to_assign['District_Num'].values[:]
-        df.loc[df.is_alive, 'district_of_residence'] = demog_char_to_assign['District'].values[:]
-        df.loc[df.is_alive, 'region_of_residence'] = demog_char_to_assign['Region'].values[:]
-
-        df.loc[df.is_alive, 'age_exact_years'] = age_at_date(self.sim.date, demog_char_to_assign['date_of_birth'])
-        df.loc[df.is_alive, 'age_years'] = df.loc[df.is_alive, 'age_exact_years'].astype('int64')
-        df.loc[df.is_alive, 'age_range'] = df.loc[df.is_alive, 'age_years'].map(self.AGE_RANGE_LOOKUP)
-        df.loc[df.is_alive, 'age_days'] = (
-            self.sim.date - demog_char_to_assign['date_of_birth']
-        ).dt.days
-
-        # Ensure first individual in df is a man, to safely exclude person_id=0 from selection of direct birth mothers.
-        # If no men are found in df, issue a warning and proceed with female individual at person_id = 0.
-        if df.loc[0].sex == 'F':
-            diff_id = (df.sex.values != 'F').argmax()
-            if diff_id != 0:
-                swap_rows(df, 0, diff_id)
-            else:
-                logger.warning(key="warning",
-                               data="No men found. Direct birth mothers search will exclude woman at person_id=0.")
-
-        # Compute the initial scaling factor
-        self.initial_model_to_data_popsize_ratio = \
-            self.compute_initial_model_to_data_popsize_ratio(population.initial_size)
-
-        # Compute the initial population scaling factor by district
-        # compute the scaling factors by district
-        # get the actual numbers in each district in 2010
-        district_pop = self.parameters['pop_2010'].groupby('District')['Count'].sum()
-        # get the numbers in new population dataframe by district
-        model_pop = df.district_of_residence[df.is_alive].value_counts()
-
-        self.initial_model_to_data_popsize_ratio_district = \
-            self.compute_initial_model_to_data_popsize_ratio_by_district(district_pop, model_pop)
-
-    def initialise_simulation(self, sim):
-        """
-        * Schedule the AgeUpdateEvent, the OtherDeathPoll and the DemographyLoggingEvent
-        * Output to the log the initial population scaling factor.
-        """
-        # Update age information every day (first time after one day)
-        sim.schedule_event(AgeUpdateEvent(self, self.AGE_RANGE_LOOKUP), sim.date + DateOffset(days=1))
-
-        # Launch the repeating event that will store statistics about the population structure
-        sim.schedule_event(DemographyLoggingEvent(self), sim.date)
-
-        # Create (and store pointer to) the OtherDeathPoll and schedule first occurrence immediately
-        self.other_death_poll = OtherDeathPoll(self)
-        sim.schedule_event(self.other_death_poll, sim.date)
-
-        # Log the initial population scaling-factor (to the logger of this module and that of `tlo.methods.population`)
+        self.init_population()
+        self.mort_risk = self.other_death_risk()
+        self.regular(self.log_population, years=1) # As TLO's initialise_simulation() (its daily age update is AgeUpdate)
+        self.regular(self.other_deaths_poll, months=1)
+        tlo_mapper, gbd_mapper = cause_mappers(self.causes_of_death)
+        logger.info(key='mapper_from_tlo_cause_to_common_label', data=tlo_mapper)
+        logger.info(key='mapper_from_gbd_cause_to_common_label', data=gbd_mapper)
+        logger.info(key='other_deaths', data=self.other_share.reset_index().to_dict(), description='proportion of all deaths that are represented as OtherDeaths')
         for _logger in (logger, logger_scale_factor):
-            _logger.warning(
-                key='scaling_factor',
-                data={'scaling_factor': 1.0 / self.initial_model_to_data_popsize_ratio},
-                description='The data-to-model scaling factor (based on the initial population size, used to '
-                            'multiply-up results so that they correspond to the real population size.'
-            )
-            _logger.warning(
-                key='scaling_factor_district',
-                data={
-                    'scaling_factor_district': (1.0 / self.initial_model_to_data_popsize_ratio_district).to_dict()},
-                description='The data-to-model district_level scaling factor (based on the initial population size,'
-                            'used to multiply-up results so that they correspond to the real population size.'
-            )
-
-        # Check that the simulation does not run too long
-        if self.sim.end_date.year >= 2100:
-            raise Exception('Year is after 2100: Demographic data do not extend that far.')
-
-    def on_birth(self, mother_id, child_id):
-        """Initialise our properties for a newborn individual.
-        This is called by the simulation whenever a new person is born.
-        :param mother_id: the mother for this child
-        :param child_id: the new child
-        """
-        df = self.sim.population.props
-        rng = self.rng
-
-        fraction_of_births_male = self.parameters['fraction_of_births_male'][self.sim.date.year]
-
-        # Determine characteristics that are inherited from mother (and if no mother,
-        # from a randomly selected person)
-        _id_inherit_from = get_person_id_to_inherit_from(child_id, mother_id, df, rng)
-        _district_num_of_residence = df.at[_id_inherit_from, 'district_num_of_residence']
-        _district_of_residence = df.at[_id_inherit_from, 'district_of_residence']
-        _region_of_residence = df.at[_id_inherit_from, 'region_of_residence']
-
-        child = {
-            'is_alive': True,
-            'date_of_birth': self.sim.date,
-            'date_of_death': pd.NaT,
-            'cause_of_death': np.nan,
-            'sex': 'M' if rng.random_sample() < fraction_of_births_male else 'F',
-            'mother_id': mother_id,
-            'district_num_of_residence': _district_num_of_residence,
-            'district_of_residence': _district_of_residence,
-            'region_of_residence': _region_of_residence,
-            'age_exact_years': 0.0,
-            'age_years': 0,
-            'age_range': self.AGE_RANGE_LOOKUP[0]
-        }
-        df.loc[child_id, child.keys()] = child.values()
-
-        # Log the birth:
-        _mother_age_at_birth = df.at[abs(mother_id), 'age_years']  # Log age of mother whether true or direct birth
-        _mother_age_at_pregnancy = int(
-            age_at_date(
-                df.at[mother_id, 'date_of_last_pregnancy'],
-                df.at[mother_id, 'date_of_birth']
-            )
-        ) if mother_id >= 0 else -1  # No pregnancy for direct birth
-
-        logger.info(
-            key='on_birth',
-            data={'mother': mother_id,  # Keep track of whether true or direct birth by using mother_id
-                  'child': child_id,
-                  'mother_age': _mother_age_at_birth,
-                  'mother_age_at_pregnancy': _mother_age_at_pregnancy}
-        )
-
-    def _edit_init_pop_to_prevent_persons_greater_than_max_age(self, df, max_age: int):
-        """Return an edited version of the `pd.DataFrame` describing the probability of persons in the population being
-        created with certain characteristics to reflect the constraint the persons aged greater than `max_age_initial`
-        should not be created."""
-
-        if (max_age == 0) or (max_age > MAX_AGE):
-            raise ValueError("The value of parameter `max_age_initial` is not valid.")
-
-        _df = df.drop(df.index[df.Age > max_age])  # Remove characteristics with age greater than max_age
-        _df.prob = _df.prob / _df.prob.sum()  # Rescale `prob` so that it sums to 1.0
-        return _df.reset_index(drop=True)
-
-    @staticmethod
-    def _edit_init_pop_so_that_equal_number_in_each_district(df) -> pd.DataFrame:
-        """Return an edited version of the `pd.DataFrame` describing the probability of persons in the population being
-        created with certain characteristics to reflect the constraint of there being an equal number of persons
-        in each district."""
-
-        # Get breakdown of Sex/Age within each district
-        district_nums = df['District_Num'].unique()
-
-        # Target size of each district
-        target_size_for_district = df['Count'].sum() / len(district_nums)
-
-        # Make new version (a copy) of the dataframe
-        df_new = df.copy()
-
-        for district_num in district_nums:
-            mask_for_district = df['District_Num'] == district_num
-            # For each district, compute the age/sex breakdown, and use this with target_size to create updated `Count`
-            # values
-            df_new.loc[mask_for_district, 'Count'] = target_size_for_district * (
-                df.loc[mask_for_district, 'Count'] / df.loc[mask_for_district, 'Count'].sum()
-            )
-
-        # Recompute "prob" column (i.e. the probability of being in that category)
-        df_new["prob"] = df_new['Count'] / df_new['Count'].sum()
-
-        # Check that the resulting dataframe is of the same size/shape as the original; that Count and prob make
-        # sense; and that we have preserved the age/sex breakdown within each district
-        def all_elements_identical(x):
-            return np.allclose(x, x[0])
-
-        assert df['Count'].sum() == df_new['Count'].sum()
-        assert 1.0 == df['prob'].sum() == df_new['prob'].sum()
-        assert all_elements_identical(df_new.groupby('District_Num')['prob'].sum().values)
-
-        def get_age_sex_breakdown_in_district(dat, district_num):
-            return (
-                dat.loc[df['District_Num'] == district_num].groupby(['Age', 'Sex'])['prob'].sum()
-                / dat.loc[df['District_Num'] == district_num, 'prob'].sum()
-            )
-
-        for _d in district_nums:
-            pd.testing.assert_series_equal(
-                get_age_sex_breakdown_in_district(df, _d),
-                get_age_sex_breakdown_in_district(df_new, _d)
-            )
-
-        # Return the new dataframe
-        return df_new
+            _logger.warning(key='scaling_factor', data={'scaling_factor': self.scaling_factor},
+                            description='The data-to-model scaling factor (based on the initial population size, used to multiply-up results so that they correspond to the real population size.')
+            _logger.warning(key='scaling_factor_district', data={'scaling_factor_district': self.scaling_factor_district()},
+                            description='The data-to-model district_level scaling factor (based on the initial population size,used to multiply-up results so that they correspond to the real population size.')
+        return
 
     def process_causes_of_death(self):
+        """ The causes of death the modules declare, plus 'Other' for the GBD causes none of them represents """
+        gbd = set(self.gbd_deaths.columns)
+        self.causes_of_death = {}
+        for mod in self.sim.custom.values():
+            self.causes_of_death.update(getattr(mod, 'CAUSES_OF_DEATH', {}))
+        represented = set().union(*[c.gbd_causes for c in self.causes_of_death.values()])
+        self.other_gbd_causes = gbd - represented
+        self.causes_of_death['Other'] = Cause('Other', self.other_gbd_causes)
+        return
+
+    def init_population(self):
+        """ Draw each person's district, sex and age from the 2010 population, as TLO's `initialise_population()` """
+        ppl = self.sim.people
+        uids = ppl.auids
+        if self.pars.max_age_initial == 0 or self.pars.max_age_initial > MAX_AGE:
+            raise ValueError('The value of parameter `max_age_initial` is not valid.')
+        pop = self.pop_2010[self.pop_2010.Age <= self.pars.max_age_initial].reset_index(drop=True)
+        if self.equal_allocation_by_district:
+            pop = pop.assign(Count=pop.Count / pop.groupby('District_Num').Count.transform('sum') * pop.Count.sum() / pop.District_Num.nunique())
+        cum = np.cumsum(pop.Count.values / pop.Count.sum())
+        rows = np.minimum(np.searchsorted(cum, self.rng_choose.rvs(uids), side='right'), len(pop) - 1)
+        chosen = pop.iloc[rows]
+        start = self.sim.t.start.to_pandas()
+        age = chosen.Age.values
+        last_birthday = np.array([(start - pd.DateOffset(years=int(a)) - start).days for a in range(age.max() + 1)])[age]
+        dob = last_birthday - self.rng_birthday.rvs(uids)
+        self.date_of_birth[uids] = dob
+        self.sex[uids] = (chosen.Sex.values == 'F').astype(int)
+        ppl.female[uids] = chosen.Sex.values == 'F'
+        self.district_of_residence[uids] = chosen.District_Num.values
+        self.district_num_of_residence[uids] = chosen.District_Num.values
+        self.region_of_residence[uids] = self.region_of_district[chosen.District_Num.values]
+        self.update_ages(uids, today=0)
+        self.scaling_factor = pop.Count.sum() / len(uids) if not self.equal_allocation_by_district else self.pop_2010.Count.sum() / len(uids)
+        return
+
+    def scaling_factor_district(self):
+        """ The real population of each district over the model's, at the start """
+        model = pd.Series(self.district_of_residence.labels(self.sim.people.alive.uids)).value_counts()
+        real = self.pop_2010.groupby('District').Count.sum()
+        return (real / model.reindex(real.index)).to_dict()
+
+    def update_ages(self, uids=None, today=None):
+        """ Age, as TLO's `AgeUpdateEvent`: exact age from the date of birth, then whole years, ranges and days (for everyone, by default) """
+        today = self.day if today is None else today
+        if uids is None: # Whole arrays (the dead too, harmlessly): faster than indexing the alive
+            n = self.sim.people.uid.len_used
+            get = lambda arr: arr.raw[:n]
+            def put(arr, vals): arr.raw[:n] = vals
+        else:
+            get = lambda arr: arr[uids]
+            def put(arr, vals): arr[uids] = vals
+        days = today - get(self.date_of_birth)
+        age = days / DAYS_IN_YEAR
+        years = age.astype(np.int64)
+        put(self.sim.people.age, age)
+        put(self.age_years, years)
+        put(self.age_range, np.minimum(years // 5, len(AGE_RANGES) - 1))
+        put(self.age_days, days.astype(np.int64))
+        return
+
+    def other_death_risk(self):
+        """ The monthly chance of dying of a cause no module represents, by 5-year period, sex and age (TLO's `OtherDeathPoll`) """
+        months = 1
+        risk = self.mortality.assign(prob=lambda x: 1.0 - np.exp(-x.death_rate * months * DAYS_IN_MONTH / DAYS_IN_YEAR))
+        self.other_share = self.gbd_deaths[sorted(self.other_gbd_causes)].sum(axis=1)
+        share = self.other_share.rename('share').reset_index()
+        risk['age_group'] = np.array(AGE_RANGES)[np.minimum(risk.age_years // 5, len(AGE_RANGES) - 1)]
+        risk = risk.merge(share, left_on=['sex', 'age_group'], right_on=['Sex', 'Age_Grp'], how='left')
+        risk['share'] = risk['share'].ffill()
+        risk['prob'] *= risk['share']
+        table = {} # (year, sex) -> probability by age in years
+        for (year, sex), g in risk.groupby(['fallbackyear', 'sex']):
+            arr = np.zeros(MAX_AGE + 1)
+            arr[g.age_years.values] = g.prob.values
+            table[(year, sex)] = arr
+        return table
+
+    def do_death(self, uids, cause):
+        """ Kill these people today, of a cause declared by a module (TLO's `do_death()`, for many at once) """
+        uids = ss.uids(uids)
+        if len(uids):
+            self.sim.people.request_death(uids, cause=cause)
+        return
+
+    def other_deaths_poll(self):
+        """ TLO's `OtherDeathPoll`: deaths from causes no module represents, each on a day in the coming month """
+        alive = self.sim.people.alive.uids
+        years = self.age_years[alive]
+        too_old = alive[years >= MAX_AGE]
+        self.do_death(too_old, 'Other')
+        rest = alive[years < MAX_AGE]
+        year = int(np.floor(self.date.year / 5) * 5)
+        prob = np.where(self.sex[rest] == 0, self.mort_risk[(year, 'M')][self.age_years[rest]], self.mort_risk[(year, 'F')][self.age_years[rest]])
+        dying = rest[self.rng_death.rvs(rest) < prob]
+        when = self.day + self.rng_death_day.rvs(dying)
+        self.ti_other_death[dying] = np.fmin(self.ti_other_death[dying], when)
+        return
+
+    def step(self):
+        """ Today's deaths from other causes (TLO's `InstantaneousDeath` events) """
+        self.do_death((self.ti_other_death == self.day).uids, 'Other')
+        return
+
+    def log_population(self):
+        """ TLO's `DemographyLoggingEvent`: the population by sex, age, and (with Lifestyle) wealth, urban and region """
+        alive = self.sim.people.alive.uids
+        n_f = int(self.sim.people.female[alive].sum())
+        self.population.append(dict(year=self.date.year, total=len(alive), male=len(alive) - n_f, female=n_f))
+        logger.info(key='population', data={'total': len(alive), 'male': len(alive) - n_f, 'female': n_f})
+        sex = self.sex.labels(alive)
+        ls = self.sim.custom.get('lifestyle')
+        if ls is not None:
+            cat = lambda x, cats: pd.Categorical(x, categories=cats)
+            df = pd.DataFrame(dict(sex=cat(sex, self.sex.categories), li_wealth=cat(ls.li_wealth.labels(alive), ls.li_wealth.categories),
+                                   li_urban=cat(ls.li_urban[alive], [False, True]), region=cat(self.region_of_residence.labels(alive), self.regions)))
+            logger.info(key='population_by_wealth_urban_region', data=df.groupby(['sex', 'li_wealth', 'li_urban', 'region'], observed=False).size().to_dict())
+        ranges = self.age_range[alive]
+        for s, key in [('M', 'age_range_m'), ('F', 'age_range_f')]:
+            counts = np.bincount(ranges[sex == s], minlength=len(AGE_RANGES))
+            logger.info(key=key, data=dict(zip(AGE_RANGES, counts)))
+        years = self.age_years[alive]
+        logger.info(key='num_children', data=dict(enumerate(np.bincount(years[years < 5], minlength=5))))
+        logger.info(key='person_years', data=self.person_years_last_year().to_dict())
+        return
+
+    def log_deceased(self, uids):
+        """ Every property of each person who died (TLO's 'properties_of_deceased_persons'), with the same types for everyone """
+        from tlo.lm import props_df
+        from tlo.logging.helpers import get_dataframe_row_as_dict_for_logging
+        df = props_df(self.sim, uids)
+        for uid in df.index:
+            logger_detail.info(key='properties_of_deceased_persons', data=get_dataframe_row_as_dict_for_logging(df, uid),
+                               description='values of all properties at the time of death for deceased persons')
+
+    def person_years_last_year(self, mask=None):
         """
-        1) Register all causes of deaths defined by Module
-        2) Define the "Other" causes of death (that is managed in this module by the OtherDeathPoll)
-        3) Output to the log mappers for causes of death (tlo_cause --> label; gbd_cause --> label).
+        Person-years lived in the past year by sex and single year of age (TLO's `calc_py_lived_in_last_year()`)
+
+        Args:
+            mask (array): optionally, only these people (a boolean array over every UID ever)
         """
-        # 1) Register all the causes of death from the disease modules: gives dict(<tlo_cause>: <Cause instance>)
-        self.causes_of_death = collect_causes_from_disease_modules(
-            all_modules=self.sim.modules.values(),
-            collect='CAUSES_OF_DEATH',
-            acceptable_causes=self.gbd_causes_of_death
-        )
-
-        # 2) Define the "Other" tlo_cause of death (that is managed in this module by the OtherDeathPoll)
-        self.gbd_causes_of_death_not_represented_in_disease_modules = \
-            get_gbd_causes_not_represented_in_disease_modules(causes=self.causes_of_death,
-                                                              gbd_causes=self.gbd_causes_of_death)
-        self.causes_of_death['Other'] = Cause(
-            label='Other',
-            gbd_causes=self.gbd_causes_of_death_not_represented_in_disease_modules
-        )
-
-        # 3) Output to the log mappers for causes of death
-        mapper_from_tlo_causes, mapper_from_gbd_causes = self.create_mappers_from_causes_of_death_to_label()
-        logger.info(
-            key='mapper_from_tlo_cause_to_common_label',
-            data=mapper_from_tlo_causes
-        )
-        logger.info(
-            key='mapper_from_gbd_cause_to_common_label',
-            data=mapper_from_gbd_causes
-        )
-
-    def do_death(self, individual_id: int, cause: str, originating_module: Module):
-        """Register and log the death of an individual from a specific cause.
-        * 'individual_id' is the index in the population.props dataframe to the (one) person.
-        * 'cause' is the "tlo cause" that is defined by the disease module.
-        * 'originating_module' is the disease module that is causing the death.
-        """
-
-        assert not hasattr(individual_id, '__iter__'), 'do_death must be called for one individual at a time.'
-
-        df = self.sim.population.props
-
-        if not df.at[individual_id, 'is_alive']:
-            return
-
-        # Check that the cause is declared, and declared for use by the originating module:
-        assert cause in self.causes_of_death, f'The cause of death {cause} is not declared.'
-        if originating_module is not self:
-            assert cause in originating_module.CAUSES_OF_DEATH, \
-                f'The cause of death {cause} is not declared for use by the module {originating_module.name}.'
-
-        # Register the death:
-        df.loc[individual_id, ['is_alive', 'date_of_death', 'cause_of_death']] = (False, self.sim.date, cause)
-
-        person = df.loc[individual_id]
-
-        # Log the death
-        # - log the line-list of summary information about each death
-        data_to_log_for_each_death = {
-            'age': person['age_years'],
-            'sex': person['sex'],
-            'cause': str(cause),
-            'label': self.causes_of_death[cause].label,
-            'person_id': individual_id,
-            'li_wealth': person['li_wealth'] if 'li_wealth' in person else -99,
-        }
-
-        if ('Contraception' in self.sim.modules) or ('SimplifiedBirths' in self.sim.modules):
-            # If possible, append to the log additional information about pregnancy:
-            data_to_log_for_each_death.update({
-                'pregnancy': person['is_pregnant'],
-            })
-
-        logger.info(key='death', data=data_to_log_for_each_death)
-
-        # - log all the properties for the deceased person
-        logger_detail.info(key='properties_of_deceased_persons',
-                           data=get_dataframe_row_as_dict_for_logging(df, individual_id),
-                           description='values of all properties at the time of death for deceased persons')
-
-        # - log the death in the Deviance module (if it is registered)
-        if 'Deviance' in self.sim.modules:
-            self.sim.modules['Deviance'].record_death(
-                year=self.sim.date.year, age_years=person['age_years'], sex=person['sex'], cause=cause)
-
-        # Report the deaths to the healthburden module (if present) so that it tracks the live years lost
-        if 'HealthBurden' in self.sim.modules.keys():
-            # report the death so that a computation of lost life-years due to this cause to be recorded
-            self.sim.modules['HealthBurden'].report_live_years_lost(sex=person['sex'],
-                                                                    wealth=person['li_wealth'],
-                                                                    date_of_birth=person['date_of_birth'],
-                                                                    age_range=person['age_range'],
-                                                                    cause_of_death=cause,
-                                                                    urban=person['li_urban'],
-                                                                    region_of_residence=person[
-                                                                        'region_of_residence'],
-                                                                    )
-
-        # Release any beds-days that would be used by this person:
-        if 'HealthSystem' in self.sim.modules:
-            if person.hs_is_inpatient:
-                self.sim.modules['HealthSystem'].remove_beddays_footprint(person_id=individual_id)
-
-        # Clear symptoms for the deceased person
-        if 'SymptomManager' in self.sim.modules:
-            self.sim.modules['SymptomManager'].clear_symptoms_for_deceased_person(individual_id)
-
-    def create_mappers_from_causes_of_death_to_label(self):
-        """Use a helper function to create mappers for causes of death to label."""
-        return create_mappers_from_causes_to_label(
-            causes=self.causes_of_death,
-            all_gbd_causes=self.gbd_causes_of_death
-        )
-
-    def calc_py_lived_in_last_year(self, delta=pd.DateOffset(years=1), mask=None):
-        """
-        This is a helper method to compute the person-years that were lived in the previous year by age.
-        It outputs a pd.DataFrame with the index being single year of age, 0 to 99.
-        """
-        df = self.sim.population.props
-
-        # if a mask is passed to the function, restricts the PY calculation to individuals who don't have the condition
-        # specified by the mask
+        n = self.sim.people.uid.len_used
+        dob, dod = self.date_of_birth.raw[:n], self.date_of_death.raw[:n]
+        year_ago = self.day - (self.date.to_pandas() - (self.date.to_pandas() - pd.DateOffset(years=1))).days
+        alive = self.sim.people.alive.raw[:n]
+        keep = alive | (dod > year_ago)
         if mask is not None:
-            df = df[mask]
-
-        # get everyone who was alive during the previous year
-        one_year_ago = self.sim.date - delta
-        condition = df.is_alive | (df.date_of_death > one_year_ago)
-        df_py = df.loc[condition, ['sex', 'age_exact_years', 'age_years', 'date_of_birth']]
-
-        # renaming columns for clarity
-        df_py = df_py.rename({'age_exact_years': 'age_exact_end', 'age_years': 'age_years_end'}, axis=1)
-
-        # exact age at the start
-        df_py['age_exact_start'] = age_at_date(one_year_ago, df_py.date_of_birth)
-        df_py['age_years_start'] = np.floor(df_py.age_exact_start).astype(np.int64)  # int age at start of the period
-        df_py['years_in_age_start'] = df_py.age_years_end - df_py.age_exact_start  # time spent in age at start
-        df_py['years_in_age_end'] = df_py.age_exact_end - df_py.age_years_end  # time spent in age at end
-
-        # correction for those individuals who started the year and then died at the same age
-        condition = df_py.age_years_end == df_py.age_years_start
-        df_py.loc[condition, 'years_in_age_start'] = df_py.age_exact_end - df_py.age_exact_start
-        df_py.loc[condition, 'years_in_age_end'] = 0
-
-        # zero out entries for those born in the year passed (no time spend in age at start of year)
-        condition = df_py.age_exact_start < 0
-        df_py.loc[condition, 'years_in_age_start'] = 0
-        df_py.loc[condition, 'age_years_start'] = 0
-        df_py.loc[condition, 'age_exact_start'] = 0
-
-        # collected all time spent in age at start of period
-        df1 = df_py[['sex', 'years_in_age_start', 'age_years_start']].groupby(by=['sex', 'age_years_start']).sum()
-        df1 = df1.unstack('sex')
-        df1.columns = df1.columns.droplevel(0)
-        df1.index.rename('age_years', inplace=True)
-
-        # collect all time spent in age at end of period
-        df2 = df_py[['sex', 'years_in_age_end', 'age_years_end']].groupby(by=['sex', 'age_years_end']).sum()
-        df2 = df2.unstack('sex')
-        df2.columns = df2.columns.droplevel(0)
-        df2.index.rename('age_years', inplace=True)
-
-        # add the two time spent together
-        py = pd.DataFrame(
-            index=pd.Index(data=list(self.AGE_RANGE_LOOKUP.keys()), name='age_years'),
-            columns=['M', 'F'],
-            data=0.0
-        )
-        py = py.add(df1, fill_value=0).add(df2, fill_value=0)
-
+            keep &= np.asarray(mask)[:n]
+        end = (np.where(alive, self.day, dod) - dob)[keep] / DAYS_IN_YEAR # TLO's age_exact_years: frozen at death
+        start = (year_ago - dob[keep]) / DAYS_IN_YEAR
+        y_end = end.astype(np.int64)
+        y_start = np.floor(start).astype(np.int64)
+        in_start = y_end - start
+        in_end = end - y_end
+        same = y_end == y_start
+        in_start[same] = (end - start)[same]
+        in_end[same] = 0
+        born = start < 0
+        in_start[born] = 0
+        y_start[born] = 0
+        sex = self.sex.labels(ss.uids(np.flatnonzero(keep)))
+        py = pd.DataFrame(0.0, index=pd.Index(range(MAX_AGE + 1), name='age_years'), columns=['M', 'F'])
+        for s in ['M', 'F']:
+            m = sex == s
+            py[s] += pd.Series(in_start[m]).groupby(y_start[m]).sum().reindex(py.index, fill_value=0).values
+            py[s] += pd.Series(in_end[m]).groupby(y_end[m]).sum().reindex(py.index, fill_value=0).values
         return py
 
-    def compute_initial_model_to_data_popsize_ratio(self, initial_population_size):
-        """Compute ratio of initial model population size to estimated population size in 2010.
+    def record_events(self):
+        """ Record today's deaths, once each has its cause (Starsim tells the modules: see their on_death()) """
+        super().record_events()
+        ppl = self.sim.people
+        dying = ppl.dying()
+        if not len(dying):
+            return
+        causes = np.array(ppl.causes, dtype=object)[ppl.cause_of_death[dying]]
+        self.date_of_death[dying] = self.day
+        self.cause_of_death[dying] = causes
+        self.deaths.append((self.date, dying, self.age_years[dying], self.sex[dying], causes))
+        if logger.isEnabledFor(logging.INFO): # One entry per death, as TLO
+            ls = self.sim.custom.get('lifestyle')
+            wealth = ls.li_wealth.labels(dying) if ls is not None else np.full(len(dying), -99)
+            props = props_of(self.sim) # Pregnancy is SimplifiedBirths' or the maternal modules'
+            pregnant = props['is_pregnant'][dying] if 'is_pregnant' in props else None
+            sexes = self.sex.labels(dying)
+            ages = self.age_years[dying]
+            for i, uid in enumerate(dying):
+                data = dict(age=ages[i], sex=sexes[i], cause=causes[i], label=self.causes_of_death[causes[i]].label, person_id=uid, li_wealth=wealth[i])
+                if pregnant is not None:
+                    data['pregnancy'] = pregnant[i]
+                logger.info(key='death', data=data)
+            if logger_detail.isEnabledFor(logging.INFO):
+                self.log_deceased(dying)
+        return
 
-        Uses the total of the per-region estimated populations in 2010 used to
-        initialise the simulation population as the baseline figure, with this value
-        corresponding to the 2010 projected population from [wpp2019]_.
+    def on_birth(self, mothers, children):
+        """ A newborn's sex, and the district of their mother (as TLO) """
+        p_male = self.frac_births_male[self.date.year]
+        female = self.rng_sex.rvs(children) >= p_male
+        self.sex[children] = female.astype(int)
+        self.sim.people.female[children] = female
+        self.date_of_birth[children] = self.day
+        co = self.other('contraception')
+        self.mother_id[children] = -mothers if co is not None and co.direct else mothers # Negative for a direct birth, as TLO
+        self.district_of_residence[children] = self.district_of_residence[mothers]
+        self.district_num_of_residence[children] = self.district_num_of_residence[mothers]
+        self.region_of_residence[children] = self.region_of_residence[mothers]
+        self.update_ages(children)
+        if logger.isEnabledFor(logging.INFO): # One entry per birth, as TLO
+            props = props_of(self.sim)
+            preg = props['date_of_last_pregnancy'][mothers] if 'date_of_last_pregnancy' in props else np.full(len(mothers), np.nan)
+            mother_age = self.age_years[mothers]
+            ids = self.mother_id[children] # Negative for a direct birth, as TLO
+            unknown = np.isnan(preg) | (ids < 0)
+            at_preg = np.where(unknown, -1, np.trunc(np.where(unknown, 0, preg - self.date_of_birth[mothers]) / DAYS_IN_YEAR)).astype(int)
+            for m, c, a, ap in zip(ids, children, mother_age, at_preg):
+                logger.info(key='on_birth', data={'mother': m, 'child': c, 'mother_age': a, 'mother_age_at_pregnancy': ap})
+        return
 
-        .. [wpp2019] World Population Prospects 2019. United Nations Department of
-        Economic and Social Affairs. URL:
-        https://population.un.org/wpp/Download/Standard/Population/
-
-        :param initial_population_size: Initial population size to calculate ratio for.
-
-        :returns: Ratio of ``initial_population`` to 2010 baseline population.
-        """
-        return initial_population_size / self.parameters['pop_2010']['Count'].sum()
-
-
-    def compute_initial_model_to_data_popsize_ratio_by_district(self, district_pop: pd.Series,
-                                                                model_pop: pd.Series) -> pd.Series:
-        """Compute ratio of initial model population size to estimated population size in 2010 district-wise.
-        :returns: Ratio of ``initial_population`` to 2010 baseline population district-by-district in
-        pd.Series indexed by district name.
-        """
-        return model_pop / district_pop
-
-
-class AgeUpdateEvent(RegularEvent, PopulationScopeEventMixin):
-    """
-    This event updates the age_exact_years, age_years and age_range columns for the population based
-    on the current simulation date
-    """
-
-    def __init__(self, module, age_range_lookup):
-        super().__init__(module, frequency=DateOffset(days=1))
-        self.age_range_lookup = age_range_lookup
-
-    def apply(self, population):
-        df = population.props
-        dates_of_birth = df.loc[df.is_alive, 'date_of_birth']
-        df.loc[df.is_alive, 'age_exact_years'] = age_at_date(
-            self.module.sim.date, dates_of_birth
-        )
-        df.loc[df.is_alive, 'age_years'] = df.loc[df.is_alive, 'age_exact_years'].astype('int64')
-        df.loc[df.is_alive, 'age_range'] = df.loc[df.is_alive, 'age_years'].map(self.age_range_lookup)
-        df.loc[df.is_alive, 'age_days'] = (self.module.sim.date - dates_of_birth).dt.days
-
-
-class OtherDeathPoll(RegularEvent, PopulationScopeEventMixin):
-    """
-    This event causes deaths to persons from cause that are _not_ being modelled explicitly by a disease module.
-    It does this by computing the GBD death rates that are implied by all the causes of death other than those that are
-    represented in the disease module registered in this simulation.
-    """
-
-    def __init__(self, module):
-        super().__init__(module, frequency=DateOffset(months=1))
-        self.causes_to_represent = self.module.gbd_causes_of_death_not_represented_in_disease_modules
-        self.mort_risk_per_poll = self.get_mort_risk_per_poll()
-
-    def get_mort_risk_per_poll(self):
-        """Compute the death-rates to use (i.e., those from causes of death defined in `self.causes_to_represent`).
-        This is based on using the WPP schedule for all-cause deaths and scaling by the proportion of deaths caused by
-        those caused defined in `self.causes_to_represent` (as per the latest available GBD data).
-        These mortality rates are used to compute a risk of death per person per occurrence of the polling event.
-        """
-
-        # Get the all-cause risk of death per poll
-        all_cause_mort_risk = self.get_all_cause_mort_risk_per_poll()
-
-        # Get the proportion of the total death rates that the OtherDeathPollEvent must represent (and log it)
-        prop_of_deaths_to_represent = self.get_proportion_of_deaths_to_represent_as_other_deaths()
-        logger.info(
-            key='other_deaths',
-            data=prop_of_deaths_to_represent.reset_index().to_dict(),
-            description='proportion of all deaths that are represented as OtherDeaths'
-        )
-
-        # Mulitiply probabilities by the proportion of deaths that are to be represented by OtherDeathPollEvent
-        all_cause_mort_risk['age_group'] = all_cause_mort_risk['age_years'].map(self.module.AGE_RANGE_LOOKUP)
-        mort_risk = all_cause_mort_risk.merge(prop_of_deaths_to_represent.reset_index(name='prop'),
-                                              left_on=['sex', 'age_group'],
-                                              right_on=['Sex', 'Age_Grp'],
-                                              how='left')
-        mort_risk['prop'] = mort_risk['prop'].fillna(method='ffill')
-        mort_risk['prob_of_dying_before_next_poll'] *= mort_risk['prop']
-        assert not mort_risk['prob_of_dying_before_next_poll'].isna().any()
-
-        return mort_risk[['fallbackyear', 'sex', 'age_years', 'prob_of_dying_before_next_poll']]
-
-    def get_all_cause_mort_risk_per_poll(self):
-        """Compute the all-cause risk of death per poll"""
-        # Get time elapsed between each poll:
-        dur_in_years_between_polls = self.frequency.months * DAYS_IN_MONTH / DAYS_IN_YEAR
-
-        # Compute all-cause mortality risk per poll
-        return self.module.parameters['all_cause_mortality_schedule'].assign(
-            prob_of_dying_before_next_poll=lambda x: (1.0 - np.exp(-x.death_rate * dur_in_years_between_polls))
-        ).drop(columns={'death_rate'})
-
-    def get_proportion_of_deaths_to_represent_as_other_deaths(self):
-        """Compute the fraction of deaths that will be reprsented by the OtherDeathPoll"""
-        # Get the breakdown of deaths by cause from GBD data:
-        gbd_deaths = self.module.parameters['gbd_causes_of_death_data']
-
-        # Find the proportion of deaths to be represented by the OtherDeathPoll
-        return gbd_deaths[sorted(self.causes_to_represent)].sum(axis=1)
-
-    def apply(self, population):
-        """Randomly select some persons to die of the 'Other' tlo cause (the causes of death that are not represented
-        by the disease modules)."""
-        # Get shortcut to main dataframe
-        df = population.props
-
-        # Cause the death immediately for anyone that the maximum age or older
-        max_age_or_older = df.index[df.is_alive & (df.age_years >= MAX_AGE)]
-        for individual_id in max_age_or_older:
-            self.module.do_death(individual_id=individual_id, cause='Other', originating_module=self.module)
-
-        # Get the mortality schedule for the five-year calendar period we are currently in.
-        fallbackyear = int(math.floor(self.sim.date.year / 5) * 5)
-
-        mort_risk = self.mort_risk_per_poll.loc[
-            self.mort_risk_per_poll.fallbackyear == fallbackyear, [
-                'age_years', 'sex', 'prob_of_dying_before_next_poll']].copy()
-
-        # get the population
-        alive = df.loc[df.is_alive & (df.age_years < MAX_AGE), ['sex', 'age_years']].copy()
-
-        # merge the population dataframe with the parameter dataframe to pick-up the death_rate for each person
-        length_before_merge = len(alive)
-        alive = alive.reset_index().merge(mort_risk,
-                                          left_on=['age_years', 'sex'],
-                                          right_on=['age_years', 'sex'],
-                                          how='inner').set_index('person')
-        assert length_before_merge == len(alive)
-
-        # flipping the coin to determine if this person will die
-        will_die = (self.module.rng.random_sample(size=len(alive)) < alive.prob_of_dying_before_next_poll)
-
-        # loop through to see who is going to die:
-        for person in alive.index[will_die]:
-            # schedule the death for some point in the next month
-            self.sim.schedule_event(InstantaneousDeath(self.module, person, cause='Other'),
-                                    self.sim.date + DateOffset(days=self.module.rng.randint(0, 30)))
-
-
-class InstantaneousDeath(Event, IndividualScopeEventMixin):
-    """
-    Call the do_death function to cause the person to die.
-
-    Note that no checking is done here. (Checking is done within `do_death` which can also be called directly.)
-
-    The 'individual_id' is the index in the population.props dataframe. It is for _one_ person only.
-    The 'cause' is the cause that is defined by the disease module (aka, "tlo cause").
-    The 'module' passed to this event is the disease module that is causing the death.
-    """
-
-    def __init__(self, module, individual_id, cause):
-        super().__init__(module, person_id=individual_id)
-        self.cause = cause
-
-    def apply(self, individual_id):
-        self.sim.modules['Demography'].do_death(individual_id, cause=self.cause, originating_module=self.module)
-
-
-class DemographyLoggingEvent(RegularEvent, PopulationScopeEventMixin):
-    def __init__(self, module):
-        """
-        Logging event running every year.
-        * Update internal storage of population size
-        * Output statistics to the log
-        """
-        # run this event every 12 months (every year)
-        self.repeat = 12
-        super().__init__(module, frequency=DateOffset(months=self.repeat))
-
-    def apply(self, population):
-        df = population.props
-
-        # 1) Update internal storage of the total population size each year.
-        self.module.popsize_by_year[self.sim.date.year] = df.is_alive.sum()
-
-        # 2) Compute Statistics for the log
-        sex_count = df[df.is_alive].groupby('sex').size()
-
-        logger.info(
-            key='population',
-            data={'total': sum(sex_count),
-                  'male': sex_count['M'],
-                  'female': sex_count['F']
-                  })
-
-        if 'Lifestyle' in self.sim.modules:
-            logger.info(
-                key='population_by_wealth_urban_region',
-                data=df[df.is_alive].groupby(
-                    ['sex','li_wealth', 'li_urban', 'region_of_residence']
-                ).size().to_dict()
-            )
-
-        # (nb. if you groupby both sex and age_range, you weirdly lose categories where size==0, so
-        # get the counts separately.)
-        m_age_counts = df[df.is_alive & (df.sex == 'M')].groupby('age_range').size()
-        f_age_counts = df[df.is_alive & (df.sex == 'F')].groupby('age_range').size()
-
-        logger.info(key='age_range_m', data=m_age_counts.to_dict())
-
-        logger.info(key='age_range_f', data=f_age_counts.to_dict())
-
-        # Output by single year of age for under-fives
-        # (need to guarantee output always is for each of the years - even if size() is 0)
-        num_children = pd.Series(index=range(5), data=0).add(
-            df[df.is_alive & (df.age_years < 5)].groupby('age_years').size(),
-            fill_value=0
-        ).astype(int)
-
-        logger.info(key='num_children', data=num_children.to_dict())
-
-        # Output the person-years lived by single year of age in the past year
-        py = self.module.calc_py_lived_in_last_year()
-        logger.info(key='person_years', data=py.to_dict())
+    def deaths_df(self):
+        """ Every death, as TLO's 'death' log """
+        cols = ['date', 'age', 'sex', 'cause', 'label', 'person_id']
+        if not self.deaths:
+            return pd.DataFrame(columns=cols)
+        rows = [pd.DataFrame(dict(date=date, age=age, sex=np.array(self.sex.categories)[sex], cause=causes, person_id=uids)) for date, uids, age, sex, causes in self.deaths]
+        df = pd.concat(rows, ignore_index=True)
+        df['label'] = df.cause.map({c: v.label for c, v in self.causes_of_death.items()})
+        return df[cols]

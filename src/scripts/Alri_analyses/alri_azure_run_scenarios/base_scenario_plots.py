@@ -69,10 +69,10 @@ alri_death_count.to_csv(outputspath / ("batch_run_death_results" + ".csv"))
 
 # get the mean/lowe/upper values per year for all draws
 mean_cases_per_year = \
-    alri_incident_cases.groupby(axis=1, by=alri_incident_cases.columns.get_level_values('stat')).mean()
+    alri_incident_cases.T.groupby(by=alri_incident_cases.columns.get_level_values('stat')).mean().T
 
 mean_deaths_per_year = \
-    alri_death_count.groupby(axis=1, by=alri_death_count.columns.get_level_values('stat')).mean()
+    alri_death_count.T.groupby(by=alri_death_count.columns.get_level_values('stat')).mean().T
 
 
 # --------------------------------------- PERSON-YEARS (DENOMINATOR) ---------------------------------------
@@ -126,7 +126,7 @@ for draw in range(0, number_draws):
     all_draws_py_summary.loc[:, [draw]] = py_summary_mean_df.loc[:, [draw]].values
 
 # get the mean of mean/ lower/ upper values per year across all draws
-mean_py_per_year = all_draws_py_summary.groupby(axis=1, by=all_draws_py_summary.columns.get_level_values('stat')).mean()
+mean_py_per_year = all_draws_py_summary.T.groupby(by=all_draws_py_summary.columns.get_level_values('stat')).mean().T
 
 # ---------------------------------------------------------------------------------------------------
 # # # # # INCIDENCE & MORTALITY RATE (CASES/ DENOMINATOR) # # # # #

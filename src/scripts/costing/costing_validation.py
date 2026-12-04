@@ -481,7 +481,7 @@ calibration_data_extract.to_csv(figurespath / 'calibration/calibration.csv')
 def convert_df_to_latex(_df, _longtable = False, numeric_columns = []):
     _df['Relevant RM group'] = _df['Relevant RM group'].str.replace('&', r'\&', regex=False)
     # Format numbers to the XX,XX,XXX.XX format for all numeric columns
-    _df[numeric_columns] = _df[numeric_columns].applymap(lambda x: f"{x:,.2f}" if isinstance(x, (int, float)) else x)
+    _df[numeric_columns] = _df[numeric_columns].map(lambda x: f"{x:,.2f}" if isinstance(x, (int, float)) else x)
 
     # Convert to LaTeX format with horizontal lines after every row
     latex_table = _df.to_latex(

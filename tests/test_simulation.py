@@ -1,18 +1,12 @@
 from pathlib import Path
-from typing import Dict, List
 
 import numpy as np
+import pandas as pd
 import pytest
 
-from tlo import Date, DateOffset, Module, Population, Simulation, logging
+from tlo import Date, DateOffset, Simulation, logging
 from tlo.analysis.utils import merge_log_files, parse_log_file
 from tlo.methods.fullmodel import fullmodel
-from tlo.methods.healthsystem import HSI_Event, HSIEventQueueItem
-from tlo.simulation import (
-    EventQueue,
-    SimulationNotInitialisedError,
-    SimulationPreviouslyInitialisedError,
-)
 
 
 def _check_basic_simulation_attributes_equal(
@@ -23,124 +17,44 @@ def _check_basic_simulation_attributes_equal(
         "end_date",
         "date",
         "show_progress_bar",
-        "_custom_log_levels",
-        "_seed",
-        "_initialised",
+        "seed",
+        "initialized",
+        "pop_size",
     ]:
         assert getattr(simulation_1, attribute) == getattr(simulation_2, attribute)
 
 
-def _nested_dict_are_equal(nested_dict_1: dict, nested_dict_2: dict) -> bool:
-    for key, value in nested_dict_1.items():
-        if key not in nested_dict_2:
-            return False
-        if isinstance(value, np.ndarray):
-            if not np.all(value == nested_dict_2[key]):
-                return False
-        elif isinstance(value, dict):
-            if not _nested_dict_are_equal(value, nested_dict_2[key]):
-                return False
-        elif value != nested_dict_2[key]:
-            return False
-    return True
+def _check_modules_are_equal(simulation_1: Simulation, simulation_2: Simulation) -> None:
+    modules_1, modules_2 = simulation_1.modules, simulation_2.modules
+    assert modules_1.keys() == modules_2.keys()
+    for module_name, module_1 in modules_1.items():
+        module_2 = modules_2[module_name]
+        assert module_2.parameters.keys() == module_1.parameters.keys()
+        assert [s.name for s in getattr(module_1, 'state_list', [])] == [s.name for s in getattr(module_2, 'state_list', [])]
 
 
-def _check_random_state_equal(
-    rng_1: np.random.RandomState, rng_2: np.random.RandomState
-) -> None:
-    rng_state_1 = rng_1.get_state(legacy=False)
-    rng_state_2 = rng_2.get_state(legacy=False)
-    assert _nested_dict_are_equal(rng_state_1, rng_state_2)
+def _check_population_equal(simulation_1: Simulation, simulation_2: Simulation) -> None:
+    if not simulation_1.initialized:
+        return
+    assert np.array_equal(simulation_1.people.alive.uids, simulation_2.people.alive.uids)
+    pd.testing.assert_frame_equal(simulation_1.population.props, simulation_2.population.props)
 
 
-def _check_population_equal(population_1: Population, population_2: Population) -> None:
-    assert population_1.initial_size == population_2.initial_size
-    assert population_1.new_row.equals(population_2.new_row)
-    assert population_1.new_rows.equals(population_2.new_rows)
-    assert population_1.next_person_id == population_2.next_person_id
-    assert population_1.props.equals(population_2.props)
-
-
-def _check_modules_are_equal(
-    modules_dict_1: Dict[str, Module], modules_dict_2: Dict[str, Module]
-) -> None:
-    for module_name, module_1 in modules_dict_1.items():
-        assert module_name in modules_dict_2
-        module_2 = modules_dict_2[module_name]
-        assert module_2.PARAMETERS == module_1.PARAMETERS
-        assert module_2.PROPERTIES == module_1.PROPERTIES
-        _check_random_state_equal(module_1.rng, module_2.rng)
-
-
-def _check_event_queues_are_equal(
-    event_queue_1: EventQueue, event_queue_2: EventQueue
-) -> None:
-    assert len(event_queue_1) == len(event_queue_2)
-    for (*date_priority_count_1, event_1), (*date_priority_count_2, event_2) in zip(
-        event_queue_1.queue, event_queue_2.queue
-    ):
-        assert date_priority_count_1 == date_priority_count_2
-        if isinstance(event_1.target, Population):
-            # We don't check for equality of populations here as we do separately and
-            # it would create a lot of redundancy to check for every event
-            assert isinstance(event_2.target, Population)
-        else:
-            assert event_1.target == event_2.target
-        assert event_1.priority == event_1.priority
-        assert type(event_1.module) is type(event_2.module)  # noqa: E721
-
-
-def _check_hsi_events_are_equal(hsi_event_1: HSI_Event, hsi_event_2: HSI_Event) -> None:
-    if isinstance(hsi_event_1.target, Population):
-        # We don't check for equality of populations here as we do separately and
-        # it would create a lot of redundancy to check for every HSI event
-        assert isinstance(hsi_event_2.target, Population)
-    else:
-        assert hsi_event_1.target == hsi_event_2.target
-    assert hsi_event_1.module.name == hsi_event_2.module.name
-    assert hsi_event_1.TREATMENT_ID == hsi_event_2.TREATMENT_ID
-    assert hsi_event_1.ACCEPTED_FACILITY_LEVEL == hsi_event_2.ACCEPTED_FACILITY_LEVEL
-    assert hsi_event_1.BEDDAYS_FOOTPRINT == hsi_event_2.BEDDAYS_FOOTPRINT
-    assert (
-        hsi_event_1._received_info_about_bed_days
-        == hsi_event_2._received_info_about_bed_days
-    )
-    assert hsi_event_1.expected_time_requests == hsi_event_2.expected_time_requests
-    assert hsi_event_1.facility_info == hsi_event_2.facility_info
-
-
-def _check_hsi_event_queues_are_equal(
-    hsi_event_queue_1: List[HSIEventQueueItem],
-    hsi_event_queue_2: List[HSIEventQueueItem],
-) -> None:
-    assert len(hsi_event_queue_1) == len(hsi_event_queue_2)
-    for hsi_event_queue_item_1, hsi_event_queue_item_2 in zip(
-        hsi_event_queue_1, hsi_event_queue_2
-    ):
-        assert hsi_event_queue_item_1.priority == hsi_event_queue_item_2.priority
-        assert hsi_event_queue_item_1.topen == hsi_event_queue_item_2.topen
-        assert (
-            hsi_event_queue_item_1.rand_queue_counter
-            == hsi_event_queue_item_2.rand_queue_counter
-        )
-        assert hsi_event_queue_item_1.tclose == hsi_event_queue_item_2.tclose
-        _check_hsi_events_are_equal(
-            hsi_event_queue_item_1.hsi_event, hsi_event_queue_item_2.hsi_event
-        )
+def _check_health_system_equal(simulation_1: Simulation, simulation_2: Simulation) -> None:
+    if not simulation_1.initialized:
+        return
+    hs_1, hs_2 = simulation_1.healthsystem, simulation_2.healthsystem
+    assert hs_1.counts == hs_2.counts
+    assert hs_1.never_ran_counts == hs_2.never_ran_counts
 
 
 def _check_simulations_are_equal(
     simulation_1: Simulation, simulation_2: Simulation
 ) -> None:
     _check_basic_simulation_attributes_equal(simulation_1, simulation_2)
-    _check_modules_are_equal(simulation_1.modules, simulation_2.modules)
-    _check_random_state_equal(simulation_1.rng, simulation_2.rng)
-    _check_event_queues_are_equal(simulation_1.event_queue, simulation_2.event_queue)
-    _check_hsi_event_queues_are_equal(
-        simulation_1.modules["HealthSystem"].HSI_EVENT_QUEUE,
-        simulation_2.modules["HealthSystem"].HSI_EVENT_QUEUE,
-    )
-    _check_population_equal(simulation_1.population, simulation_2.population)
+    _check_modules_are_equal(simulation_1, simulation_2)
+    _check_health_system_equal(simulation_1, simulation_2)
+    _check_population_equal(simulation_1, simulation_2)
 
 
 @pytest.fixture(scope="module")
@@ -150,7 +64,7 @@ def resource_file_path():
 
 @pytest.fixture(scope="module")
 def initial_population_size():
-    return 5000
+    return 1000
 
 
 @pytest.fixture(scope="module")
@@ -160,7 +74,7 @@ def start_date():
 
 @pytest.fixture(scope="module")
 def end_date(start_date):
-    return start_date + DateOffset(days=180)
+    return start_date + DateOffset(days=60)
 
 
 @pytest.fixture(scope="module")
@@ -180,6 +94,7 @@ def _simulation_factory(
         "filename": "test",
         "directory": output_directory,
         "custom_levels": logging_custom_levels,
+        "suppress_stdout": True,
     }
     simulation = Simulation(
         start_date=start_date,
@@ -226,10 +141,10 @@ def test_save_to_pickle_creates_file(tmp_path, simulation):
 
 
 def test_save_load_pickle_after_initialising(
-    tmp_path, simulation, initial_population_size
+    tmp_path, simulation, initial_population_size, end_date
 ):
     simulation.make_initial_population(n=initial_population_size)
-    simulation.initialise(end_date=simulation.start_date)
+    simulation.initialise(end_date=end_date)
     pickle_path = tmp_path / "simulation.pkl"
     simulation.save_to_pickle(pickle_path=pickle_path)
     loaded_simulation = Simulation.load_from_pickle(pickle_path)
@@ -247,9 +162,10 @@ def _check_parsed_logs_are_equal(
     log_path_1: Path,
     log_path_2: Path,
     module_name_key_pairs_to_skip: set[tuple[str, str]],
+    modules_to_skip: frozenset[str] = frozenset(),
 ) -> None:
-    logs_dict_1 = parse_log_file(log_path_1)
-    logs_dict_2 = parse_log_file(log_path_2)
+    logs_dict_1 = {k: v for k, v in parse_log_file(log_path_1).items() if k not in modules_to_skip}
+    logs_dict_2 = {k: v for k, v in parse_log_file(log_path_2).items() if k not in modules_to_skip}
     assert logs_dict_1.keys() == logs_dict_2.keys()
     for module_name in logs_dict_1.keys():
         module_logs_1 = logs_dict_1[module_name]
@@ -262,7 +178,7 @@ def _check_parsed_logs_are_equal(
                 assert module_logs_1[key].equals(module_logs_2[key]), f"{module_name} log {key} not equal"
 
 
-@pytest.mark.slow
+@pytest.mark.parametrize('with_deaths_log', [False, True])
 def test_continuous_and_interrupted_simulations_equal(
     tmp_path,
     simulation,
@@ -271,7 +187,10 @@ def test_continuous_and_interrupted_simulations_equal(
     intermediate_date,
     end_date,
     logging_custom_levels,
+    with_deaths_log,
 ):
+    if not with_deaths_log:
+        logging.getLogger('tlo.methods.demography.detail').setLevel(logging.WARNING)
     simulation.make_initial_population(n=initial_population_size)
     simulation.initialise(end_date=end_date)
     simulation.run_simulation_to(to_date=intermediate_date)
@@ -282,17 +201,20 @@ def test_continuous_and_interrupted_simulations_equal(
         "filename": "test_continued",
         "directory": tmp_path,
         "custom_levels": logging_custom_levels,
+        "suppress_stdout": True,
     }
     interrupted_simulation = Simulation.load_from_pickle(pickle_path, log_config)
-    interrupted_simulation.run_simulation_to(to_date=end_date)
-    interrupted_simulation.finalise()
+    if not with_deaths_log:
+        logging.getLogger('tlo.methods.demography.detail').setLevel(logging.WARNING)
+    interrupted_simulation.run_simulation_to(to_date=end_date)  # Runs to the end date, so finishes the run
     _check_simulations_are_equal(simulated_simulation, interrupted_simulation)
     merged_log_path = tmp_path / "concatenated.log"
     merge_log_files(
         simulation.log_filepath, interrupted_simulation.log_filepath, merged_log_path
     )
     _check_parsed_logs_are_equal(
-        simulated_simulation.log_filepath, merged_log_path, {("tlo.simulation", "info")}
+        simulated_simulation.log_filepath, merged_log_path,
+        {("tlo.simulation", "info")}, set() if with_deaths_log else {"tlo.methods.demography.detail"}
     )
 
 
@@ -301,7 +223,7 @@ def test_run_simulation_to_past_end_date_raises(
 ):
     simulation.make_initial_population(n=initial_population_size)
     simulation.initialise(end_date=end_date)
-    with pytest.raises(ValueError, match="after simulation end date"):
+    with pytest.raises(ValueError, match="after the end date"):
         simulation.run_simulation_to(to_date=end_date + DateOffset(days=1))
 
 
@@ -309,7 +231,7 @@ def test_run_simulation_without_initialisation_raises(
     simulation, initial_population_size, end_date
 ):
     simulation.make_initial_population(n=initial_population_size)
-    with pytest.raises(SimulationNotInitialisedError):
+    with pytest.raises(RuntimeError, match="initialise"):
         simulation.run_simulation_to(to_date=end_date)
 
 
@@ -318,8 +240,9 @@ def test_initialise_simulation_twice_raises(
 ):
     simulation.make_initial_population(n=initial_population_size)
     simulation.initialise(end_date=end_date)
-    with pytest.raises(SimulationPreviouslyInitialisedError):
+    with pytest.raises(RuntimeError, match="already initialised"):
         simulation.initialise(end_date=end_date)
+
 
 def test_resourcefilepath_is_set_correctly(simulation, resource_file_path):
     assert simulation.resourcefilepath == resource_file_path

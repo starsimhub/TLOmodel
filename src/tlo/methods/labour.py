@@ -1,3432 +1,908 @@
-from __future__ import annotations
+"""
+Labour: labour, birth and the first 48 hours after it (as TLO's `tlo.methods.labour`): the onset of labour (at term,
+preterm, or on admission), where women deliver, intrapartum complications (obstructed labour, antepartum
+haemorrhage, sepsis, uterine rupture, worse hypertensive disorders), skilled birth attendance and comprehensive
+emergency obstetric care (caesarean section, surgery, blood), intrapartum stillbirth and maternal death, birth
+(made by `sim.do_births()`), postpartum complications, and the first postnatal check.
 
-from pathlib import Path
-from typing import TYPE_CHECKING, Optional
-
+Each woman's labour runs as TLO's events do: onset (day 0), delivery at home or a facility (day 0), the risk of death
+and stillbirth (day 4), and birth (day 5).
+"""
 import numpy as np
 import pandas as pd
 import scipy.stats
+import starsim as ss
+from tlo import logging
 
-from tlo import Date, DateOffset, Module, Parameter, Property, Types, logging
-from tlo.events import Event, IndividualScopeEventMixin, PopulationScopeEventMixin, RegularEvent
-from tlo.lm import LinearModel, LinearModelType
-from tlo.logging.helpers import get_dataframe_row_as_dict_for_logging
-from tlo.methods import Metadata, labour_lm, pregnancy_helper_functions
-from tlo.methods.causes import Cause
+from tlo.methods import labour_lm as lm
+from tlo.core import read_pars, resources
 from tlo.methods.dxmanager import DxTest
-from tlo.methods.hsi_event import HSI_Event
-from tlo.methods.hsi_generic_first_appts import GenericFirstAppointmentsMixin
-from tlo.methods.postnatal_supervisor import PostnatalWeekOneMaternalEvent
-from tlo.util import BitsetHandler, read_csv_files
+from tlo.methods.healthseekingbehaviour import HSI_GenericEmergencyFirstAppt
+from tlo.methods.pregnancy_helper_functions import (MaternalHSI, MaternalModule, Table, check_for_risk_of_death_from_cause_maternal, check_int_deliverable,
+                                         equipment, log_mni_for_maternal_death, pick, randint, scale_linear_model_at_initialisation, scaled_odds)
+from tlo.methods.pregnancy_supervisor import MATERNAL
 
-if TYPE_CHECKING:
-    from tlo.methods.hsi_generic_first_appts import HSIEventScheduler
-    from tlo.population import IndividualProperties
+__all__ = ['Labour', 'log_props_row']
 
-
-# Standard logger
-logger = logging.getLogger(__name__)
+logger = logging.getLogger('tlo.methods.labour')
 logger.setLevel(logging.INFO)
 
-# Detailed logger
-logger_detail = logging.getLogger(f"{__name__}.detail")
-logger_detail.setLevel(logging.INFO)
+PPH_TREATMENT = dict(manual_removal_placenta=1, surgery=2, hysterectomy=4) # Bits of la_postpartum_haem_treatment
+IV = {'Giving set iv administration + needle 15 drops/ml_each_CMST': 1, 'Cannula iv  (winged with injection pot) 18_each_CMST': 1,
+      'Disposables gloves, powder free, 100 pieces per box': 1}
+SURGERY_OPTIONAL = {'Scalpel blade size 22 (individually wrapped)_100_CMST': 1, 'Cannula iv  (winged with injection pot) 18_each_CMST': 1,
+                    'Sodium chloride, injectable solution, 0,9 %, 500 ml': 2000, 'Giving set iv administration + needle 15 drops/ml_each_CMST': 1,
+                    'Disposables gloves, powder free, 100 pieces per box': 1, 'Foley catheter': 1, 'Bag, urine, collecting, 2000 ml': 1,
+                    'Paracetamol, tablet, 500 mg': 8000, 'Declofenac injection_each_CMST': 2, "ringer's lactate (Hartmann's solution), 1000 ml_12_IDA": 2000}
+SURGERY_CORE = {'Halothane (fluothane)_250ml_CMST': 100, 'Ceftriaxone 1g, PFR_each_CMST': 2, 'Metronidazole 200mg_1000_CMST': 1}
+ITEMS = dict( # Item names and quantities, by intervention (TLO's get_and_store_labour_item_codes())
+    blood_test_equipment={'Blood collecting tube, 5 ml': 1, 'Cannula iv  (winged with injection pot) 18_each_CMST': 1, 'Disposables gloves, powder free, 100 pieces per box': 1},
+    iv_drug_equipment=IV, full_blood_count={'Complete blood count': 1},
+    delivery_core={'Clean delivery kit': 1, 'Chlorhexidine 1.5% solution_5_CMST': 20},
+    delivery_optional={'Gauze, absorbent 90cm x 40m_each_CMST': 30, 'Cannula iv  (winged with injection pot) 18_each_CMST': 1,
+                       'Disposables gloves, powder free, 100 pieces per box': 1, 'Paracetamol, tablet, 500 mg': 8000},
+    caesarean_delivery_core=SURGERY_CORE, caesarean_delivery_optional=SURGERY_OPTIONAL, obstetric_surgery_core=SURGERY_CORE, obstetric_surgery_optional=SURGERY_OPTIONAL,
+    abx_for_prom={'Benzathine benzylpenicillin, powder for injection, 2.4 million IU': 8}, antenatal_steroids={'Dexamethasone 5mg/ml, 5ml_each_CMST': 12},
+    iv_antihypertensives={'Hydralazine, powder for injection, 20 mg ampoule': 1}, oral_antihypertensives={'Methyldopa 250mg_1000_CMST': 1},
+    magnesium_sulfate={'Magnesium sulfate, injection, 500 mg/ml in 10-ml ampoule': 2},
+    eclampsia_management_optional={'Sodium chloride, injectable solution, 0,9 %, 500 ml': 2000, 'Cannula iv  (winged with injection pot) 18_each_CMST': 1,
+                                   'Giving set iv administration + needle 15 drops/ml_each_CMST': 1, 'Disposables gloves, powder free, 100 pieces per box': 1,
+                                   'Oxygen, 1000 liters, primarily with oxygen cylinders': 23_040, 'Complete blood count': 1, 'Blood collecting tube, 5 ml': 1,
+                                   'Foley catheter': 1, 'Bag, urine, collecting, 2000 ml': 1},
+    obstructed_labour={'Lidocaine HCl (in dextrose 7.5%), ampoule 2 ml': 1, 'Benzathine benzylpenicillin, powder for injection, 2.4 million IU': 8,
+                       'Gentamycin, injection, 40 mg/ml in 2 ml vial': 6, 'Sodium chloride, injectable solution, 0,9 %, 500 ml': 2000,
+                       'Cannula iv  (winged with injection pot) 18_each_CMST': 1, 'Giving set iv administration + needle 15 drops/ml_each_CMST': 1,
+                       'Disposables gloves, powder free, 100 pieces per box': 1, 'Complete blood count': 1, 'Blood collecting tube, 5 ml': 1, 'Foley catheter': 1,
+                       'Bag, urine, collecting, 2000 ml': 1, 'Paracetamol, tablet, 500 mg': 8000, 'Pethidine, 50 mg/ml, 2 ml ampoule': 6,
+                       'Gauze, absorbent 90cm x 40m_each_CMST': 30, 'Suture pack': 1},
+    vacuum={'Vacuum, obstetric': 1},
+    maternal_sepsis_core={'Benzylpenicillin 3g (5MU), PFR_each_CMST': 8, 'Gentamycin, injection, 40 mg/ml in 2 ml vial': 6},
+    maternal_sepsis_optional={'Cannula iv  (winged with injection pot) 18_each_CMST': 1, 'Oxygen, 1000 liters, primarily with oxygen cylinders': 23_040,
+                              'Paracetamol, tablet, 500 mg': 8000, 'Giving set iv administration + needle 15 drops/ml_each_CMST': 1, 'Foley catheter': 1,
+                              'Bag, urine, collecting, 2000 ml': 1, 'Disposables gloves, powder free, 100 pieces per box': 1, 'Complete blood count': 1},
+    amtsl={'Oxytocin, injection, 10 IU in 1 ml ampoule': 1}, pph_core={'Oxytocin, injection, 10 IU in 1 ml ampoule': 5},
+    pph_optional={'Misoprostol, tablet, 200 mcg': 600, 'Pethidine, 50 mg/ml, 2 ml ampoule': 6, 'Oxygen, 1000 liters, primarily with oxygen cylinders': 23_040,
+                  'Giving set iv administration + needle 15 drops/ml_each_CMST': 1, 'Cannula iv  (winged with injection pot) 18_each_CMST': 1, 'Foley catheter': 1,
+                  'Bag, urine, collecting, 2000 ml': 1, 'Disposables gloves, powder free, 100 pieces per box': 1, 'Complete blood count': 1},
+    blood_transfusion={'Blood, one unit': 2}, hb_test={'Haemoglobin test (HB)': 1}, iron_folic_acid={'Ferrous Salt + Folic Acid, tablet, 200 + 0.25 mg': 1},
+    resuscitation={'Infant resuscitator, clear plastic + mask + bag_each_CMST': 1})
+DELIVERY_EQUIPMENT = {'Delivery set', 'Weighing scale', 'Stethoscope, foetal, monaural, Pinard, plastic', 'Resuscitaire', 'Sphygmomanometer', 'Tray, emergency',
+                      'Suction machine', 'Thermometer', 'Drip stand', 'Infusion pump', 'Board for Cord Knotting', 'Cot, baby (bassinet), hospital-type',
+                      'Delivery Beds with Stirrups', 'Fetoscope', 'Mucous Extractor for neonates', 'Amnio hook', 'Incubator, infant'}
+INTRAPARTUM = ['obstruction_cpd', 'obstruction_malpos_malpres', 'obstruction_other', 'placental_abruption', 'antepartum_haem', 'sepsis_chorioamnionitis', 'uterine_rupture']
+POSTPARTUM = ['sepsis_endometritis', 'sepsis_urinary_tract', 'sepsis_skin_soft_tissue', 'pph_uterine_atony', 'pph_retained_placenta', 'pph_other']
 
-# Postnatal logger
-logger_pn = logging.getLogger("tlo.methods.postnatal_supervisor")
-logger_pn.setLevel(logging.INFO)
+
+def log_props_row(log, key, sim, uids):
+    """ Every property of each person, as TLO's `get_dataframe_row_as_dict_for_logging()` (day counters left out) """
+    from tlo.lm import props_of
+    start = sim.t.start.to_pandas()
+    cols = {}
+    for name, arr in props_of(sim).items():
+        if not hasattr(arr, 'raw') or arr.raw.ndim != 1 or name.startswith('ti_'):
+            continue
+        vals = arr.labels(uids) if isinstance(arr, ss.CatArr) else arr[uids]
+        if ('date' in name or '_day_' in name) and isinstance(arr, ss.FloatArr): # Dates (and the health system's days in bed), as days since the start
+            vals = (np.datetime64(start) + np.where(np.isnan(vals), 0, vals).astype('timedelta64[D]')).astype('datetime64[ns]')
+            vals[np.isnan(arr[uids])] = np.datetime64('NaT', 'ns') # As TLO's datetime64 values
+        cols[name] = vals
+    for i in range(len(uids)):
+        log.info(key=key, data={k: v[i] for k, v in cols.items()})
 
 
-class Labour(Module, GenericFirstAppointmentsMixin):
-    """This is module is responsible for the process of labour, birth and the immediate postnatal period (up until
-    48hrs post birth). This model has a number of core functions including; initiating the onset of labour for women on
-    their pre-determined due date (or prior to this for preterm labour/admission for delivery), applying the incidence
-     of a core set of maternal complications occurring in the intrapartum period and outcomes such as maternal death or
-     still birth, scheduling birth for women surviving labour and applying risk of complications and outcomes in the
-     postnatal period. Complications explicitly modelled in this module include obstructed labour, antepartum
-     haemorrhage, maternal infection and sepsis, progression of hypertensive disorders, uterine rupture and postpartum
-      haemorrhage. In addition to the natural history of labour this module manages care seeking for women in labour
-      (for delivery or following onset of complications at a home birth) and includes HSIs which represent
-      Skilled Birth Attendance at either Basic or Comprehensive level emergency obstetric care facilities.
-      Following birth this module manages postnatal care delivered via HSI_Labour_ReceivesPostnatalCheck and schedules
-      PostnatalWeekOneMaternalEvent which represents the start of a womans postnatal period.
-      """
-
-    def __init__(self, name=None):
-        super().__init__(name)
-
-        # First we define dictionaries which will store the current parameters of interest (to allow parameters to
-        # change between 2010 and 2020) and the linear models
-        self.current_parameters = dict()
-        self.la_linear_models = dict()
-
-        # This list contains the individual_ids of women in labour, used for testing
-        self.women_in_labour = list()
-
-        # These lists will contain possible complications and are used as checks
-        self.possible_intrapartum_complications = list()
-        self.possible_postpartum_complications = list()
-
-        # Counter for number of still_births (is reset in calls to report_summary_stats)
-        self.intrapartum_stillbirth_since_last_reset = 0
-
-        # Finally define a dictionary which will hold the required consumables for each intervention
-        self.item_codes_lab_consumables = dict()
-
+class Labour(MaternalModule):
+    """ Labour and birth, and the first postnatal check of mothers """
     INIT_DEPENDENCIES = {'Demography'}
-
     OPTIONAL_INIT_DEPENDENCIES = {'Stunting'}
-
-    ADDITIONAL_DEPENDENCIES = {
-        'PostnatalSupervisor', 'CareOfWomenDuringPregnancy', 'Lifestyle', 'PregnancySupervisor',
-        'HealthSystem', 'Contraception',
-        'NewbornOutcomes',
-    }
-
-    METADATA = {
-        Metadata.DISEASE_MODULE,
-        Metadata.USES_HEALTHSYSTEM,
-        Metadata.USES_HEALTHBURDEN,
-        Metadata.REPORTS_DISEASE_NUMBERS,
-    }
-    # Declare Causes of Death
-    CAUSES_OF_DEATH = {
-        'uterine_rupture': Cause(gbd_causes='Maternal disorders', label='Maternal Disorders'),
-        'intrapartum_sepsis': Cause(gbd_causes='Maternal disorders', label='Maternal Disorders'),
-        'antepartum_haemorrhage': Cause(gbd_causes='Maternal disorders', label='Maternal Disorders'),
-        'postpartum_sepsis': Cause(gbd_causes='Maternal disorders', label='Maternal Disorders'),
-        'postpartum_haemorrhage': Cause(gbd_causes='Maternal disorders', label='Maternal Disorders'),
-        'secondary_postpartum_haemorrhage': Cause(gbd_causes='Maternal disorders', label='Maternal Disorders'),
-        'severe_pre_eclampsia': Cause(gbd_causes='Maternal disorders', label='Maternal Disorders'),
-        'eclampsia': Cause(gbd_causes='Maternal disorders', label='Maternal Disorders')}
-
-    # Declare Causes of Disability
-    CAUSES_OF_DISABILITY = {
-        'maternal': Cause(gbd_causes='Maternal disorders', label='Maternal Disorders')
-    }
-
-    PARAMETERS = {
-        # n.b. Parameters are stored as LIST variables due to containing values to match both 2010 and 2015 data.
-
-        #  PARITY AT BASELINE...
-        'intercept_parity_lr2010': Parameter(
-            Types.LIST, 'intercept value for linear regression equation predicating womens parity at 2010 baseline'),
-        'effect_age_parity_lr2010': Parameter(
-            Types.LIST, 'effect of an increase in age by 1 year in the linear regression equation predicating '
-                        'womens parity at 2010 baseline'),
-        'effect_mar_stat_2_parity_lr2010': Parameter(
-            Types.LIST, 'effect of a change in marriage status from comparison (level 1) in the linear '
-                        'regression equation predicating womans parity at 2010 baseline'),
-        'effect_mar_stat_3_parity_lr2010': Parameter(
-            Types.LIST, 'effect of a change in marriage status from comparison (level 1) in the linear '
-                        'regression equation predicating womans parity at 2010 baseline'),
-        'effect_wealth_lev_4_parity_lr2010': Parameter(
-            Types.LIST, 'effect of an increase in wealth level in the linear regression equation predicating womans '
-                        'parity at 2010 base line'),
-        'effect_wealth_lev_3_parity_lr2010': Parameter(
-            Types.LIST, 'effect of an increase in wealth level in the linear regression equation predicating womans '
-                        'parity at 2010 base line'),
-        'effect_wealth_lev_2_parity_lr2010': Parameter(
-            Types.LIST, 'effect of an increase in wealth level in the linear regression equation predicating womans '
-                        'parity at 2010 base line'),
-        'effect_wealth_lev_1_parity_lr2010': Parameter(
-            Types.LIST, 'effect of an increase in wealth level in the linear regression equation predicating womans '
-                        'parity at 2010 base line'),
-        'effect_edu_lev_2_parity_lr2010': Parameter(
-            Types.LIST, 'effect of an increase in education level in the linear regression equation predicating womans '
-                        'parity at 2010 base line'),
-        'effect_edu_lev_3_parity_lr2010': Parameter(
-            Types.LIST, 'effect of an increase in education level in the linear regression equation predicating womans '
-                        'parity at 2010 base line'),
-        'effect_rural_parity_lr2010': Parameter(
-            Types.LIST, 'effect of rural living in the linear regression equation predicating womans parity at 2010 '
-                        'base line'),
-        'prob_previous_caesarean_at_baseline': Parameter(
-            Types.LIST, 'probability of previously having delivered via caesarean section at baseline'),
-
-        # POSTTERM RATE
-        'risk_post_term_labour': Parameter(
-            Types.LIST, 'risk of remaining pregnant past 42 weeks'),
-        'rr_potl_bmi_30_35': Parameter(
-            Types.LIST, 'effect of maternal BMI being between 30 and 35 on risk of post term labour'),
-        'rr_potl_bmi_35+': Parameter(
-            Types.LIST, 'effect of maternal BMI being between above 35 on risk of post term labour'),
-
-        # MISC...
-        'list_limits_for_defining_term_status': Parameter(
-            Types.LIST, 'List of number of days of gestation used to define term, early preterm, late preterm and '
-                        'post term delivery'),
-
-        # BIRTH WEIGHT...
-        'mean_birth_weights': Parameter(
-            Types.LIST, 'list of mean birth weights from gestational age at birth 24-41 weeks'),
-        'standard_deviation_birth_weights': Parameter(
-            Types.LIST, 'list of standard deviations associated with mean birth weights from gestational age at '
-                        'birth 24-41 weeks'),
-        'residual_prob_of_macrosomia': Parameter(
-            Types.LIST, 'probability that those allocated to be normal birth weight and above will be macrosomic '
-                        '(>4kg)'),
-
-        # OBSTRUCTED LABOUR....
-        'prob_obstruction_cpd': Parameter(
-            Types.LIST, 'risk of a woman developing obstructed labour secondary to cephalopelvic disproportion'),
-        'rr_obstruction_cpd_stunted_mother': Parameter(
-            Types.LIST, 'relative risk of obstruction secondary to CPD in mothers who are stunted'),
-        'rr_obstruction_foetal_macrosomia': Parameter(
-            Types.LIST, 'relative risk of obstruction secondary to CPD in mothers who are carrying a macrosomic '
-                        'foetus'),
-        'prob_obstruction_malpos_malpres': Parameter(
-            Types.LIST, 'risk of a woman developing obstructed labour secondary to malposition or malpresentation'),
-        'prob_obstruction_other': Parameter(
-            Types.LIST, 'risk of a woman developing obstructed labour secondary to other causes'),
-
-        # ANTEPARTUM HAEMORRHAGE...
-        'prob_placental_abruption_during_labour': Parameter(
-            Types.LIST, 'probability of a woman developing placental abruption during labour'),
-        'prob_aph_placenta_praevia_labour': Parameter(
-            Types.LIST, 'probability of a woman with placenta praevia experiencing an APH during labour'),
-        'prob_aph_placental_abruption_labour': Parameter(
-            Types.LIST, 'probability of a woman with placental abruption experiencing an APH during labour'),
-        'rr_placental_abruption_hypertension': Parameter(
-            Types.LIST, 'Relative risk of placental abruption in women with hypertension'),
-        'rr_placental_abruption_previous_cs': Parameter(
-            Types.LIST, 'Relative risk of placental abruption in women who delivered previously via caesarean section'),
-        'severity_maternal_haemorrhage': Parameter(
-            Types.LIST, 'probability a maternal hemorrhage is non-severe (<1000mls) or severe (>1000mls)'),
-        'cfr_aph': Parameter(
-            Types.LIST, 'case fatality rate for antepartum haemorrhage during labour'),
-
-        # MATERNAL INFECTION...
-        'prob_sepsis_chorioamnionitis': Parameter(
-            Types.LIST, 'risk of sepsis following chorioamnionitis infection'),
-        'rr_sepsis_chorio_prom': Parameter(
-            Types.LIST, 'relative risk of chorioamnionitis following PROM'),
-        'prob_sepsis_endometritis': Parameter(
-            Types.LIST, 'risk of sepsis following endometritis'),
-        'rr_sepsis_endometritis_post_cs': Parameter(
-            Types.LIST, 'relative risk of endometritis following caesarean delivery'),
-        'prob_sepsis_urinary_tract': Parameter(
-            Types.LIST, 'risk of sepsis following urinary tract infection'),
-        'prob_sepsis_skin_soft_tissue': Parameter(
-            Types.LIST, 'risk of sepsis following skin or soft tissue infection'),
-        'rr_sepsis_sst_post_cs': Parameter(
-            Types.LIST, 'relative risk of skin/soft tissue sepsis following caesarean delivery'),
-        'cfr_sepsis': Parameter(
-            Types.LIST, 'case fatality rate for sepsis during labour'),
-        'cfr_pp_sepsis': Parameter(
-            Types.LIST, 'case fatality rate for sepsis following delivery'),
-
-        # UTERINE RUPTURE...
-        'prob_uterine_rupture': Parameter(
-            Types.LIST, 'probability of a uterine rupture during labour'),
-        'rr_ur_parity_2': Parameter(
-            Types.LIST, 'relative risk of uterine rupture in women who have delivered 2 times previously'),
-        'rr_ur_parity_3_or_4': Parameter(
-            Types.LIST, 'relative risk of uterine rupture in women who have delivered 3-4 times previously'),
-        'rr_ur_parity_5+': Parameter(
-            Types.LIST, 'relative risk of uterine rupture in women who have delivered > 5 times previously'),
-        'rr_ur_prev_cs': Parameter(
-            Types.LIST, 'relative risk of uterine rupture in women who have previously delivered via caesarean '
-                        'section'),
-        'rr_ur_obstructed_labour': Parameter(
-            Types.LIST,
-            'relative risk of uterine rupture in women who have been in obstructed labour'),
-        'cfr_uterine_rupture': Parameter(
-            Types.LIST, 'case fatality rate for uterine rupture in labour'),
-
-        # HYPERTENSIVE DISORDERS...
-        'prob_progression_gest_htn': Parameter(
-            Types.LIST, 'probability of gestational hypertension progressing to severe gestational hypertension'
-                        'during/after labour'),
-        'prob_progression_severe_gest_htn': Parameter(
-            Types.LIST, 'probability of severe gestational hypertension progressing to severe pre-eclampsia '
-                        'during/after labour'),
-        'prob_progression_mild_pre_eclamp': Parameter(
-            Types.LIST, 'probability of mild pre-eclampsia progressing to severe pre-eclampsia during/after labour'),
-        'prob_progression_severe_pre_eclamp': Parameter(
-            Types.LIST, 'probability of severe pre-eclampsia progressing to eclampsia during/after labour'),
-        'cfr_eclampsia': Parameter(
-            Types.LIST, 'case fatality rate for eclampsia during labours'),
-        'cfr_severe_pre_eclamp': Parameter(
-            Types.LIST, 'case fatality rate for severe pre eclampsia during labour'),
-        'cfr_pp_eclampsia': Parameter(
-            Types.LIST, 'case fatality rate for eclampsia following delivery'),
-
-        # INTRAPARTUM STILLBIRTH...
-        'prob_ip_still_birth': Parameter(
-            Types.LIST, 'baseline probability of intrapartum still birth'),
-        'rr_still_birth_maternal_death': Parameter(
-            Types.LIST, 'relative risk of still birth in mothers who have died during labour'),
-        'rr_still_birth_ur': Parameter(
-            Types.LIST, 'relative risk of still birth in mothers experiencing uterine rupture'),
-        'rr_still_birth_ol': Parameter(
-            Types.LIST, 'relative risk of still birth in mothers experiencing obstructed labour'),
-        'rr_still_birth_aph': Parameter(
-            Types.LIST, 'relative risk of still birth in mothers experiencing antepartum haemorrhage'),
-        'rr_still_birth_hypertension': Parameter(
-            Types.LIST, 'relative risk of still birth in mothers experiencing hypertension'),
-        'rr_still_birth_sepsis': Parameter(
-            Types.LIST, 'relative risk of still birth in mothers experiencing intrapartum sepsis'),
-        'rr_still_birth_multiple_pregnancy': Parameter(
-            Types.LIST, 'relative risk of still birth in mothers pregnant with twins'),
-        'prob_both_twins_ip_still_birth': Parameter(
-            Types.LIST, 'probability that if this mother will experience still birth, and she is pregnant with twins, '
-                        'that neither baby will survive'),
-
-        # POSTPARTUM HAEMORRHAGE...
-        'prob_pph_uterine_atony': Parameter(
-            Types.LIST, 'risk of pph after experiencing uterine atony'),
-        'rr_pph_ua_hypertension': Parameter(
-            Types.LIST, 'relative risk risk of pph after secondary to uterine atony in hypertensive women'),
-        'rr_pph_ua_multiple_pregnancy': Parameter(
-            Types.LIST, 'relative risk risk of pph after secondary to uterine atony in women pregnant with twins'),
-        'rr_pph_ua_placental_abruption': Parameter(
-            Types.LIST, 'relative risk risk of pph after secondary to uterine atony in women with placental abruption'),
-        'rr_pph_ua_macrosomia': Parameter(
-            Types.LIST, 'relative risk risk of pph after secondary to uterine atony in women with macrosomic foetus'),
-        'rr_pph_ua_diabetes': Parameter(
-            Types.LIST, 'risk of pph after experiencing uterine atony'),
-        'prob_pph_retained_placenta': Parameter(
-            Types.LIST, 'risk of pph after experiencing retained placenta'),
-        'prob_pph_other_causes': Parameter(
-            Types.LIST, 'risk of pph after experiencing other pph causes'),
-        'cfr_pp_pph': Parameter(
-            Types.LIST, 'case fatality rate for postpartum haemorrhage'),
-        'rr_death_from_haem_with_anaemia': Parameter(
-            Types.LIST, 'relative risk increase of death in women who are anaemic at time of PPH'),
-
-        # CARE SEEKING FOR HEALTH CENTRE DELIVERY...
-        'odds_deliver_in_health_centre': Parameter(
-            Types.LIST, 'odds of a woman delivering in a health centre compared to a hospital'),
-        'rrr_hc_delivery_age_20_24': Parameter(
-            Types.LIST, 'relative risk ratio for a woman aged 20-24 delivering in a health centre compared to a '
-                        'hospital'),
-        'rrr_hc_delivery_age_25_29': Parameter(
-            Types.LIST, 'relative risk ratio for a woman aged 25-29 delivering in a health centre compared to a '
-                        'hospital'),
-        'rrr_hc_delivery_age_30_34': Parameter(
-            Types.LIST, 'relative risk ratio for a woman aged 30-34 delivering in a health centre compared to a '
-                        'hospital'),
-        'rrr_hc_delivery_age_35_39': Parameter(
-            Types.LIST, 'relative risk ratio for a woman aged 35-39 delivering in a health centre compared to a '
-                        'hospital'),
-        'rrr_hc_delivery_age_40_44': Parameter(
-            Types.LIST, 'relative risk ratio for a woman aged 40-44 delivering in a health centre compared to a '
-                        'hospital'),
-        'rrr_hc_delivery_age_45_49': Parameter(
-            Types.LIST, 'relative risk ratio for a woman aged 45-49 delivering in a health centre compared to a '
-                        'hospital'),
-        'rrr_hc_delivery_wealth_4': Parameter(
-            Types.LIST, 'relative risk ratio of a woman at wealth level 4 delivering at health centre compared to a '
-                        'hospital'),
-        'rrr_hc_delivery_wealth_3': Parameter(
-            Types.LIST, 'relative risk ratio of a woman at wealth level 3 delivering at health centre compared to a '
-                        'hospital'),
-        'rrr_hc_delivery_wealth_2': Parameter(
-            Types.LIST, 'relative risk ratio of a woman at wealth level 2 delivering at health centre compared to a '
-                        'hospital'),
-        'rrr_hc_delivery_wealth_1': Parameter(
-            Types.LIST, 'relative risk ratio of a woman at wealth level 1 delivering at health centre compared to a '
-                        'hospital'),
-        'rrr_hc_delivery_parity_3_to_4': Parameter(
-            Types.LIST, 'relative risk ratio for a woman with a parity of 3-4 delivering in a health centre compared to'
-                        'a hospital'),
-        'rrr_hc_delivery_parity_>4': Parameter(
-            Types.LIST, 'relative risk ratio of a woman with a parity >4 delivering in health centre compared to a '
-                        'hospital'),
-        'rrr_hc_delivery_rural': Parameter(
-            Types.LIST, 'relative risk ratio of a married woman delivering in a health centre compared to a hospital'),
-        'rrr_hc_delivery_married': Parameter(
-            Types.LIST, 'relative risk ratio of a married woman delivering in a health centre compared to a hospital'),
-
-        # CARE SEEKING FOR HOME BIRTH...
-        'odds_deliver_at_home': Parameter(
-            Types.LIST, 'odds of a woman delivering at home compared to a hospital'),
-        'rrr_hb_delivery_age_20_24': Parameter(
-            Types.LIST, 'relative risk ratio for a woman aged 20-24 delivering at home compared to a '
-                        'hospital'),
-        'rrr_hb_delivery_age_25_29': Parameter(
-            Types.LIST, 'relative risk ratio for a woman aged 25-29 delivering at home compared to a '
-                        'hospital'),
-        'rrr_hb_delivery_age_30_34': Parameter(
-            Types.LIST, 'relative risk ratio for a woman aged 30-34 delivering at home compared to a '
-                        'hospital'),
-        'rrr_hb_delivery_age_35_39': Parameter(
-            Types.LIST, 'relative risk ratio for a woman aged 35-39 delivering at home compared to a '
-                        'hospital'),
-        'rrr_hb_delivery_age_40_44': Parameter(
-            Types.LIST, 'relative risk ratio for a woman aged 40-44 delivering at home compared to a hospital'),
-        'rrr_hb_delivery_age_45_49': Parameter(
-            Types.LIST, 'relative risk ratio for a woman aged 45-49 delivering at home compared to a hospital'),
-        'rrr_hb_delivery_rural': Parameter(
-            Types.LIST, 'relative risk ratio of a rural delivering at home compared to a hospital'),
-        'rrr_hb_delivery_primary_education': Parameter(
-            Types.LIST, 'relative risk ratio of a woman with a primary education delivering at home compared to a '
-                        'hospital'),
-        'rrr_hb_delivery_secondary_education': Parameter(
-            Types.LIST, 'relative risk ratio of a woman with a secondary education delivering at home compared to a '
-                        'hospital'),
-        'rrr_hb_delivery_wealth_4': Parameter(
-            Types.LIST, 'relative risk ratio of a woman at wealth level 4 delivering at home compared to a '
-                        'hospital'),
-        'rrr_hb_delivery_wealth_3': Parameter(
-            Types.LIST, 'relative risk ratio of a woman at wealth level 3 delivering at home compared to a '
-                        'hospital'),
-        'rrr_hb_delivery_wealth_2': Parameter(
-            Types.LIST, 'relative risk ratio of a woman at wealth level 2 delivering at home compared to a '
-                        'hospital'),
-        'rrr_hb_delivery_wealth_1': Parameter(
-            Types.LIST, 'relative risk ratio of a woman at wealth level 1 delivering at home compared to a '
-                        'hospital'),
-        'rrr_hb_delivery_parity_3_to_4': Parameter(
-            Types.LIST, 'relative risk ratio for a woman with a parity of 3-4 delivering at home compared to'
-                        'a hospital'),
-        'rrr_hb_delivery_parity_>4': Parameter(
-            Types.LIST, 'relative risk ratio of a woman with a parity >4 delivering at home compared to a '
-                        'hospital'),
-        'rrr_hb_delivery_married': Parameter(
-            Types.LIST, 'relative risk ratio of a married woman delivering in a home compared to a hospital'),
-
-        'probability_delivery_hospital': Parameter(
-            Types.LIST, 'probability of delivering in a hospital'),
-
-        # PNC CHECK...
-        'prob_timings_pnc': Parameter(
-            Types.LIST, 'probabilities that a woman who will receive a PNC check will receive care <48hrs post birth '
-                        'or > 48hrs post birth'),
-        'odds_will_attend_pnc': Parameter(
-            Types.LIST, 'baseline odss a woman will seek PNC for her and her newborn following delivery'),
-        'or_pnc_age_30_35': Parameter(
-            Types.LIST, 'odds ratio for women aged 30-35 attending PNC'),
-        'or_pnc_age_>35': Parameter(
-            Types.LIST, 'odds ratio for women aged > 35 attending PNC'),
-        'or_pnc_rural': Parameter(
-            Types.LIST, 'odds ratio for women who live rurally attending PNC'),
-        'or_pnc_wealth_level_1': Parameter(
-            Types.LIST, 'odds ratio for women from the highest wealth level attending PNC'),
-        'or_pnc_anc4+': Parameter(
-            Types.LIST, 'odds ratio for women who attended ANC4+ attending PNC'),
-        'or_pnc_caesarean_delivery': Parameter(
-            Types.LIST, 'odds ratio for women who delivered by caesarean attending PNC'),
-        'or_pnc_facility_delivery': Parameter(
-            Types.LIST, 'odds ratio for women who delivered in a health facility attending PNC'),
-        'or_pnc_parity_>4': Parameter(
-            Types.LIST, 'odds ratio for women with a parity of >4 attending PNC'),
-        'probs_of_attending_pn_event_by_day': Parameter(
-            Types.LIST, 'probabilities used in a weighted random draw to determine when a woman will attend the '
-                        'postnatal event'),
-
-        # EMERGENCY CARE SEEKING...
-        'prob_careseeking_for_complication': Parameter(
-            Types.LIST, 'probability of a woman seeking skilled assistance after developing a complication at a '
-                        'home birth'),
-        'prob_careseeking_for_complication_pn': Parameter(
-            Types.LIST, 'probability of a woman seeking skilled assistance after developing a postnatal complication '
-                        'following a home birth'),
-        'test_care_seeking_probs': Parameter(
-            Types.LIST, 'dummy probabilities of delivery care seeking used in testing'),
-
-        # TREATMENT PARAMETERS...
-        'prob_delivery_modes_ec': Parameter(
-            Types.LIST, 'probabilities that a woman admitted with eclampsia will deliver normally, via caesarean or '
-                        'via assisted vaginal delivery'),
-        'prob_delivery_modes_spe': Parameter(
-            Types.LIST, 'probabilities that a woman admitted with severe pre-eclampsia will deliver normally, via '
-                        'caesarean or via assisted vaginal delivery'),
-        'residual_prob_avd': Parameter(
-            Types.LIST, 'probabilities that a woman will deliver via assisted vaginal delivery for an indication not '
-                        'explicitly modelled'),
-        'residual_prob_caesarean': Parameter(
-            Types.LIST, 'probabilities that a woman will deliver via caesarean section for an indication not '
-                        'explicitly modelled'),
-        'prob_adherent_ifa': Parameter(
-            Types.LIST, 'probability that a woman started on postnatal IFA will be adherent'),
-        'effect_of_ifa_for_resolving_anaemia': Parameter(
-            Types.LIST, 'relative effect of iron and folic acid on anaemia status'),
-        'number_ifa_tablets_required_postnatally': Parameter(
-            Types.LIST, 'total number of iron and folic acid tablets required during postnatal period'),
-        'treatment_effect_maternal_infection_clean_delivery': Parameter(
-            Types.LIST, 'Effect of clean delivery practices on risk of maternal infection'),
-        'treatment_effect_maternal_chorio_abx_prom': Parameter(
-            Types.LIST, 'Relative effect of antibiotics for premature rupture of membranes on maternal risk of '
-                        'chorioamnionitis prior to birth'),
-        'treatment_effect_amtsl': Parameter(
-            Types.LIST, 'relative risk of severe postpartum haemorrhage following active management of the third '
-                        'stage of labour'),
-        'prob_haemostatis_uterotonics': Parameter(
-            Types.LIST, 'probability of uterotonics stopping a postpartum haemorrhage due to uterine atony '),
-        'prob_successful_manual_removal_placenta': Parameter(
-            Types.LIST, 'probability of manual removal of retained products arresting a post partum haemorrhage'),
-        'success_rate_pph_surgery': Parameter(
-            Types.LIST, 'probability of surgery for postpartum haemorrhage being successful'),
-        'pph_treatment_effect_surg_md': Parameter(
-            Types.LIST, 'effect of surgery on maternal death due to postpartum haemorrhage'),
-        'pph_treatment_effect_hyst_md': Parameter(
-            Types.LIST, 'effect of hysterectomy on maternal death due to postpartum haemorrhage'),
-        'pph_bt_treatment_effect_md': Parameter(
-            Types.LIST, 'effect of blood transfusion treatment for postpartum haemorrhage on risk of maternal death'),
-        'sepsis_treatment_effect_md': Parameter(
-            Types.LIST, 'effect of treatment for sepsis on risk of maternal death'),
-        'success_rate_uterine_repair': Parameter(
-            Types.LIST, 'probability repairing a ruptured uterus surgically'),
-        'prob_successful_assisted_vaginal_delivery': Parameter(
-            Types.LIST, 'probability of successful assisted vaginal delivery'),
-        'ur_repair_treatment_effect_md': Parameter(
-            Types.LIST, 'effect of surgical uterine repair treatment for uterine rupture on risk of maternal death'),
-        'ur_treatment_effect_bt_md': Parameter(
-            Types.LIST, 'effect of blood transfusion treatment for uterine rupture on risk of maternal death'),
-        'ur_hysterectomy_treatment_effect_md': Parameter(
-            Types.LIST, 'effect of blood hysterectomy for uterine rupture on risk of maternal death'),
-        'eclampsia_treatment_effect_severe_pe': Parameter(
-            Types.LIST, 'effect of treatment for severe pre eclampsia on risk of eclampsia'),
-        'eclampsia_treatment_effect_md': Parameter(
-            Types.LIST, 'effect of treatment for eclampsia on risk of maternal death'),
-        'anti_htns_treatment_effect_md': Parameter(
-            Types.LIST, 'effect of IV anti hypertensive treatment on risk of death secondary to severe pre-eclampsia/'
-                        'eclampsia stillbirth'),
-        'anti_htns_treatment_effect_progression': Parameter(
-            Types.LIST,
-            'effect of IV anti hypertensive treatment on risk of progression from mild to severe gestational'
-            ' hypertension'),
-        'aph_bt_treatment_effect_md': Parameter(
-            Types.LIST, 'effect of blood transfusion treatment for antepartum haemorrhage on risk of maternal death'),
-        'treatment_effect_blood_transfusion_anaemia': Parameter(
-            Types.LIST, 'effect of blood transfusion treatment for severe anaemia'),
-        'aph_cs_treatment_effect_md': Parameter(
-            Types.LIST, 'effect of caesarean section for antepartum haemorrhage on risk of maternal death'),
-        'treatment_effect_avd_still_birth': Parameter(
-            Types.LIST, 'effect of assisted vaginal delivery on risk of intrapartum still birth'),
-        'treatment_effect_cs_still_birth': Parameter(
-            Types.LIST, 'effect of caesarean section delivery on risk of intrapartum still birth'),
-
-        # HEALTH CARE WORKER AVAILABILITY AND COMPETENCE...
-        'prob_hcw_avail_iv_abx': Parameter(
-            Types.LIST, 'average probability that a health facility providing EmONC care has a HCW available that can'
-                        ' delivery signal function - parenteral antibiotics'),
-        'prob_hcw_avail_uterotonic': Parameter(
-            Types.LIST, 'average probability that a health facility providing EmONC care has a HCW available that can'
-                        ' delivery signal function - parenteral uterotonics'),
-        'prob_hcw_avail_anticonvulsant': Parameter(
-            Types.LIST, 'average probability that a health facility providing EmONC care has a HCW available that can'
-                        ' delivery signal function - parenteral anticonvulsants'),
-        'prob_hcw_avail_man_r_placenta': Parameter(
-            Types.LIST, 'average probability that a health facility providing EmONC care has a HCW available that can'
-                        ' delivery signal function - manual removal of retained placenta'),
-        'prob_hcw_avail_avd': Parameter(
-            Types.LIST, 'average probability that a health facility providing EmONC care has a HCW available that can'
-                        ' delivery signal function - assisted vaginal delivery'),
-        'prob_hcw_avail_blood_tran': Parameter(
-            Types.LIST, 'average probability that a health facility providing EmONC care has a HCW available that can'
-                        ' delivery signal function - blood transfusion'),
-        'prob_hcw_avail_surg': Parameter(
-            Types.LIST, 'average probability that a health facility providing EmONC care has a HCW available that can'
-                        ' delivery signal function - obstetric surgery'),
-        'prob_hcw_avail_retained_prod': Parameter(
-            Types.LIST, 'average probability that a health facility providing EmONC care has a HCW available that can'
-                        ' delivery signal function - removal of retained products of conception'),
-        'prob_hcw_avail_neo_resus': Parameter(
-            Types.LIST, 'average probability that a health facility providing EmONC care has a HCW available that can'
-                        ' delivery signal function - neonatal resuscitation'),
-
-        'mean_hcw_competence_hc': Parameter(
-            Types.LIST, 'mean competence of HCW at delivering EmONC care at a health centre. A draw below this level '
-                        'prevents intervention delivery'),
-        'mean_hcw_competence_hp': Parameter(
-            Types.LIST, 'mean competence of HCW at delivering EmONC care at a hospital. A draw below this level '
-                        'prevents intervention delivery'),
-
-        'prob_intervention_delivered_anaemia_assessment_pnc': Parameter(
-            Types.LIST, 'probability a woman will have their Hb levels checked during PNC given that the HSI has ran '
-                        'and the consumables are available (proxy for clinical quality)'),
-
-        # ANALYSIS PARAMETERS
-        'analysis_year': Parameter(
-            Types.INT, 'Year on which changes in parameters as part of analysis should be enacted (1st day, '
-                       '1st month)'),
-        'la_analysis_in_progress': Parameter(
-            Types.BOOL, 'Used within the pregnancy_helper_function to signify that labour/postnatal '
-                        'analysis is currently being conducted'),
-        'alternative_bemonc_availability': Parameter(
-            Types.BOOL, 'parameter used in analysis to allow manipulation of coverage of BEmONC interventions'),
-        'alternative_cemonc_availability': Parameter(
-            Types.BOOL, 'parameter used in analysis to allow manipulation of coverage of CEmONC interventions'),
-        'bemonc_availability': Parameter(
-            Types.REAL, 'set probability of BEmONC intervention being delivered during analysis'),
-        'cemonc_availability': Parameter(
-            Types.REAL, 'set probability of CEmONC intervention being delivered during analysis'),
-        'bemonc_cons_availability': Parameter(
-            Types.REAL, 'set probability of BEmONC consumables being available'),
-        'cemonc_cons_availability': Parameter(
-            Types.REAL, 'set probability of CEmONC consumables being available'),
-        'alternative_pnc_coverage': Parameter(
-            Types.BOOL, 'Signals within the analysis event that an alternative level of PNC coverage has been '
-                        'determined following the events run'),
-        'alternative_pnc_quality': Parameter(
-            Types.BOOL, 'Signals within the analysis event that an alternative level of PNC quality has been '
-                        'determined following the events run'),
-        'pnc_availability_odds': Parameter(
-            Types.REAL, 'Target odds of maternal PNC coverage when analysis is being conducted - only applied if'
-                        'alternative_pnc_coverage is true'),
-        'pnc_availability_probability': Parameter(
-            Types.REAL, 'Target probability of quality/consumables when analysis is being conducted - only applied if '
-                        'alternative_pnc_coverage is true'),
-        'sba_sens_analysis_max': Parameter(
-            Types.BOOL, 'Signals that max coverage of SBA is being forced for sensitivity analysis'),
-        'pnc_sens_analysis_max': Parameter(
-            Types.BOOL, 'Signals that max coverage of PNC is being forced for sensitivity analysis'),
-        'pnc_sens_analysis_min': Parameter(
-            Types.BOOL, 'Signals that min coverage of SBA is being forced for sensitivity analysis'),
-
-        # AGE LIMITS FOR REPRODUCTIVE HEALTH
-        'min_reproductive_age': Parameter(
-            Types.INT, 'Minimum age for women to be considered of reproductive age'),
-        'max_reproductive_age': Parameter(
-            Types.INT, 'Maximum age for women to be considered of reproductive age'),
-
-        # BIRTH WEIGHT THRESHOLDS (in grams)
-        'birth_weight_threshold_macrosomia': Parameter(
-            Types.INT, 'Birth weight threshold for macrosomia classification (grams)'),
-        'birth_weight_threshold_normal': Parameter(
-            Types.INT, 'Birth weight threshold for normal vs low birth weight classification (grams)'),
-        'birth_weight_threshold_low': Parameter(
-            Types.INT, 'Birth weight threshold for low vs very low birth weight classification (grams)'),
-        'birth_weight_threshold_very_low': Parameter(
-            Types.INT, 'Birth weight threshold for very low vs extremely low birth weight classification (grams)'),
-
-        # EVENT SCHEDULING DELAYS (in days)
-        'hsi_event_standard_delay_window': Parameter(
-            Types.INT, 'Standard delay window in days for scheduling HSI events'),
-        'delivery_event_delay_window': Parameter(
-            Types.INT, 'Delay window in days for scheduling delivery events'),
-        'death_stillbirth_event_delay': Parameter(
-            Types.INT, 'Delay in days for scheduling death and stillbirth events'),
-        'birth_event_delay': Parameter(
-            Types.INT, 'Delay in days for scheduling birth event'),
-
-        # PREGNANCY DURATION CHECK
-        'max_estimated_pregnancy_duration_days': Parameter(
-            Types.INT, 'Maximum estimated pregnancy duration in days for validation checks'),
-
-        # BEDDAYS FOOTPRINT
-        'beddays_regular_delivery': Parameter(
-            Types.INT, 'Beddays required for regular maternity delivery'),
-        'beddays_extended_delivery': Parameter(
-            Types.INT, 'Beddays required for extended maternity delivery'),
-
-        # DIAGNOSTIC AND ANALYSIS PARAMETERS
-        'anemia_diagnostic_sensitivity': Parameter(
-            Types.REAL, 'Sensitivity for anemia diagnostic test'),
-        'prob_timings_pnc_<48_scenario': Parameter(
-            Types.LIST, 'probabilities that a woman who will receive a PNC check will receive care '
-                        '< 48hrs post birth scenario set to 1'),
-        'prob_timings_pnc_newborns_<48_scenario': Parameter(
-            Types.LIST, 'probabilities that a woman who will receive a PNC check newborn will receive care '
-                        '< 48hrs post birth scenario set to 1'),
-        'home_delivery_sens_analysis_prob': Parameter(
-            Types.REAL, 'Probability for home delivery in sensitivity analysis'),
-    }
-
-    PROPERTIES = {
-        'la_due_date_current_pregnancy': Property(Types.DATE, 'The date on which a newly pregnant woman is scheduled to'
-                                                              ' go into labour'),
-        'la_currently_in_labour': Property(Types.BOOL, 'whether this woman is currently in labour'),
-        'la_intrapartum_still_birth': Property(Types.BOOL, 'whether this womans most recent pregnancy has ended '
-                                                           'in a stillbirth'),
-        'la_parity': Property(Types.REAL, 'total number of previous deliveries'),
-        'la_previous_cs_delivery': Property(Types.INT, 'total number of previous deliveries'),
-        'la_obstructed_labour': Property(Types.BOOL, 'Whether this woman is experiencing obstructed labour'),
-        'la_placental_abruption': Property(Types.BOOL, 'whether the woman has experienced placental abruption'),
-        'la_antepartum_haem': Property(Types.CATEGORICAL, 'whether the woman has experienced an antepartum haemorrhage'
-                                                          ' in this delivery and it severity',
-                                       categories=['none', 'mild_moderate', 'severe']),
-
-        'la_uterine_rupture': Property(Types.BOOL, 'whether the woman has experienced uterine rupture in this '
-                                                   'delivery'),
-        'la_uterine_rupture_treatment': Property(Types.BOOL, 'whether this womans uterine rupture has been treated'),
-        'la_sepsis': Property(Types.BOOL, 'whether this woman has developed sepsis due to an intrapartum infection'),
-        'la_sepsis_pp': Property(Types.BOOL, 'whether this woman has developed sepsis due to a postpartum infection'),
-        'la_sepsis_treatment': Property(Types.BOOL, 'If this woman has received treatment for maternal sepsis'),
-        'la_eclampsia_treatment': Property(Types.BOOL, 'whether this womans eclampsia has been treated'),
-        'la_severe_pre_eclampsia_treatment': Property(Types.BOOL, 'whether this woman has been treated for severe '
-                                                                  'pre-eclampsia'),
-        'la_maternal_hypertension_treatment': Property(Types.BOOL, 'whether this woman has been treated for maternal '
-                                                                   'hypertension'),
-        'la_gest_htn_on_treatment': Property(Types.BOOL, 'whether this woman has is receiving regular '
-                                                         'antihypertensives'),
-        'la_postpartum_haem': Property(Types.BOOL, 'whether the woman has experienced an postpartum haemorrhage in this'
-                                                   'delivery'),
-        'la_postpartum_haem_treatment': Property(Types.BITSET, ' Treatment for received for postpartum haemorrhage '
-                                                               '(bitset)'),
-        'la_has_had_hysterectomy': Property(Types.BOOL, 'whether this woman has had a hysterectomy as treatment for a '
-                                                        'complication of labour, and therefore is unable to conceive'),
-        'la_date_most_recent_delivery': Property(Types.DATE, 'date of on which this mother last delivered'),
-        'la_is_postpartum': Property(Types.BOOL, 'Whether a woman is in the postpartum period, from delivery until '
-                                                 'day +42 (6 weeks)'),
-        'la_pn_checks_maternal': Property(Types.INT, 'Number of postnatal checks this woman has received'),
-        'la_iron_folic_acid_postnatal': Property(Types.BOOL, 'Whether a woman is receiving iron and folic acid during '
-                                                             'the postnatal period'),
-    }
-
-    def read_parameters(self, resourcefilepath: Optional[Path] = None):
-        parameter_dataframe = read_csv_files(resourcefilepath / 'ResourceFile_LabourSkilledBirth'
-                                                                          'Attendance',
-                                            files='parameter_values')
-        self.load_parameters_from_dataframe(parameter_dataframe)
-
-    def initialise_population(self, population):
-        df = population.props
-
-        # For the first period (2010-2015) we use the first value in each list as a parameter
-        pregnancy_helper_functions.update_current_parameter_dictionary(self, list_position=0)
-
-        params = self.current_parameters
-
-        df.loc[df.is_alive, 'la_currently_in_labour'] = False
-        df.loc[df.is_alive, 'la_intrapartum_still_birth'] = False
-        df.loc[df.is_alive, 'la_parity'] = 0
-        df.loc[df.is_alive, 'la_previous_cs_delivery'] = 0
-        df.loc[df.is_alive, 'la_due_date_current_pregnancy'] = pd.NaT
-        df.loc[df.is_alive, 'la_obstructed_labour'] = False
-        df.loc[df.is_alive, 'la_placental_abruption'] = False
-        df.loc[df.is_alive, 'la_antepartum_haem'] = 'none'
-        df.loc[df.is_alive, 'la_uterine_rupture'] = False
-        df.loc[df.is_alive, 'la_uterine_rupture_treatment'] = False
-        df.loc[df.is_alive, 'la_sepsis'] = False
-        df.loc[df.is_alive, 'la_sepsis_pp'] = False
-        df.loc[df.is_alive, 'la_sepsis_treatment'] = False
-        df.loc[df.is_alive, 'la_eclampsia_treatment'] = False
-        df.loc[df.is_alive, 'la_severe_pre_eclampsia_treatment'] = False
-        df.loc[df.is_alive, 'la_maternal_hypertension_treatment'] = False
-        df.loc[df.is_alive, 'la_gest_htn_on_treatment'] = False
-        df.loc[df.is_alive, 'la_postpartum_haem'] = False
-        df.loc[df.is_alive, 'la_postpartum_haem_treatment'] = 0
-        df.loc[df.is_alive, 'la_has_had_hysterectomy'] = False
-        df.loc[df.is_alive, 'la_date_most_recent_delivery'] = pd.NaT
-        df.loc[df.is_alive, 'la_is_postpartum'] = False
-        df.loc[df.is_alive, 'la_pn_checks_maternal'] = 0
-        df.loc[df.is_alive, 'la_iron_folic_acid_postnatal'] = False
-
-        #  we store different potential treatments for postpartum haemorrhage via bistet
-        self.pph_treatment = BitsetHandler(self.sim.population, 'la_postpartum_haem_treatment',
-                                           ['manual_removal_placenta', 'surgery', 'hysterectomy'])
-
-        #  ----------------------------ASSIGNING PARITY AT BASELINE --------------------------------------------------
-        # This equation predicts the parity of each woman at baseline (who is of reproductive age)
-        parity_equation = LinearModel.custom(labour_lm.predict_parity, parameters=params)
-
-        # We assign parity to all women of reproductive age at baseline
-        reproductive_mask = (df.is_alive & (df.sex == 'F') &
-                            (df.age_years > params['min_reproductive_age']))
-        df.loc[reproductive_mask, 'la_parity'] = \
-            parity_equation.predict(df.loc[reproductive_mask])
-
-        if not (df.loc[reproductive_mask, 'la_parity'] >= 0).all().all():
-            logger.info(key='error', data='Parity was calculated incorrectly at initialisation')
-
-        #  ----------------------- ASSIGNING PREVIOUS CS DELIVERY AT BASELINE -----------------------------------------
-        # This equation determines the proportion of women at baseline who have previously delivered via caesarean
-        # section
-        reproductive_age_women = \
-            (df.is_alive & (df.sex == 'F') &
-             (df.age_years > params['min_reproductive_age']) &
-             (df.age_years < params['max_reproductive_age']) &
-             (df.la_parity > 0))
-
-        previous_cs = pd.Series(
-            self.rng.random_sample(len(reproductive_age_women.loc[reproductive_age_women])) <
-            self.current_parameters['prob_previous_caesarean_at_baseline'],
-            index=reproductive_age_women.loc[reproductive_age_women].index)
-
-        df.loc[previous_cs.loc[previous_cs].index, 'la_previous_cs_delivery'] = 1
-
-    def get_and_store_labour_item_codes(self):
-        """
-        This function defines the required consumables for each intervention delivered during this module and stores
-        them in a module level dictionary called within HSIs
-         """
-        ic = self.sim.modules['HealthSystem'].get_item_code_from_item_name
-
-        # ---------------------------------- BLOOD TEST EQUIPMENT ---------------------------------------------------
-        self.item_codes_lab_consumables['blood_test_equipment'] = \
-            {ic('Blood collecting tube, 5 ml'): 1,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1
-             }
-        # ---------------------------------- IV DRUG ADMIN EQUIPMENT  -------------------------------------------------
-        self.item_codes_lab_consumables['iv_drug_equipment'] = \
-            {ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1
-             }
-
-        # ------------------------------------------ FULL BLOOD COUNT -------------------------------------------------
-        self.item_codes_lab_consumables['full_blood_count'] = {ic('Complete blood count'): 1}
-
-        # -------------------------------------------- DELIVERY ------------------------------------------------------
-        # assuming CDK has blade, soap, cord tie
-        self.item_codes_lab_consumables['delivery_core'] = \
-            {ic('Clean delivery kit'): 1,
-             ic('Chlorhexidine 1.5% solution_5_CMST'): 20,
-             }
-
-        self.item_codes_lab_consumables['delivery_optional'] = \
-            {ic('Gauze, absorbent 90cm x 40m_each_CMST'): 30,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1,
-             ic('Paracetamol, tablet, 500 mg'): 8000
-             }
-
-        # -------------------------------------------- CAESAREAN DELIVERY ------------------------------------------
-        self.item_codes_lab_consumables['caesarean_delivery_core'] = \
-            {ic('Halothane (fluothane)_250ml_CMST'): 100,
-             ic('Ceftriaxone 1g, PFR_each_CMST'): 2,
-             ic('Metronidazole 200mg_1000_CMST'): 1,  # todo: replace
-             }
-
-        self.item_codes_lab_consumables['caesarean_delivery_optional'] = \
-            {ic('Scalpel blade size 22 (individually wrapped)_100_CMST'): 1,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Sodium chloride, injectable solution, 0,9 %, 500 ml'): 2000,
-             ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1,
-             ic('Foley catheter'): 1,
-             ic('Bag, urine, collecting, 2000 ml'): 1,
-             ic('Paracetamol, tablet, 500 mg'): 8000,
-             ic('Declofenac injection_each_CMST'): 2,
-             ic("ringer's lactate (Hartmann's solution), 1000 ml_12_IDA"): 2000,
-             }
-
-        # -------------------------------------------- OBSTETRIC SURGERY ----------------------------------------------
-        self.item_codes_lab_consumables['obstetric_surgery_core'] = \
-            {ic('Halothane (fluothane)_250ml_CMST'): 100,
-             ic('Ceftriaxone 1g, PFR_each_CMST'): 2,
-             ic('Metronidazole 200mg_1000_CMST'): 1,  # todo: replace
-             }
-
-        self.item_codes_lab_consumables['obstetric_surgery_optional'] = \
-            {ic('Scalpel blade size 22 (individually wrapped)_100_CMST'): 1,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Sodium chloride, injectable solution, 0,9 %, 500 ml'): 2000,
-             ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1,
-             ic('Foley catheter'): 1,
-             ic('Bag, urine, collecting, 2000 ml'): 1,
-             ic('Paracetamol, tablet, 500 mg'): 8000,
-             ic('Declofenac injection_each_CMST'): 2,
-             ic("ringer's lactate (Hartmann's solution), 1000 ml_12_IDA"): 2000,
-             }
-
-        # -------------------------------------------- ABX FOR PROM -------------------------------------------------
-        self.item_codes_lab_consumables['abx_for_prom'] = \
-            {ic('Benzathine benzylpenicillin, powder for injection, 2.4 million IU'): 8}
-
-        # -------------------------------------------- ANTENATAL STEROIDS ---------------------------------------------
-
-        self.item_codes_lab_consumables['antenatal_steroids'] = \
-            {ic('Dexamethasone 5mg/ml, 5ml_each_CMST'): 12}
-
-        # -------------------------------------  INTRAVENOUS ANTIHYPERTENSIVES ---------------------------------------
-        self.item_codes_lab_consumables['iv_antihypertensives'] = \
-            {ic('Hydralazine, powder for injection, 20 mg ampoule'): 1}
-
-        # --------------------------------------- ORAL ANTIHYPERTENSIVES ---------------------------------------------
-        self.item_codes_lab_consumables['oral_antihypertensives'] = \
-            {ic('Methyldopa 250mg_1000_CMST'): 1}
-
-        # ----------------------------------  SEVERE PRE-ECLAMPSIA/ECLAMPSIA  -----------------------------------------
-        self.item_codes_lab_consumables['magnesium_sulfate'] = \
-            {ic('Magnesium sulfate, injection, 500 mg/ml in 10-ml ampoule'): 2}
-
-        self.item_codes_lab_consumables['eclampsia_management_optional'] = \
-            {ic('Sodium chloride, injectable solution, 0,9 %, 500 ml'): 2000,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1,
-             ic('Oxygen, 1000 liters, primarily with oxygen cylinders'): 23_040,
-             ic('Complete blood count'): 1,
-             ic('Blood collecting tube, 5 ml'): 1,
-             ic('Foley catheter'): 1,
-             ic('Bag, urine, collecting, 2000 ml'): 1,
-             }
-        # -------------------------------------  OBSTRUCTED LABOUR  ---------------------------------------------------
-        self.item_codes_lab_consumables['obstructed_labour'] = \
-            {ic('Lidocaine HCl (in dextrose 7.5%), ampoule 2 ml'): 1,
-             ic('Benzathine benzylpenicillin, powder for injection, 2.4 million IU'): 8,
-             ic('Gentamycin, injection, 40 mg/ml in 2 ml vial'): 6,
-             ic('Sodium chloride, injectable solution, 0,9 %, 500 ml'): 2000,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1,
-             ic('Complete blood count'): 1,
-             ic('Blood collecting tube, 5 ml'): 1,
-             ic('Foley catheter'): 1,
-             ic('Bag, urine, collecting, 2000 ml'): 1,
-             ic('Paracetamol, tablet, 500 mg'): 8000,
-             ic('Pethidine, 50 mg/ml, 2 ml ampoule'): 6,
-             ic('Gauze, absorbent 90cm x 40m_each_CMST'): 30,
-             ic('Suture pack'): 1,
-             }
-        # -------------------------------------  OBSTETRIC VACUUM   ---------------------------------------------------
-        self.item_codes_lab_consumables['vacuum'] = {ic('Vacuum, obstetric'): 1}
-
-        # -------------------------------------  MATERNAL SEPSIS  -----------------------------------------------------
-        self.item_codes_lab_consumables['maternal_sepsis_core'] = \
-            {ic('Benzylpenicillin 3g (5MU), PFR_each_CMST'): 8,
-             ic('Gentamycin, injection, 40 mg/ml in 2 ml vial'): 6,
-             }
-
-        self.item_codes_lab_consumables['maternal_sepsis_optional'] = \
-            {ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Oxygen, 1000 liters, primarily with oxygen cylinders'): 23_040,
-             ic('Paracetamol, tablet, 500 mg'): 8000,
-             ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Foley catheter'): 1,
-             ic('Bag, urine, collecting, 2000 ml'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1,
-             ic('Complete blood count'): 1,
-             }
-        # -------------------------------------  ACTIVE MANAGEMENT THIRD STAGE  ---------------------------------------
-        self.item_codes_lab_consumables['amtsl'] = {ic('Oxytocin, injection, 10 IU in 1 ml ampoule'): 1}
-
-        # -------------------------------------  POSTPARTUM HAEMORRHAGE  ---------------------------------------
-        self.item_codes_lab_consumables['pph_core'] = \
-            {ic('Oxytocin, injection, 10 IU in 1 ml ampoule'): 5}
-
-        self.item_codes_lab_consumables['pph_optional'] = \
-            {ic('Misoprostol, tablet, 200 mcg'): 600,
-             ic('Pethidine, 50 mg/ml, 2 ml ampoule'): 6,
-             ic('Oxygen, 1000 liters, primarily with oxygen cylinders'): 23_040,
-             ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Foley catheter'): 1,
-             ic('Bag, urine, collecting, 2000 ml'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1,
-             ic('Complete blood count'): 1,
-             }
-
-        # -------------------------------------  BLOOD TRANSFUSION  ---------------------------------------
-        self.item_codes_lab_consumables['blood_transfusion'] = {ic('Blood, one unit'): 2}
-
-        # ------------------------------------------ FULL BLOOD COUNT -------------------------------------------------
-        self.item_codes_lab_consumables['hb_test'] = {ic('Haemoglobin test (HB)'): 1}
-
-        # ---------------------------------- IRON AND FOLIC ACID ------------------------------------------------------
-        # Dose changes at run time
-        self.item_codes_lab_consumables['iron_folic_acid'] = \
-            {ic('Ferrous Salt + Folic Acid, tablet, 200 + 0.25 mg'): 1}
-
-        # -------------------------------------------- RESUSCITATION ------------------------------------------
-        self.item_codes_lab_consumables['resuscitation'] =\
-            {ic('Infant resuscitator, clear plastic + mask + bag_each_CMST'): 1}
-
-    def initialise_simulation(self, sim):
-        # We call the following function to store the required consumables for the simulation run within the appropriate
-        # dictionary
-        self.get_and_store_labour_item_codes()
-        params = self.current_parameters
-
-        # We set the LoggingEvent to run on the last day of each year to produce statistics for that year
-        sim.schedule_event(LabourLoggingEvent(self), sim.date + DateOffset(years=1))
-
-        # Schedule analysis event
-        if self.sim.date.year <= params['analysis_year']:
-            sim.schedule_event(LabourAndPostnatalCareAnalysisEvent(self),
-                               Date(params['analysis_year'], 1, 1))
-
-        # This list contains all the women who are currently in labour and is used for checks/testing
-        self.women_in_labour = []
-
-        # This list contains all possible complications/outcomes of the intrapartum and postpartum phase- its used in
-        # assert functions as a test
-        self.possible_intrapartum_complications = ['obstruction_cpd', 'obstruction_malpos_malpres', 'obstruction_other',
-                                                   'placental_abruption', 'antepartum_haem', 'sepsis',
-                                                   'sepsis_chorioamnionitis', 'uterine_rupture', 'severe_pre_eclamp',
-                                                   'eclampsia']
-
-        self.possible_postpartum_complications = ['sepsis_endometritis', 'sepsis_skin_soft_tissue',
-                                                  'sepsis_urinary_tract', 'pph_uterine_atony', 'pph_retained_placenta',
-                                                  'pph_other', 'severe_pre_eclamp', 'eclampsia', 'postpartum_haem',
-                                                  'sepsis']
-        # define any dx_tests
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            full_blood_count_hb_pn=DxTest(
-                property='pn_anaemia_following_pregnancy',
-                target_categories=['mild', 'moderate', 'severe'],
-                sensitivity=params['anemia_diagnostic_sensitivity']),
+    ADDITIONAL_DEPENDENCIES = {'CareOfWomenDuringPregnancy', 'Contraception', 'HealthSystem', 'Lifestyle', 'NewbornOutcomes', 'PostnatalSupervisor', 'PregnancySupervisor'}
+    CAUSES_OF_DEATH = {c: MATERNAL for c in ['uterine_rupture', 'intrapartum_sepsis', 'antepartum_haemorrhage', 'postpartum_sepsis', 'postpartum_haemorrhage',
+                                             'secondary_postpartum_haemorrhage', 'severe_pre_eclampsia', 'eclampsia']}
+    CAUSES_OF_DISABILITY = {'maternal': MATERNAL}
+
+    def __init__(self, name='labour', path=resources, **kwargs):
+        super().__init__(name=name)
+        self.define_pars(**read_pars(path / 'ResourceFile_LabourSkilledBirthAttendance' / 'parameter_values.csv'))
+        self.update_pars(**kwargs)
+        self.define_states(
+            ss.FloatArr('la_due_date_current_pregnancy', label='Day labour is due'),
+            ss.BoolArr('la_currently_in_labour'),
+            ss.BoolArr('la_intrapartum_still_birth'),
+            ss.FloatArr('la_parity', default=0.0),
+            ss.IntArr('la_previous_cs_delivery', default=0),
+            ss.BoolArr('la_obstructed_labour'),
+            ss.BoolArr('la_placental_abruption'),
+            ss.CatArr('la_antepartum_haem', ['none', 'mild_moderate', 'severe'], default='none'),
+            ss.BoolArr('la_uterine_rupture'),
+            ss.BoolArr('la_uterine_rupture_treatment'),
+            ss.BoolArr('la_sepsis'),
+            ss.BoolArr('la_sepsis_pp'),
+            ss.BoolArr('la_sepsis_treatment'),
+            ss.BoolArr('la_eclampsia_treatment'),
+            ss.BoolArr('la_severe_pre_eclampsia_treatment'),
+            ss.BoolArr('la_maternal_hypertension_treatment'),
+            ss.BoolArr('la_gest_htn_on_treatment'),
+            ss.BoolArr('la_postpartum_haem'),
+            ss.IntArr('la_postpartum_haem_treatment', default=0, label='Bitset of the treatments for postpartum haemorrhage'),
+            ss.BoolArr('la_has_had_hysterectomy'),
+            ss.FloatArr('la_date_most_recent_delivery'),
+            ss.BoolArr('la_is_postpartum'),
+            ss.IntArr('la_pn_checks_maternal', default=0),
+            ss.BoolArr('la_iron_folic_acid_postnatal'),
         )
+        self.rng = ss.random(name='labour')
+        self.rng_normal = ss.normal(name='birth_weight')
+        self.women_in_labour = Table() # TLO's list of women in labour (`has`), kept until the postnatal week one event
+        self.la_linear_models = dict(
+            parity=lm.predict_parity, post_term_labour=lm.predict_post_term_labour, obstruction_cpd_ip=lm.predict_obstruction_cpd_ip,
+            sepsis_chorioamnionitis_ip=lm.predict_sepsis_chorioamnionitis_ip, sepsis_endometritis_pp=lm.predict_sepsis_endometritis_pp,
+            sepsis_skin_soft_tissue_pp=lm.predict_sepsis_skin_soft_tissue_pp, sepsis_urinary_tract_pp=lm.predict_sepsis_urinary_tract_pp,
+            intrapartum_sepsis_death=lm.predict_sepsis_death, postpartum_sepsis_death=lm.predict_sepsis_death, eclampsia_death=lm.predict_eclampsia_death,
+            severe_pre_eclampsia_death=lm.predict_severe_pre_eclamp_death, placental_abruption_ip=lm.predict_placental_abruption_ip,
+            antepartum_haem_ip=lm.predict_antepartum_haem_ip, antepartum_haemorrhage_death=lm.predict_antepartum_haem_death,
+            pph_uterine_atony_pp=lm.predict_pph_uterine_atony_pp, pph_retained_placenta_pp=lm.predict_pph_retained_placenta_pp,
+            postpartum_haemorrhage_death=lm.predict_postpartum_haem_pp_death, uterine_rupture_ip=lm.predict_uterine_rupture_ip,
+            uterine_rupture_death=lm.predict_uterine_rupture_death, intrapartum_still_birth=lm.predict_intrapartum_still_birth,
+            probability_delivery_health_centre=lm.predict_probability_delivery_health_centre,
+            probability_delivery_at_home=lm.predict_probability_delivery_at_home, postnatal_check=lm.predict_postnatal_check)
+        self.sba_hsi = HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour(self)
+        self.pnc_hsi = HSI_Labour_ReceivesPostnatalCheck(self)
+        self.cemonc = {t: HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare(self, t) for t in ['intrapartum', 'postpartum']}
+        self.pn_ward_hsi = HSI_Labour_PostnatalWardInpatientCare(self)
+        self.emergency_hsi = HSI_GenericEmergencyFirstAppt(self)
+        return
 
-        # ======================================= LINEAR MODEL EQUATIONS ==============================================
-        # Here we define the equations that will be used throughout this module using the linear
-        # model and stored them as a parameter
-        self.la_linear_models = {
+    def init_post(self):
+        super().init_post()
+        self.women_in_labour.grow(self.sim.people.uid.len_used)
+        self.update_current_parameter_dictionary(list_position=0)
+        p = self.cp
+        d = self.sim.demography
+        alive = self.sim.people.alive.uids
+        women = alive[self.sim.people.female[alive] & (d.age_years[alive] > p['min_reproductive_age'])]
+        self.la_parity[women] = lm.predict_parity(self, women)
+        repro = women[(d.age_years[women] < p['max_reproductive_age']) & (self.la_parity[women] > 0)]
+        self.la_previous_cs_delivery[repro[self.chance(repro, p['prob_previous_caesarean_at_baseline'])]] = 1
+        code = self.sim.healthsystem.get_item_code_from_item_name
+        self.items = {k: {code(name): n for name, n in v.items()} for k, v in ITEMS.items()}
+        self.sim.healthsystem.dx_manager.register_dx_test(full_blood_count_hb_pn=DxTest(
+            property='pn_anaemia_following_pregnancy', target_categories=['mild', 'moderate', 'severe'], sensitivity=p['anemia_diagnostic_sensitivity']))
+        self.regular(self.logging_event, years=1, start=pd.DateOffset(years=1))
+        if self.date.year <= p['analysis_year']:
+            self.schedule((pd.Timestamp(int(p['analysis_year']), 1, 1) - self.sim.t.start.to_pandas()).days, self.analysis_event)
+        return
 
-            # This equation predicts the parity of each woman at baseline (who is of reproductive age)
-            'parity': LinearModel.custom(labour_lm.predict_parity, parameters=params),
+    def analysis_event(self):
+        """ TLO's `LabourAndPostnatalCareAnalysisEvent`: changes to the coverage or quality of delivery or postnatal care, if an analysis is set """
+        p, pn, nb = self.cp, self.sim.postnatalsupervisor.cp, self.sim.newbornoutcomes.cp
+        if not any(p[k] for k in ['alternative_bemonc_availability', 'alternative_cemonc_availability', 'alternative_pnc_coverage', 'alternative_pnc_quality',
+                                  'sba_sens_analysis_max', 'pnc_sens_analysis_max', 'pnc_sens_analysis_min']):
+            return
+        p['la_analysis_in_progress'] = True
+        if p['alternative_pnc_coverage']:
+            alive = self.sim.people.alive.uids
+            age = self.sim.demography.age_years[alive]
+            women = alive[self.sim.people.female[alive] & (age > p['min_reproductive_age']) & (age < p['max_reproductive_age'])]
+            target = p['pnc_availability_odds']
+            p['odds_will_attend_pnc'] = 1
+            p['odds_will_attend_pnc'] = scaled_odds(self, self.la_linear_models['postnatal_check'], women, target,
+                                                    mode_of_delivery=self.mni.mode_of_delivery[women], delivery_setting=self.mni.delivery_setting[women])
+            p['prob_timings_pnc'] = p['prob_timings_pnc_<48_scenario']
+            nb['prob_pnc_check_newborn'] = target / (target + 1)
+            nb['prob_timings_pnc_newborns'] = p['prob_timings_pnc_newborns_<48_scenario']
+        if p['alternative_pnc_quality']:
+            p['prob_intervention_delivered_anaemia_assessment_pnc'] = p['pnc_availability_probability']
+        if p['pnc_sens_analysis_max'] or p['pnc_sens_analysis_min']:
+            prob = p['pnc_availability_probability']
+            self.la_linear_models['postnatal_check'] = lambda m, uids, **ext: np.full(len(uids), float(prob))
+            p['prob_timings_pnc'] = nb['prob_timings_pnc_newborns'] = [prob, 1 - prob]
+            p['prob_careseeking_for_complication_pn'] = nb['prob_pnc_check_newborn'] = nb['prob_care_seeking_for_complication'] = prob
+            pn['prob_care_seeking_postnatal_emergency'] = pn['prob_care_seeking_postnatal_emergency_neonate'] = prob
+        if p['sba_sens_analysis_max']:
+            p['odds_deliver_at_home'] = p['home_delivery_sens_analysis_prob']
 
-            # This equation predicts if a woman will go into post term labour
-            'post_term_labour': LinearModel.custom(labour_lm.predict_post_term_labour, parameters=params),
+    def scale_models(self):
+        for name, key in [('uterine_rupture_ip', 'prob_uterine_rupture'), ('postnatal_check', 'odds_will_attend_pnc'),
+                          ('probability_delivery_at_home', 'odds_deliver_at_home'), ('probability_delivery_health_centre', 'odds_deliver_in_health_centre')]:
+            scale_linear_model_at_initialisation(self, self.la_linear_models[name], key)
 
-            # This equation is used to calculate a womans risk of obstructed labour. As we assume obstructed labour can
-            # only occur following on of three preceding causes, this model is additive
-            'obstruction_cpd_ip': LinearModel.custom(labour_lm.predict_obstruction_cpd_ip, module=self),
+    def on_birth(self, mothers, children):
+        self.women_in_labour.grow(self.sim.people.uid.len_used)
 
-            # This equation is used to calculate a womans risk of developing sepsis due to chorioamnionitis infection
-            # during the intrapartum phase of labour and is mitigated by clean delivery
-            'sepsis_chorioamnionitis_ip': LinearModel.custom(labour_lm.predict_sepsis_chorioamnionitis_ip,
-                                                             parameters=params),
-
-            # This equation is used to calculate a womans risk of developing sepsis due to endometritis infection
-            # during the postpartum phase of labour and is mitigated by clean delivery
-            'sepsis_endometritis_pp': LinearModel.custom(labour_lm.predict_sepsis_endometritis_pp, parameters=params),
-
-            # This equation is used to calculate a womans risk of developing sepsis due to skin or soft tissue
-            # infection during the
-            # postpartum phase of labour and is mitigated by clean delivery
-            'sepsis_skin_soft_tissue_pp': LinearModel.custom(labour_lm.predict_sepsis_skin_soft_tissue_pp,
-                                                             parameters=params),
-
-            # This equation is used to calculate a womans risk of developing a urinary tract infection during the
-            # postpartum phase of labour and is mitigated by clean delivery
-            'sepsis_urinary_tract_pp': LinearModel.custom(labour_lm.predict_sepsis_urinary_tract_pp,
-                                                          parameters=params),
-
-            # This equation is used to calculate a womans risk of death following sepsis during labour and is mitigated
-            # by treatment
-            'intrapartum_sepsis_death': LinearModel.custom(labour_lm.predict_sepsis_death, parameters=params),
-            'postpartum_sepsis_death': LinearModel.custom(labour_lm.predict_sepsis_death, parameters=params),
-
-            # This equation is used to calculate a womans risk of death following eclampsia and is mitigated
-            # by treatment delivered either immediately prior to admission for delivery or during labour
-            'eclampsia_death': LinearModel.custom(labour_lm.predict_eclampsia_death, parameters=params),
-
-            # This equation is used to calculate a womans risk of death following eclampsia and is mitigated
-            # by treatment delivered either immediately prior to admission for delivery or during labour
-            'severe_pre_eclampsia_death': LinearModel.custom(labour_lm.predict_severe_pre_eclamp_death,
-                                                             parameters=params),
-
-            # This equation is used to calculate a womans risk of placental abruption in labour
-            'placental_abruption_ip': LinearModel.custom(labour_lm.predict_placental_abruption_ip, parameters=params),
-
-            # This equation is used to calculate a womans risk of antepartum haemorrhage. We assume APH can only occur
-            # in the presence of a preceding placental causes (abruption/praevia) therefore this model is additive
-            'antepartum_haem_ip': LinearModel.custom(labour_lm.predict_antepartum_haem_ip, parameters=params),
-
-            # This equation is used to calculate a womans risk of death following antepartum haemorrhage. Risk is
-            # mitigated by treatment
-            'antepartum_haemorrhage_death': LinearModel.custom(labour_lm.predict_antepartum_haem_death,
-                                                               parameters=params),
-
-            # This equation is used to calculate a womans risk of postpartum haemorrhage due to uterine atony
-            'pph_uterine_atony_pp': LinearModel.custom(labour_lm.predict_pph_uterine_atony_pp, module=self),
-
-            # This equation is used to calculate a womans risk of postpartum haemorrhage due to retained placenta
-            'pph_retained_placenta_pp': LinearModel.custom(labour_lm.predict_pph_retained_placenta_pp,
-                                                           parameters=params),
-
-            # This equation is used to calculate a womans risk of death following postpartum haemorrhage. Risk is
-            # mitigated by treatment
-            'postpartum_haemorrhage_death': LinearModel.custom(labour_lm.predict_postpartum_haem_pp_death, module=self),
-
-            # This equation is used to calculate a womans risk of uterine rupture
-            'uterine_rupture_ip': LinearModel.custom(labour_lm.predict_uterine_rupture_ip, parameters=params),
-
-            # This equation is used to calculate a womans risk of death following uterine rupture. Risk if reduced by
-            # treatment
-            'uterine_rupture_death': LinearModel.custom(labour_lm.predict_uterine_rupture_death, parameters=params),
-
-            # This equation is used to calculate a womans risk of still birth during the intrapartum period. Assisted
-            # vaginal delivery and caesarean delivery are assumed to significantly reduce risk
-            'intrapartum_still_birth': LinearModel.custom(labour_lm.predict_intrapartum_still_birth,
-                                                          parameters=params),
-
-            # This regression equation uses data from the DHS to predict a womans probability of choosing to deliver in
-            # a health centre
-            'probability_delivery_health_centre': LinearModel.custom(
-                labour_lm.predict_probability_delivery_health_centre, parameters=params),
-
-            # This regression equation uses data from the DHS to predict a womans probability of choosing to deliver in
-            # at home
-            'probability_delivery_at_home': LinearModel.custom(
-                labour_lm.predict_probability_delivery_at_home, parameters=params),
-
-            # This equation is used to determine the probability that a woman will seek care for PNC after delivery
-            'postnatal_check': LinearModel.custom(
-                labour_lm.predict_postnatal_check, parameters=params),
-        }
-
-        # Here we create a dict with all the models to be scaled and the 'target' rate parameter
-        mod = self.la_linear_models
-        models_to_be_scaled = [[mod['uterine_rupture_ip'], 'prob_uterine_rupture'],
-                               [mod['postnatal_check'], 'odds_will_attend_pnc'],
-                               [mod['probability_delivery_at_home'], 'odds_deliver_at_home'],
-                               [mod['probability_delivery_health_centre'], 'odds_deliver_in_health_centre']]
-
-        # Scale all models updating the parameter used as the intercept of the linear models
-        for model in models_to_be_scaled:
-            pregnancy_helper_functions.scale_linear_model_at_initialisation(
-                self, model=model[0], parameter_key=model[1])
-
-    def on_birth(self, mother_id, child_id):
-        df = self.sim.population.props
-
-        df.at[child_id, 'la_due_date_current_pregnancy'] = pd.NaT
-        df.at[child_id, 'la_currently_in_labour'] = False
-        df.at[child_id, 'la_intrapartum_still_birth'] = False
-        df.at[child_id, 'la_parity'] = 0
-        df.at[child_id, 'la_previous_cs_delivery'] = 0
-        df.at[child_id, 'la_obstructed_labour'] = False
-        df.at[child_id, 'la_placental_abruption'] = False
-        df.at[child_id, 'la_antepartum_haem'] = 'none'
-        df.at[child_id, 'la_uterine_rupture'] = False
-        df.at[child_id, 'la_uterine_rupture_treatment'] = False
-        df.at[child_id, 'la_sepsis'] = False
-        df.at[child_id, 'la_sepsis_pp'] = False
-        df.at[child_id, 'la_sepsis_treatment'] = False
-        df.at[child_id, 'la_eclampsia_treatment'] = False
-        df.at[child_id, 'la_severe_pre_eclampsia_treatment'] = False
-        df.at[child_id, 'la_maternal_hypertension_treatment'] = False
-        df.at[child_id, 'la_gest_htn_on_treatment'] = False
-        df.at[child_id, 'la_postpartum_haem'] = False
-        df.at[child_id, 'la_postpartum_haem_treatment'] = 0
-        df.at[child_id, 'la_has_had_hysterectomy'] = False
-        df.at[child_id, 'la_date_most_recent_delivery'] = pd.NaT
-        df.at[child_id, 'la_is_postpartum'] = False
-        df.at[child_id, 'la_pn_checks_maternal'] = 0
-        df.at[child_id, 'la_iron_folic_acid_postnatal'] = False
-
-    def further_on_birth_labour(self, mother_id):
-        """
-        This function is called by the on_birth function of NewbornOutcomes module. This function contains additional
-        code related to the labour module that should be ran on_birth for all births - it has been
-        parcelled into functions to ensure each modules (pregnancy,antenatal care, labour, newborn, postnatal) on_birth
-        code is ran in the correct sequence (as this can vary depending on how modules are registered)
-        :param mother_id: mothers individual id
-        """
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        # log delivery setting
-        logger.info(key='delivery_mode', data={'mother': mother_id, 'mode': mni[mother_id]['mode_of_delivery']})
-
-        self.sim.modules['PregnancySupervisor'].mnh_outcome_counter[
-            f'{str(mni[mother_id]["delivery_setting"])}_delivery'] += 1
-
-        # Store only live births to a mother parity
-        if not df.at[mother_id, 'la_intrapartum_still_birth']:
-            df.at[mother_id, 'la_parity'] += 1  # Only live births contribute to parity
-
-        # Currently we assume women who received antihypertensive in the antenatal period will continue to use them
-        if df.at[mother_id, 'ac_gest_htn_on_treatment']:
-            df.at[mother_id, 'la_gest_htn_on_treatment'] = True
-
-    def on_hsi_alert(self, person_id, treatment_id):
-        """ This is called whenever there is an HSI event commissioned by one of the other disease modules."""
-        logger.debug(key='message', data=f'This is Labour, being alerted about a health system interaction '
-                                         f'person {person_id}for: {treatment_id}')
+    def further_on_birth_labour(self, mothers):
+        """ At a birth (or intrapartum stillbirth): the mode and place of delivery, and parity """
+        mni = self.mni
+        if logger.isEnabledFor(logging.INFO):
+            for u in mothers:
+                logger.info(key='delivery_mode', data={'mother': u, 'mode': mni.mode_of_delivery[u]})
+        for setting in mni.delivery_setting[mothers]:
+            self.counter[f'{setting}_delivery'] += 1
+        live = mothers[~self.la_intrapartum_still_birth[mothers]]
+        np.add.at(self.la_parity.raw, live, 1) # Only live births count (twins twice: see NewbornOutcomes.on_birth())
+        self.la_gest_htn_on_treatment[mothers[self.props['ac_gest_htn_on_treatment'][mothers]]] = True
 
     def report_daly_values(self):
-        logger.debug(key='message', data='This is Labour reporting my health values')
-        df = self.sim.population.props  # shortcut to population properties data frame
+        return np.zeros(len(self.sim.people.alive.uids)) # PregnancySupervisor reports the disability of all the maternal modules
 
-        # All dalys related to maternal outcome are outputted by the pregnancy supervisor module...
-        daly_series = pd.Series(data=0, index=df.index[df.is_alive])
+    def reset_due_date(self, uids, day):
+        self.la_due_date_current_pregnancy[uids] = day
 
-        return daly_series
+    def set_date_of_labour(self, uids):
+        """ The due date of each new pregnancy, at 37-41 weeks' gestation, or 42-44 for those who will go past term """
+        post = self.chance(uids, lm.predict_post_term_labour(self, uids))
+        start = self.props['date_of_last_pregnancy'][uids]
+        due = start + np.where(post, 7 * 40 + randint(self.u(uids), 0, 7 * 3), 7 * 35 + randint(self.u(uids), 0, 7 * 4))
+        self.la_due_date_current_pregnancy[uids] = due
+        self.schedule(due, self.labour_onset_event, uids)
 
-    def report_summary_stats(self):
-        """
-        This function reports the prevalence of intrapartum stillbirth for this module generated in the previous month
-        """
+    def predict(self, model, uids):
+        """ Whether each woman has an outcome, by a linear model with what the mni says about her delivery """
+        mni = self.mni
+        ext = dict(received_blood_transfusion=mni.received_blood_transfusion[uids], mode_of_delivery=mni.mode_of_delivery[uids],
+                   received_clean_delivery=mni.clean_birth_practices[uids], received_abx_for_prom=mni.abx_for_prom_given[uids],
+                   amtsl_given=mni.amtsl_given[uids], delivery_setting=mni.delivery_setting[uids], macrosomia=mni.birth_weight[uids] == 'macrosomia')
+        return self.chance(uids, self.la_linear_models[model](self, uids, **ext))
 
-        # Get the number of intrapartum still births since last call to this function
-        result_to_return = {
-            'number of intrapartum stillbirth since last report':
-                self.intrapartum_stillbirth_since_last_reset
-        }
+    # --- Complications
 
-        # Reset the counter
-        self.intrapartum_stillbirth_since_last_reset = 0
-
-        # Return the result
-        return result_to_return
-
-    # ===================================== HELPER AND TESTING FUNCTIONS ==============================================
-    def set_date_of_labour(self, individual_id):
-        """
-        This function is called by contraception.py within the events 'PregnancyPoll' and 'Fail' for women who are
-        allocated to become pregnant during a simulation run. This function schedules the onset of labour between 37
-        and 44 weeks gestational age (not foetal age) to ensure all women who become pregnant will go into labour.
-        Women may enter labour before the due date set in this function either due to pre-term labour or induction/
-        caesarean section.
-        :param individual_id: individual_id
-        """
-        df = self.sim.population.props
-        logger.debug(key='message', data=f'person {individual_id} is having their labour scheduled on date '
-                                         f'{self.sim.date}', )
-
-        # Check only alive newly pregnant women are scheduled to this function
-        if (not df.at[individual_id, 'is_alive'] and
-            not df.at[individual_id, 'is_pregnant'] and
-           (not df.at[individual_id, 'date_of_last_pregnancy'] == self.sim.date)):
-            logger.info(key='error', data=f'Attempt to schedule labour for woman {individual_id} inappropriately')
-            return
-
-        # At the point of conception we schedule labour to onset for all women between after 37 weeks gestation - first
-        # we determine if she will go into labour post term (42+ weeks)
-
-        if self.rng.random_sample() < self.la_linear_models['post_term_labour'].predict(
-           df.loc[[individual_id]])[individual_id]:
-
-            df.at[individual_id, 'la_due_date_current_pregnancy'] = \
-                (df.at[individual_id, 'date_of_last_pregnancy'] + pd.DateOffset(
-                    days=(7 * 40) + self.rng.randint(0, 7 * 3)))
-
-        else:
-            df.at[individual_id, 'la_due_date_current_pregnancy'] = \
-                (df.at[individual_id, 'date_of_last_pregnancy'] + pd.DateOffset(
-                    days=(7 * 35) + self.rng.randint(0, 7 * 4)))
-
-        self.sim.schedule_event(LabourOnsetEvent(self, individual_id),
-                                df.at[individual_id, 'la_due_date_current_pregnancy'])
-
-        # Here we check that no one is scheduled to go into labour before 37 gestational age (35 weeks foetal age,
-        # ensuring all preterm labour comes from the pregnancy supervisor module
-        days_until_labour = df.at[individual_id, 'la_due_date_current_pregnancy'] - self.sim.date
-        params = self.current_parameters
-        if not days_until_labour >= pd.Timedelta(params['max_estimated_pregnancy_duration_days'], unit='d'):
-            logger.info(key='error', data=f'Labour scheduled for woman {individual_id} beyond the maximum estimated '
-                                          f'possible length of pregnancy')
-
-    def predict(self, eq, person_id):
-        """
-        This function compares the result of a specific linear equation with a random draw providing a boolean for
-        the outcome under examination
-        :param eq: Linear model equation
-        :param person_id: individual_id
-        """
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        person = df.loc[[person_id]]
-
-        # We define specific external variables used as predictors in the equations defined below
-        has_rbt = mni[person_id]['received_blood_transfusion']
-        mode_of_delivery = mni[person_id]['mode_of_delivery']
-        received_clean_delivery = mni[person_id]['clean_birth_practices']
-        received_abx_for_prom = mni[person_id]['abx_for_prom_given']
-        amtsl_given = mni[person_id]['amtsl_given']
-        delivery_setting = mni[person_id]['delivery_setting']
-
-        macrosomia = mni[person_id]['birth_weight'] == 'macrosomia'
-
-        # We run a random draw and return the outcome
-        return self.rng.random_sample() < eq.predict(person,
-                                                     received_clean_delivery=received_clean_delivery,
-                                                     received_abx_for_prom=received_abx_for_prom,
-                                                     mode_of_delivery=mode_of_delivery,
-                                                     received_blood_transfusion=has_rbt,
-                                                     amtsl_given=amtsl_given,
-                                                     macrosomia=macrosomia,
-                                                     delivery_setting=delivery_setting)[person_id]
-
-    def reset_due_date(self, id_or_index, new_due_date):
-        """
-        This function is called at various points in the PregnancySupervisor module to reset the due-date of women who
-        may have experience pregnancy loss or will now go into pre-term labour on new due-date
-        :param ind_or_df: (STR) Is this function being use on an individual row or slice of the data frame
-         'individual'/'data_frame'
-        :param id_or_index: The individual id OR dataframe slice that this change will be made for
-        :param new_due_date: (DATE) the new due-date
-        """
-        df = self.sim.population.props
-
-        df.loc[id_or_index, 'la_due_date_current_pregnancy'] = new_due_date
-
-    def check_labour_can_proceed(self, individual_id):
-        """
-        This function is called by the LabourOnsetEvent to evaluate if labour can proceed for the woman who has arrived
-         at the event
-        :param individual_id: individual_id
-        :returns True/False if labour can proceed
-        """
-        df = self.sim.population.props
-        person = df.loc[individual_id]
-
-        # If the mother has died OR has lost her pregnancy OR is already in labour then the labour events wont run
-        if not person.is_alive or not person.is_pregnant or person.la_currently_in_labour:
-            logger.debug(key='message', data=f'person {individual_id} has just reached LabourOnsetEvent on '
-                                             f'{self.sim.date}, however this is event is no longer relevant for this '
-                                             f'individual and will not run')
-            return False
-
-        # If she is alive, pregnant, not in labour AND her due date is today then the event will run
-        if person.is_alive and person.is_pregnant and (person.la_due_date_current_pregnancy == self.sim.date) \
-           and not person.la_currently_in_labour:
-
-            # If the woman in not currently an inpatient then we assume this is her normal labour
-            if person.ac_admitted_for_immediate_delivery == 'none':
-                logger.debug(key='message', data=f'person {individual_id} has just reached LabourOnsetEvent on '
-                                                 f'{self.sim.date} and will now go into labour at gestation '
-                                                 f'{person.ps_gestational_age_in_weeks}')
-
-            # Otherwise she may have gone into labour whilst admitted as an inpatient and is awaiting induction/
-            # caesarean when she is further along in her pregnancy, in that case labour can proceed via the method she
-            # was admitted for
-            else:
-                logger.debug(key='message', data=f'person {individual_id}, who is currently admitted and awaiting '
-                                                 f'delivery, has just gone into spontaneous labour and reached '
-                                                 f'LabourOnsetEvent on {self.sim.date} - she will now go into labour '
-                                                 f'at gestation {person.ps_gestational_age_in_weeks}')
-            return True
-
-        # If she is alive, pregnant, not in labour BUT her due date is not today, however shes been admitted then we
-        # labour can progress as she requires early delivery
-        if person.is_alive and person.is_pregnant and not person.la_currently_in_labour and \
-            (person.la_due_date_current_pregnancy != self.sim.date) and (person.ac_admitted_for_immediate_delivery !=
-                                                                         'none'):
-            logger.debug(key='message', data=f'person {individual_id} has just reached LabourOnsetEvent on '
-                                             f'{self.sim.date}- they have been admitted for delivery due to '
-                                             f'complications in the antenatal period and will now progress into the '
-                                             f'labour event at gestation {person.ps_gestational_age_in_weeks}')
-
-            # We set her due date to today so she the event will run properly
-            df.at[individual_id, 'la_due_date_current_pregnancy'] = self.sim.date
-            return True
-
-        return False
-
-    def set_intrapartum_complications(self, individual_id, complication):
-        """This function is called either during a LabourAtHomeEvent OR HSI_Labour_ReceivesSkilledBirthAttendanceDuring
-        Labour for all women during labour (home birth vs facility delivery). The function is used to apply risk of
-        complications which have been passed ot it including the preceding causes of obstructed labour
-        (malposition, malpresentation and cephalopelvic disproportion), obstructed labour, uterine rupture, placental
-        abruption, antepartum haemorrhage,  infections (chorioamnionitis/other) and sepsis. Properties in the dataframe
-         are set accordingly including properties which map to disability weights to capture DALYs
-        :param individual_id: individual_id
-        :param complication: (STR) the complication passed to the function which is being evaluated
-        ['obstruction_cpd', 'obstruction_malpos_malpres', 'obstruction_other', 'placental_abruption',
-        'antepartum_haem', 'sepsis_chorioamnionitis', 'uterine_rupture']
-        """
-        df = self.sim.population.props
-        params = self.current_parameters
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        # First we run check to ensure only women who have started the labour process are passed to this function
-        if mni[individual_id]['delivery_setting'] == 'none':
-            logger.info(key='error', data=f'Mother {individual_id} is having risk of complications applied but has no '
-                                          f'delivery setting')
-            return
-
-        # Then we check that only complications from the master complication list are passed to the function (to ensure
-        # any typos for string variables are caught)
-        if complication not in self.possible_intrapartum_complications:
-            logger.info(key='error', data=f'A complication ("{complication}") was passed to '
-                                          f'set_intrapartum_complications')
-            return
-
-        # Here we make sure women who have experienced complications antenatally cant experience
-        # the same complication again when this code runs
-        if ((complication == 'antepartum_haem') and (df.at[individual_id, 'ps_antepartum_haemorrhage'] != 'none') or
-            ((complication == 'placental_abruption') and df.at[individual_id, 'ps_placental_abruption']) or
-           ((complication == 'sepsis_chorioamnionitis') and df.at[individual_id, 'ps_chorioamnionitis'])):
-            return
-
-        # For the preceding complications that can cause obstructed labour, we apply risk using a set probability
+    def set_intrapartum_complications(self, uids, complication):
+        p, P, mni = self.cp, self.props, self.mni
+        if complication == 'antepartum_haem':
+            uids = uids[P['ps_antepartum_haemorrhage'][uids] == 0]
+        elif complication == 'placental_abruption':
+            uids = uids[~P['ps_placental_abruption'][uids]]
+        elif complication == 'sepsis_chorioamnionitis':
+            uids = uids[~P['ps_chorioamnionitis'][uids]]
         if complication in ('obstruction_malpos_malpres', 'obstruction_other'):
-            result = self.rng.random_sample() < params[f'prob_{complication}']
-
-        # Otherwise we use the linear model to predict likelihood of a complication
+            new = uids[self.chance(uids, p[f'prob_{complication}'])]
         else:
-            result = self.predict(self.la_linear_models[f'{complication}_ip'], individual_id)
+            new = uids[self.predict(f'{complication}_ip', uids)]
+        if complication.startswith('obstruction'):
+            self.la_obstructed_labour[new] = True
+            mni.store(new, 'obstructed_labour_onset', self.day)
+            self.counter[complication] += len(new)
+            if complication == 'obstruction_cpd':
+                mni.cpd[new] = True
+        elif complication == 'placental_abruption':
+            self.la_placental_abruption[new] = True
+            self.counter['placental_abruption'] += len(new)
+        elif complication == 'antepartum_haem':
+            severe = pick(self.u(new), p['severity_maternal_haemorrhage']) == 1
+            self.la_antepartum_haem[new] = np.where(severe, 2, 1)
+            mni.store(new[~severe], 'mild_mod_aph_onset', self.day)
+            self.counter['mild_mod_antepartum_haemorrhage'] += int((~severe).sum())
+            mni.store(new[severe], 'severe_aph_onset', self.day)
+            self.counter['severe_antepartum_haemorrhage'] += int(severe.sum())
+        elif complication == 'sepsis_chorioamnionitis':
+            self.la_sepsis[new] = True
+            mni.chorio_in_preg[new] = True
+            mni.store(new, 'sepsis_onset', self.day)
+            self.counter['sepsis_intrapartum'] += len(new)
+        elif complication == 'uterine_rupture':
+            self.la_uterine_rupture[new] = True
+            mni.store(new, 'uterine_rupture_onset', self.day)
+            self.counter['uterine_rupture'] += len(new)
 
-        # --------------------------------------- COMPLICATION ------------------------------------------------------
-        # If 'result' == True, this woman will experience the complication passed to the function
-        if result:
-            logger.debug(key='message', data=f'person {individual_id} has developed {complication} during birth on date'
-                                             f'{self.sim.date}')
-
-            # For 'complications' stored in a biset property - they are set here
-            if complication in ('obstruction_cpd', 'obstruction_malpos_malpres', 'obstruction_other'):
-
-                df.at[individual_id, 'la_obstructed_labour'] = True
-                pregnancy_helper_functions.store_dalys_in_mni(individual_id, mni, 'obstructed_labour_onset',
-                                                              self.sim.date)
-
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter[complication] += 1
-
-                if complication == 'obstruction_cpd':
-                    mni[individual_id]['cpd'] = True
-
-            # Otherwise they are stored as individual properties (women with undiagnosed placental abruption may present
-            # to labour)
-            elif complication == 'placental_abruption':
-                df.at[individual_id, 'la_placental_abruption'] = True
-
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['placental_abruption'] += 1
-
-            elif complication == 'antepartum_haem':
-                random_choice = self.rng.choice(['mild_moderate', 'severe'],
-                                                p=params['severity_maternal_haemorrhage'])
-                df.at[individual_id, f'la_{complication}'] = random_choice
-
-                if random_choice != 'severe':
-                    pregnancy_helper_functions.store_dalys_in_mni(individual_id, mni, 'mild_mod_aph_onset',
-                                                                  self.sim.date)
-
-                    self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['mild_mod_antepartum_haemorrhage'] += 1
-
-                else:
-                    pregnancy_helper_functions.store_dalys_in_mni(individual_id, mni, 'severe_aph_onset',
-                                                                  self.sim.date)
-
-                    self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['severe_antepartum_haemorrhage'] += 1
-
-            elif complication == 'sepsis_chorioamnionitis':
-                df.at[individual_id, 'la_sepsis'] = True
-                mni[individual_id]['chorio_in_preg'] = True
-                pregnancy_helper_functions.store_dalys_in_mni(individual_id, mni, 'sepsis_onset',
-                                                              self.sim.date)
-
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['sepsis_intrapartum'] += 1
-
-            elif complication == 'uterine_rupture':
-                df.at[individual_id, 'la_uterine_rupture'] = True
-                pregnancy_helper_functions.store_dalys_in_mni(individual_id, mni, f'{complication}_onset',
-                                                              self.sim.date)
-
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['uterine_rupture'] += 1
-
-    def set_postpartum_complications(self, individual_id, complication):
-        """
-        This function is called in BirthAndPostnatalOutcomesEvent during  for all women following labour and birth
-        (home birth vs facility delivery). The function is used to apply risk of complications which have been passed
-        ot it including the preceding causes of postpartum haemorrhage (uterine atony, retained placenta, lacerations,
-        other), postpartum haemorrhag or sepsis. Properties in the dataframe are set accordingly including properties
-        which map to disability weights to capture DALYs
-        :param individual_id: individual_id
-        :param complication: (STR) the complication passed to the function which is being evaluated [
-        'sepsis_endometritis', 'sepsis_skin_soft_tissue', 'sepsis_urinary_tract', 'pph_uterine_atony',
-        'pph_retained_placenta', 'pph_other']
-        """
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.current_parameters
-
-        # This function follows a roughly similar pattern as set_intrapartum_complications
-        if mni[individual_id]['delivery_setting'] == 'none':
-            logger.info(key='error', data=f'Mother {individual_id} is having risk of complications applied but has no '
-                                          f'delivery setting')
-            return
-
-        if complication not in self.possible_postpartum_complications:
-            logger.info(key='error', data=f'A complication ("{complication}") was passed to '
-                                          f'set_postpartum_complications')
-            return
-
-        #  We determine if this woman has experienced any of the other potential preceding causes of PPH
+    def set_postpartum_complications(self, uids, complication):
+        p, mni = self.cp, self.mni
         if complication == 'pph_other':
-            result = self.rng.random_sample() < params['prob_pph_other_causes']
-
-        # For the other complications which can be passed to this function we use the linear model to return a womans
-        # risk and compare that to a random draw
+            new = uids[self.chance(uids, p['prob_pph_other_causes'])]
         else:
-            result = self.predict(self.la_linear_models[f'{complication}_pp'], individual_id)
-
-        # ------------------------------------- COMPLICATION ---------------------------------------------------------
-        # If result == True the complication has happened and the appropriate changes to the data frame are made
-        if result:
-            if complication in ('sepsis_endometritis', 'sepsis_urinary_tract', 'sepsis_skin_soft_tissue'):
-
-                df.at[individual_id, 'la_sepsis_pp'] = True
-                pregnancy_helper_functions.store_dalys_in_mni(individual_id, mni, 'sepsis_onset', self.sim.date)
-
-                if complication == 'sepsis_endometritis':
-                    mni[individual_id]['endo_pp'] = True
-
-            if complication in ('pph_uterine_atony', 'pph_retained_placenta', 'pph_other'):
-                # Set primary complication to true
-                df.at[individual_id, 'la_postpartum_haem'] = True
-
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter[complication] += 1
-
-                # Store mni variables used during treatment
-                if complication == 'pph_uterine_atony':
-                    mni[individual_id]['uterine_atony'] = True
-                if complication == 'pph_retained_placenta':
-                    mni[individual_id]['retained_placenta'] = True
-
-                # We set the severity to map to DALY weights
-                if pd.isnull(mni[individual_id]['mild_mod_pph_onset']) and pd.isnull(mni[individual_id]['severe_pph_'
-                                                                                                        'onset']):
-
-                    random_choice = self.rng.choice(['non_severe', 'severe'], size=1,
-                                                    p=params['severity_maternal_haemorrhage'])
-
-                    if random_choice == 'non_severe':
-                        pregnancy_helper_functions.store_dalys_in_mni(individual_id, mni, 'mild_mod_pph_onset',
-                                                                      self.sim.date)
-                    else:
-                        pregnancy_helper_functions.store_dalys_in_mni(individual_id, mni, 'severe_pph_onset',
-                                                                      self.sim.date)
-
-    def progression_of_hypertensive_disorders(self, individual_id, property_prefix):
-        """
-        This function is called during LabourAtHomeEvent/BirthAndPostnatalEvent or HSI_Labour_Receives
-        SkilledBirthAttendanceDuring/HSI_Labour_ReceivesPostnatalCheck to determine if a woman with a hypertensive
-        disorder will experience progression to a more severe state of disease during labour or the immediate
-         postpartum period. We do not allow for new onset of  hypertensive disorders during this module - only
-        progression of exsisting disease.
-        :param individual_id: individual_id
-        :param property_prefix: (STR) 'pn' or 'ps'
-        """
-        df = self.sim.population.props
-        params = self.current_parameters
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        # n.b. on birth women whose hypertension will continue into the postnatal period have their disease state stored
-        # in a new property therefore antenatal/intrapartum hypertension is 'ps_htn_disorders' and postnatal is
-        # 'pn_htn_disorders' hence the use of property prefix variable (as this function is called before and after
-        # birth)
-
-        # Women can progress from severe pre-eclampsia to eclampsia
-        if df.at[individual_id, f'{property_prefix}_htn_disorders'] == 'severe_pre_eclamp':
-
-            risk_ec = params['prob_progression_severe_pre_eclamp']
-
-            # Risk of progression from severe pre-eclampsia to eclampsia during labour is mitigated by administration of
-            # magnesium sulfate in women with severe pre-eclampsia (this may have been delivered on admission or in the
-            # antenatal ward)
-            if df.at[individual_id, 'la_severe_pre_eclampsia_treatment'] or \
-                (df.at[individual_id, 'ac_mag_sulph_treatment'] and
-                 (df.at[individual_id, 'ac_admitted_for_immediate_delivery'] != 'none')):
-                risk_progression_spe_ec = risk_ec * params['eclampsia_treatment_effect_severe_pe']
-            else:
-                risk_progression_spe_ec = risk_ec
-
-            if risk_progression_spe_ec > self.rng.random_sample():
-                df.at[individual_id, f'{property_prefix}_htn_disorders'] = 'eclampsia'
-                pregnancy_helper_functions.store_dalys_in_mni(individual_id, mni, 'eclampsia_onset',
-                                                              self.sim.date)
-
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['eclampsia'] +=1
-
-        # Or from mild to severe gestational hypertension, risk reduced by treatment
-        if df.at[individual_id, f'{property_prefix}_htn_disorders'] == 'gest_htn':
-            if (df.at[individual_id, 'la_maternal_hypertension_treatment'] or
-                df.at[individual_id, 'la_gest_htn_on_treatment'] or
-                df.at[individual_id, 'ac_gest_htn_on_treatment']):
-
-                risk_prog_gh_sgh = params['prob_progression_gest_htn'] * params[
-                    'anti_htns_treatment_effect_progression']
-            else:
-                risk_prog_gh_sgh = params['prob_progression_gest_htn']
-
-            if risk_prog_gh_sgh > self.rng.random_sample():
-                df.at[individual_id, f'{property_prefix}_htn_disorders'] = 'severe_gest_htn'
-
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['severe_gest_htn'] +=1
-
-        # Or from severe gestational hypertension to severe pre-eclampsia...
-        if df.at[individual_id, f'{property_prefix}_htn_disorders'] == 'severe_gest_htn':
-            if params['prob_progression_severe_gest_htn'] > self.rng.random_sample():
-                df.at[individual_id, f'{property_prefix}_htn_disorders'] = 'severe_pre_eclamp'
-                mni[individual_id]['new_onset_spe'] = True
-
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['severe_pre_eclamp'] +=1
-
-        # Or from mild pre-eclampsia to severe pre-eclampsia...
-        if df.at[individual_id, f'{property_prefix}_htn_disorders'] == 'mild_pre_eclamp':
-            if params['prob_progression_mild_pre_eclamp'] > self.rng.random_sample():
-                df.at[individual_id, f'{property_prefix}_htn_disorders'] = 'severe_pre_eclamp'
-                mni[individual_id]['new_onset_spe'] = True
-
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['severe_pre_eclamp'] +=1
-
-    def apply_risk_of_early_postpartum_death(self, individual_id):
-        """
-        This function is called for all women who have survived labour. This function is called at various points in
-        the model depending on a womans pathway through key events/HSI events. The function cycles through each
-        complication to determine if that will contribute to a womans death and then schedules InstantaneousDeathEvent
-        accordingly.  For women who survive their properties from the labour module are reset and they are scheduled to
-        PostnatalWeekOneEvent
-        :param individual_id: individual_id
-        """
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.current_parameters
-
-        # Check the right women are at risk of death
-        self.postpartum_characteristics_checker(individual_id)
-
-        # Function checks df for any potential cause of death, uses CFR parameters to determine risk of death
-        # (either from one or multiple causes) and if death occurs returns the cause
-        potential_cause_of_death = pregnancy_helper_functions.check_for_risk_of_death_from_cause_maternal(
-            self, individual_id=individual_id, timing='postnatal')
-
-        # Log df row containing complications and treatments to calculate met need
-
-        # If a cause is returned death is scheduled
-        if potential_cause_of_death:
-            pregnancy_helper_functions.log_mni_for_maternal_death(self, individual_id)
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['direct_mat_death'] += 1
-
-            self.sim.modules['Demography'].do_death(individual_id=individual_id, cause=potential_cause_of_death,
-                                                    originating_module=self.sim.modules['Labour'])
-
-
-        # If she hasn't died from any complications, we reset some key properties that resolve after risk of death
-        # has been applied
+            new = uids[self.predict(f'{complication}_pp', uids)]
+        if complication.startswith('sepsis'):
+            self.la_sepsis_pp[new] = True
+            mni.store(new, 'sepsis_onset', self.day)
+            if complication == 'sepsis_endometritis':
+                mni.endo_pp[new] = True
         else:
-            if df.at[individual_id, 'pn_htn_disorders'] == 'eclampsia':
-                df.at[individual_id, 'pn_htn_disorders'] = 'severe_pre_eclamp'
-
-            if (df.at[individual_id, 'pn_htn_disorders'] == 'severe_pre_eclamp') and (mni[individual_id]['new_onset'
-                                                                                                         '_spe']):
-                mni[individual_id]['new_onset_spe'] = False
-
-            if df.at[individual_id, 'pn_postpartum_haem_secondary']:
-                df.at[individual_id, 'pn_postpartum_haem_secondary'] = False
-
-            if df.at[individual_id, 'pn_sepsis_late_postpartum']:
-                df.at[individual_id, 'pn_sepsis_late_postpartum'] = False
-
-            df.at[individual_id, 'la_severe_pre_eclampsia_treatment'] = False
-            df.at[individual_id, 'la_maternal_hypertension_treatment'] = False
-            df.at[individual_id, 'la_eclampsia_treatment'] = False
-            df.at[individual_id, 'la_sepsis_treatment'] = False
-
-            mni[individual_id]['retained_placenta'] = False
-            mni[individual_id]['uterine_atony'] = False
-            self.pph_treatment.unset(
-                [individual_id], 'manual_removal_placenta', 'surgery', 'hysterectomy')
-
-            # ================================ SCHEDULE POSTNATAL WEEK ONE EVENT =================================
-            # For women who have survived first 24 hours after birth we reset all the key labour variables and
-            # scheduled them to attend the first event in the PostnatalSupervisorModule - PostnatalWeekOne Event
-
-            if not mni[individual_id]['passed_through_week_one']:
-
-                df.at[individual_id, 'la_currently_in_labour'] = False
-                df.at[individual_id, 'la_due_date_current_pregnancy'] = pd.NaT
-
-                #  complication variables
-                df.at[individual_id, 'la_intrapartum_still_birth'] = False
-                df.at[individual_id, 'la_postpartum_haem'] = False
-                df.at[individual_id, 'la_obstructed_labour'] = False
-                df.at[individual_id, 'la_placental_abruption'] = False
-                df.at[individual_id, 'la_antepartum_haem'] = 'none'
-                df.at[individual_id, 'la_uterine_rupture'] = False
-                df.at[individual_id, 'la_sepsis'] = False
-                df.at[individual_id, 'la_sepsis_pp'] = False
-
-                # Labour specific treatment variables
-                df.at[individual_id, 'la_uterine_rupture_treatment'] = False
-
-                # This event determines if women will develop complications in week one. We stagger when women
-                # arrive at this event to simulate bunching of complications in the first few days after birth
-                days_post_birth_td = self.sim.date - df.at[individual_id, 'la_date_most_recent_delivery']
-                days_post_birth_int = int(days_post_birth_td / np.timedelta64(1, 'D'))
-
-                if not days_post_birth_int < 6:
-                    logger.info(key='error', data=f'Mother {individual_id} scheduled to PN week one at >1 '
-                                                  f'week postnatal')
-
-                day_for_event = int(self.rng.choice([2, 3, 4, 5, 6], p=params['probs_of_attending_pn_event_by_day']))
-
-                # Ensure no women go to this event after week 1
-                if day_for_event + days_post_birth_int > 6:
-                    day_for_event = 1
-
-                self.sim.schedule_event(
-                    PostnatalWeekOneMaternalEvent(self.sim.modules['PostnatalSupervisor'], individual_id),
-                    self.sim.date + DateOffset(days=day_for_event))
-
-            elif mni[individual_id]['passed_through_week_one']:
-                if individual_id in self.women_in_labour:
-                    logger.info(key='error', data=f'Mother {individual_id} is still stored in self.women_in_labour')
-
-                if df.at[individual_id, 'la_currently_in_labour']:
-                    logger.info(key='error', data=f'Mother {individual_id} is currently in labour within '
-                                                  f'apply_risk_of_early_postpartum_death')
-
-    def labour_characteristics_checker(self, individual_id):
-        """This function is called at multiples points in the module to ensure women of the right characteristics are
-        in labour. This function doesnt check for a woman being pregnant or alive, as some events will still run despite
-        those variables being set to false
-        :param individual_id: individual_id
-        """
-        df = self.sim.population.props
-        mother = df.loc[individual_id]
-
-        params = self.current_parameters
-        if (
-            individual_id not in self.women_in_labour or
-            mother.sex != 'F' or
-            mother.age_years < params['min_reproductive_age'] or
-            mother.age_years > (params['max_reproductive_age'] + 1) or
-            not mother.la_currently_in_labour or
-            mother.ps_gestational_age_in_weeks < 22 or
-            pd.isnull(mother.la_due_date_current_pregnancy)
-          ):
-            logger.info(key='error', data=f'Person {individual_id} has characteristics that mean they should'
-                                          f' not be in labour ')
-
-    def postpartum_characteristics_checker(self, individual_id):
-        """This function is called at multiples points in the module to ensure women of the right characteristics are
-        in the period following labour. This function doesnt check for a woman being pregnant or alive, as some events
-        will still run despite those variables being set to false
-        :param individual_id: individual_id
-        """
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        mother = df.loc[individual_id]
-
-        params = self.current_parameters
-        if (
-            individual_id not in mni or
-            mother.sex != 'F' or
-            mother.age_years < params['min_reproductive_age'] or
-            mother.age_years > (params['max_reproductive_age'] + 1) or
-            not mother.la_is_postpartum or
-            (not mni[individual_id]['passed_through_week_one'] and individual_id not in self.women_in_labour)
-        ):
-            logger.info(key='error', data=f'Person {individual_id} has characteristics that mean they should'
-                                          f' not be in the postnatal period ')
-
-    # ============================================== HSI FUNCTIONS ====================================================
-    # Management of each complication is housed within its own function, defined here in the module, and all follow a
-    # similar pattern in which consumables are requested and the intervention is delivered if they are available
-
-    def prophylactic_labour_interventions(self, hsi_event):
-        """
-        This function houses prophylactic interventions delivered by a Skilled Birth Attendant to women in labour.
-        It is called by HSI_Labour_PresentsForSkilledBirthAttendanceInLabour
-        :param hsi_event: HSI event in which the function has been called:
-        """
-        df = self.sim.population.props
-        params = self.current_parameters
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        person_id = hsi_event.target
-        deliv_location = 'hc' if hsi_event.ACCEPTED_FACILITY_LEVEL == '1a' else 'hp'
-
-        #  We determine if the HCW will administer antibiotics for women with premature rupture of membranes
-        if df.at[person_id, 'ps_premature_rupture_of_membranes']:
-
-            # The mother may have received these antibiotics already if she presented to the antenatal ward from the
-            # community following PROM. We store this in the mni dictionary
-            if df.at[person_id, 'ac_received_abx_for_prom']:
-                mni[person_id]['abx_for_prom_given'] = True
-
-            else:
-
-                abx_prom_delivered = pregnancy_helper_functions.check_int_deliverable(
-                    self, int_name='abx_for_prom', hsi_event=hsi_event,
-                    q_param=[params['prob_hcw_avail_iv_abx'], params[f'mean_hcw_competence_{deliv_location}']],
-                    cons=self.item_codes_lab_consumables['abx_for_prom'],
-                    opt_cons=self.item_codes_lab_consumables['iv_drug_equipment'])
-
-                if abx_prom_delivered:
-                    mni[person_id]['abx_for_prom_given'] = True
-
-        # ------------------------------ STEROIDS FOR PRETERM LABOUR -------------------------------
-        # Next we see if women in pre term labour will receive antenatal corticosteroids
-        if mni[person_id]['labour_state'] == 'early_preterm_labour' or \
-           mni[person_id]['labour_state'] == 'late_preterm_labour':
-
-            steroids_delivered = pregnancy_helper_functions.check_int_deliverable(
-                self, int_name='antenatal_corticosteroids', hsi_event=hsi_event,
-                q_param=None,
-                cons=self.item_codes_lab_consumables['antenatal_steroids'],
-                opt_cons=self.item_codes_lab_consumables['iv_drug_equipment'])
-
-            if steroids_delivered:
-                mni[person_id]['corticosteroids_given'] = True
-
-    def determine_delivery_mode_in_spe_or_ec(self, person_id, hsi_event, complication):
-        """
-        This function is called following treatment for either severe pre-eclampsia or eclampsia during labour and
-        determines if women with these conditions will undergo vaginal, assisted vaginal or caesarean section due to
-         their complication
-        :param person_id: mothers individual id
-        :param hsi_event: HSI event
-        :param complication: (STR) severe_pre_eclamp OR eclampsia
-        """
-        params = self.current_parameters
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        # We use a weighted random draw to determine the delivery mode of this woman depending on her complication
-        # (eclampsia, the more severe of the two conditions, is assumed to be more likely to lead to caesarean section)
-        delivery_modes = ['vaginal', 'avd', 'cs']
-        mode = self.rng.choice(delivery_modes, p=params[f'prob_delivery_modes_{complication}'])
-
-        if mode == 'avd':
-            self.assessment_for_assisted_vaginal_delivery(hsi_event, indication='spe_ec')
-
-        elif mode == 'cs':
-            mni[person_id]['referred_for_cs'] = True
-            mni[person_id]['cs_indication'] = 'spe_ec'
-
-    def assessment_and_treatment_of_severe_pre_eclampsia_mgso4(self, hsi_event, labour_stage):
-        """This function represents the diagnosis and management of severe pre-eclampsia during labour. This function
-        defines the required consumables and administers the intervention if available. The intervention is
-        intravenous magnesium sulphate.  It is called by HSI_Labour_PresentsForSkilledBirthAttendanceInLabour or
-        HSI_Labour_ReceivesPostnatalCheck
-        :param hsi_event: HSI event in which the function has been called:
-        (STR) 'hc' == health centre, 'hp' == hospital
-        :param labour_stage: intrapartum or postpartum period of labour (STR) 'ip' or 'pp':
-        """
-        df = self.sim.population.props
-        params = self.current_parameters
-        person_id = hsi_event.target
-        deliv_location = 'hc' if hsi_event.ACCEPTED_FACILITY_LEVEL == '1a' else 'hp'
-
-        # Women who have been admitted for delivery due to severe pre-eclampsia AND have already received magnesium
-        # before moving to the labour ward do not receive the intervention again
-        if (df.at[person_id, 'ps_htn_disorders'] == 'severe_pre_eclamp') or \
-           (df.at[person_id, 'pn_htn_disorders'] == 'severe_pre_eclamp'):
-
-            # Determine if this person will deliver vaginally or via caesarean
-            if (df.at[person_id, 'ac_admitted_for_immediate_delivery'] == 'none') and (labour_stage == 'ip'):
-                self.determine_delivery_mode_in_spe_or_ec(person_id, hsi_event, 'spe')
-
-            mag_sulph_delivered = pregnancy_helper_functions.check_int_deliverable(
-                self, int_name='mgso4', hsi_event=hsi_event,
-                q_param=[params['prob_hcw_avail_anticonvulsant'], params[f'mean_hcw_competence_{deliv_location}']],
-                cons=self.item_codes_lab_consumables['magnesium_sulfate'],
-                opt_cons=self.item_codes_lab_consumables['eclampsia_management_optional'])
-
-            if mag_sulph_delivered:
-                df.at[person_id, 'la_severe_pre_eclampsia_treatment'] = True
-
-    def assessment_and_treatment_of_hypertension(self, hsi_event, labour_stage):
-        """
-        This function represents the diagnosis and management of hypertension during labour. This function
-        defines the required consumable  and administers the intervention if available. The intervention is
-        intravenous magnesium sulphate.  It is called by HSI_Labour_PresentsForSkilledBirthAttendanceInLabour or
-        HSI_Labour_ReceivesPostnatalCheck
-        :param hsi_event: HSI event in which the function has been called
-        """
-        df = self.sim.population.props
-        person_id = hsi_event.target
-
-        # If the treatment  has already been delivered the function won't run
-        if (df.at[person_id, 'ps_htn_disorders'] != 'none') or (df.at[person_id, 'pn_htn_disorders'] != 'none'):
-
-            iv_anti_htns_delivered = pregnancy_helper_functions.check_int_deliverable(
-                self, int_name='iv_antihypertensives', hsi_event=hsi_event,
-                cons=self.item_codes_lab_consumables['iv_antihypertensives'],
-                opt_cons=self.item_codes_lab_consumables['iv_drug_equipment'])
-
-            if iv_anti_htns_delivered:
-                df.at[person_id, 'la_maternal_hypertension_treatment'] = True
-
-                if (labour_stage == 'ip') and (df.at[person_id, 'ps_htn_disorders'] == 'severe_gest_htn'):
-                    df.at[person_id, 'ps_htn_disorders'] = 'gest_htn'
-                elif (labour_stage == 'pp') and (df.at[person_id, 'pn_htn_disorders'] == 'severe_gest_htn'):
-                    df.at[person_id, 'pn_htn_disorders'] = 'gest_htn'
-
-                dose = (7 * 4) * 6 # approximating 4 tablets a day, for 6 weeks
-                cons = {_i: dose for _i in self.item_codes_lab_consumables['oral_antihypertensives']}
-
-                oral_anti_htns_delivered = pregnancy_helper_functions.check_int_deliverable(
-                    self, int_name='oral_antihypertensives', hsi_event=hsi_event, cons=cons)
-
-                if oral_anti_htns_delivered:
-                    df.at[person_id, 'la_gest_htn_on_treatment'] = True
-
-    def assessment_and_treatment_of_eclampsia(self, hsi_event, labour_stage):
-        """
-        This function represents the diagnosis and management of eclampsia during or following labour. This function
-        defines the required consumables and administers the intervention if available. The intervention is
-        intravenous magnesium sulphate.  It is called by HSI_Labour_PresentsForSkilledBirthAttendanceInLabour or
-        HSI_Labour_ReceivesPostnatalCheck
-        :param hsi_event: HSI event in which the function has been called:
-        (STR) 'hc' == health centre, 'hp' == hospital
-        :param labour_stage: intrapartum or postpartum period of labour (STR) 'ip' or 'pp':
-        """
-        df = self.sim.population.props
-        person_id = hsi_event.target
-        params = self.current_parameters
-        deliv_location = 'hc' if hsi_event.ACCEPTED_FACILITY_LEVEL == '1a' else 'hp'
-
-        if (df.at[person_id, 'ps_htn_disorders'] == 'eclampsia') or \
-           (df.at[person_id, 'pn_htn_disorders'] == 'eclampsia'):
-
-            mag_sulph_delivered = pregnancy_helper_functions.check_int_deliverable(
-                self, int_name='mgso4', hsi_event=hsi_event,
-                q_param=[params['prob_hcw_avail_anticonvulsant'], params[f'mean_hcw_competence_{deliv_location}']],
-                cons=self.item_codes_lab_consumables['magnesium_sulfate'],
-                opt_cons=self.item_codes_lab_consumables['eclampsia_management_optional'])
-
-            if (labour_stage == 'ip') and (df.at[person_id, 'ac_admitted_for_immediate_delivery'] == 'none'):
-                self.determine_delivery_mode_in_spe_or_ec(person_id, hsi_event, 'ec')
-
-            if mag_sulph_delivered:
-
-                # Treatment with magnesium reduces a womans risk of death from eclampsia
-                df.at[person_id, 'la_eclampsia_treatment'] = True
-
-    def assessment_for_assisted_vaginal_delivery(self, hsi_event, indication):
-        """
-        This function represents the diagnosis and management of obstructed labour during labour. This function
-        defines the required consumables and administers the intervention if available. The intervention in this
-        function is assisted vaginal delivery. It is called by HSI_Labour_PresentsForSkilledBirthAttendanceInLabour
-        :param hsi_event: HSI event in which the function has been called:
-        :param indication: STR indication for assessment and delivery of AVD
-        (STR) 'hc' == health centre, 'hp' == hospital
-        """
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.current_parameters
-        person_id = hsi_event.target
-        deliv_location = 'hc' if hsi_event.ACCEPTED_FACILITY_LEVEL == '1a' else 'hp'
-
-        def refer_for_cs():
-            if not indication == 'other':
-                mni[person_id]['referred_for_cs'] = True
-
-            if indication == 'spe_ec':
-                mni[person_id]['cs_indication'] = indication
-            elif indication == 'ol':
-                mni[person_id]['cs_indication'] = indication
-
-        if (df.at[person_id, 'ac_admitted_for_immediate_delivery'] == 'caesarean_now') or \
-           (df.at[person_id, 'ac_admitted_for_immediate_delivery'] == 'caesarean_future'):
-            return
-
-        # Define the consumables...
-        if df.at[person_id, 'la_obstructed_labour'] or (indication in ('spe_ec', 'other')):
-
-            # We assume women with CPD cannot be delivered via AVD and will require a caesarean
-            if not mni[person_id]['cpd']:
-
-                avd_delivered = pregnancy_helper_functions.check_int_deliverable(
-                    self, int_name='avd', hsi_event=hsi_event,
-                    q_param=[params['prob_hcw_avail_avd'], params[f'mean_hcw_competence_{deliv_location}']],
-                    cons=self.item_codes_lab_consumables['vacuum'],
-                    opt_cons=self.item_codes_lab_consumables['obstructed_labour'],
-                    equipment={'Delivery Forceps', 'Vacuum extractor'})
-
-                if avd_delivered:
-
-                    # If AVD was successful then we record the mode of delivery. We use this variable to reduce
-                    # risk of intrapartum still birth when applying risk in the death event
-                    if params['prob_successful_assisted_vaginal_delivery'] > self.rng.random_sample():
-                        mni[person_id]['mode_of_delivery'] = 'instrumental'
-                    else:
-                        # If unsuccessful, this woman will require a caesarean section
-                        refer_for_cs()
-                else:
-                    # If no consumables, this woman will require a caesarean section
-                    refer_for_cs()
-            else:
-                # If AVD is not clinically indicated, this woman will require a caesarean section
-                refer_for_cs()
-
-    def assessment_and_treatment_of_maternal_sepsis(self, hsi_event, labour_stage):
-        """
-        This function represents the diagnosis and management of maternal sepsis during or following labour. This
-        function defines the required consumables and administers the intervention if they are available. The
-        intervention in this function is maternal sepsis case management. It is called by either
-         HSI_Labour_PresentsForSkilledBirthAttendanceInLabour OR  HSI_Labour_ReceivesPostnatalCheck
-        :param hsi_event: HSI event in which the function has been called:
-        (STR) 'hc' == health centre, 'hp' == hospital
-        :param labour_stage: intrapartum or postpartum period of labour (STR) 'ip' or 'pp':
-        """
-        df = self.sim.population.props
-        params = self.current_parameters
-        person_id = hsi_event.target
-        deliv_location = 'hc' if hsi_event.ACCEPTED_FACILITY_LEVEL == '1a' else 'hp'
-
-        if (
-            df.at[person_id, 'la_sepsis'] or
-            df.at[person_id, 'la_sepsis_pp'] or
-            ((labour_stage == 'ip') and df.at[person_id, 'ps_chorioamnionitis']) or
-           (labour_stage == 'pp' and df.at[person_id, 'pn_sepsis_late_postpartum'])):
-
-            sepsis_treatment_delivered = pregnancy_helper_functions.check_int_deliverable(
-                self, int_name='sepsis_treatment', hsi_event=hsi_event,
-                q_param=[params['prob_hcw_avail_iv_abx'], params[f'mean_hcw_competence_{deliv_location}']],
-                cons=self.item_codes_lab_consumables['maternal_sepsis_core'],
-                opt_cons=self.item_codes_lab_consumables['maternal_sepsis_optional'])
-
-            if sepsis_treatment_delivered:
-                df.at[person_id, 'la_sepsis_treatment'] = True
-
-    def assessment_and_plan_for_antepartum_haemorrhage(self, hsi_event):
-        """
-        This function represents the diagnosis of antepartum haemorrhage during  labour. This
-        function ensures that woman is referred for comprehensive care via caesarean section and blood transfusion.
-        It is called by HSI_Labour_PresentsForSkilledBirthAttendanceInLabour
-        :param hsi_event: HSI event in which the function has been called:
-        (STR) 'hc' == health centre, 'hp' == hospital
-        """
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        person_id = hsi_event.target
-
-        # We assume that any woman who has been referred from antenatal inpatient care due to haemorrhage are
-        # automatically scheduled for blood transfusion
-        if (df.at[person_id, 'ps_antepartum_haemorrhage'] != 'none') and (df.at[person_id,
-                                                                                'ac_admitted_for_immediate_'
-                                                                                'delivery'] != 'none'):
-
-            mni[person_id]['referred_for_blood'] = True
-
-        elif df.at[person_id, 'la_antepartum_haem'] != 'none':
-
-            # Caesarean delivery reduces the risk of intrapartum still birth and blood transfusion reduces the risk
-            # of maternal death due to bleeding
-            mni[person_id]['referred_for_cs'] = True
-            mni[person_id]['cs_indication'] = 'la_aph'
-            mni[person_id]['referred_for_blood'] = True
-
-    def assessment_for_referral_uterine_rupture(self, hsi_event):
-        """
-        This function represents the diagnosis of uterine rupture during  labour and ensures
-        that a woman is referred for comprehensive care via caesarean section, surgical repair and blood transfusion.
-        It is called by HSI_Labour_PresentsForSkilledBirthAttendanceInLabour.
-        :param hsi_event: HSI event in which the function has been called:
-        (STR) 'hc' == health centre, 'hp' == hospital
-        """
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        person_id = hsi_event.target
-
-        # When uterine rupture is present, the mni dictionary is updated to allow treatment to be scheduled
-        if df.at[person_id, 'la_uterine_rupture']:
-            mni[person_id]['referred_for_surgery'] = True
-            mni[person_id]['referred_for_cs'] = True
-            mni[person_id]['cs_indication'] = 'ur'
-            mni[person_id]['referred_for_blood'] = True
-
-    def active_management_of_the_third_stage_of_labour(self, hsi_event):
-        """
-        This function represents the administration of active management of the third stage of labour. This
-        function checks the availability of consumables and delivers the intervention accordingly. It is called by
-        HSI_Labour_PresentsForSkilledBirthAttendanceFollowingLabour
-        :param hsi_event: HSI event in which the function has been called:
-        """
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.current_parameters
-        person_id = hsi_event.target
-        deliv_location = 'hc' if hsi_event.ACCEPTED_FACILITY_LEVEL == '1a' else 'hp'
-
-        amtsl_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='amtsl', hsi_event=hsi_event,
-            q_param=[params['prob_hcw_avail_uterotonic'], params[f'mean_hcw_competence_{deliv_location}']],
-            cons=self.item_codes_lab_consumables['amtsl'],
-            opt_cons=self.item_codes_lab_consumables['iv_drug_equipment'])
-
-        if amtsl_delivered:
-            mni[person_id]['amtsl_given'] = True
-
-    def assessment_and_treatment_of_pph_uterine_atony(self, hsi_event):
-        """
-        This function represents the diagnosis and management of postpartum haemorrhage secondary to uterine atony
-        following labour. This function defines the required consumables and administers the intervention if they are
-        available. The intervention in this function is  intravenous uterotonics followed by referral for further care
-        in the event of continued haemorrhage. It is called by HSI_Labour_ReceivesPostnatalCheck
-        :param hsi_event: HSI event in which the function has been called
-        """
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.current_parameters
-        person_id = hsi_event.target
-        deliv_location = 'hc' if hsi_event.ACCEPTED_FACILITY_LEVEL == '1a' else 'hp'
-
-        if df.at[person_id, 'la_postpartum_haem'] and not mni[person_id]['retained_placenta']:
-
-            pph_treatment_delivered = pregnancy_helper_functions.check_int_deliverable(
-                self, int_name='pph_treatment_uterotonics', hsi_event=hsi_event,
-                q_param=[params['prob_hcw_avail_uterotonic'], params[f'mean_hcw_competence_{deliv_location}']],
-                cons=self.item_codes_lab_consumables['pph_core'],
-                opt_cons=self.item_codes_lab_consumables['pph_optional'])
-
-            if pph_treatment_delivered:
-
-                # We apply a probability that this treatment will stop a womans bleeding in the first instance
-                # meaning she will not require further treatment
-                if params['prob_haemostatis_uterotonics'] > self.rng.random_sample():
-
-                    # Bleeding has stopped, this woman will not be at risk of death
-                    df.at[person_id, 'la_postpartum_haem'] = False
-                    mni[person_id]['uterine_atony'] = False
-
-                # If uterotonics do not stop bleeding the woman is referred for additional treatment
-                else:
-                    mni[person_id]['referred_for_surgery'] = True
-                    mni[person_id]['referred_for_blood'] = True
-
-    def assessment_and_treatment_of_pph_retained_placenta(self, hsi_event):
-        """
-        This function represents the diagnosis and management of postpartum haemorrhage secondary to retained placenta
-        following labour. This function defines the required consumables and administers the intervention if they are
-        available. The intervention in this function is manual removal of placenta (bedside) followed by referral for
-        further care in the event of continued haemorrhage. It is called by HSI_Labour_ReceivesPostnatalCheck
-        :param hsi_event: HSI event in which the function has been called:
-        """
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.current_parameters
-        person_id = hsi_event.target
-        deliv_location = 'hc' if hsi_event.ACCEPTED_FACILITY_LEVEL == '1a' else 'hp'
-
-        if (
-            (df.at[person_id, 'la_postpartum_haem'] and mni[person_id]['retained_placenta']) or
-            df.at[person_id, 'pn_postpartum_haem_secondary']
-        ):
-
-            pph_mrrp_delivered = pregnancy_helper_functions.check_int_deliverable(
-                self, int_name='pph_treatment_mrrp', hsi_event=hsi_event,
-                q_param=[params['prob_hcw_avail_man_r_placenta'], params[f'mean_hcw_competence_{deliv_location}']],
-                opt_cons=self.item_codes_lab_consumables['pph_optional'])
-
-            if pph_mrrp_delivered:
-
-                if params['prob_successful_manual_removal_placenta'] > self.rng.random_sample():
-
-                    df.at[person_id, 'la_postpartum_haem'] = False
-                    mni[person_id]['retained_placenta'] = False
-
-                    if df.at[person_id, 'pn_postpartum_haem_secondary']:
-                        df.at[person_id, 'pn_postpartum_haem_secondary'] = False
-
-                else:
-                    mni[person_id]['referred_for_surgery'] = True
-                    mni[person_id]['referred_for_blood'] = True
-
-    def surgical_management_of_pph(self, hsi_event):
-        """
-        This function represents the surgical management of postpartum haemorrhage (all-cause) following labour. This
-        function is called during HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare for women who have PPH and
-        medical management has failed.
-        :param hsi_event: HSI event in which the function has been called
-        """
-        person_id = hsi_event.target
-        df = self.sim.population.props
-        params = self.current_parameters
-        deliv_location = 'hc' if hsi_event.ACCEPTED_FACILITY_LEVEL == '1a' else 'hp'
-
-        pph_surg_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='pph_treatment_surg', hsi_event=hsi_event,
-            q_param=[params['prob_hcw_avail_surg'], params[f'mean_hcw_competence_{deliv_location}']],
-            cons=self.item_codes_lab_consumables['obstetric_surgery_core'],
-            opt_cons=self.item_codes_lab_consumables['obstetric_surgery_optional'],
-            equipment=hsi_event.healthcare_system.equipment.from_pkg_names('Major Surgery'))
-
-        if pph_surg_delivered:
-            # determine if uterine preserving surgery will be successful
-            treatment_success_pph = params['success_rate_pph_surgery'] > self.rng.random_sample()
-
-            if treatment_success_pph:
-                self.pph_treatment.set(person_id, 'surgery')
-            else:
-                # If the treatment is unsuccessful then women will require a hysterectomy to stop the bleeding
-                hsi_event.add_equipment({'Hysterectomy set'})
-                self.pph_treatment.set(person_id, 'hysterectomy')
-                df.at[person_id, 'la_has_had_hysterectomy'] = True
-
-    def blood_transfusion(self, hsi_event):
-        """
-        This function represents the blood transfusion during or after labour. This function is called during
-        HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare for women who have experience blood loss due to
-        antepartum haemorrhage, postpartum haemorrhage or uterine rupture
-        :param hsi_event: HSI event in which the function has been called
-        """
-        person_id = hsi_event.target
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.current_parameters
-        df = self.sim.population.props
-        deliv_location = 'hc' if hsi_event.ACCEPTED_FACILITY_LEVEL == '1a' else 'hp'
-
-        blood_transfusion_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='blood_transfusion', hsi_event=hsi_event,
-            q_param=[params['prob_hcw_avail_blood_tran'], params[f'mean_hcw_competence_{deliv_location}']],
-            cons=self.item_codes_lab_consumables['blood_transfusion'],
-            opt_cons=self.item_codes_lab_consumables['blood_test_equipment'],
-            equipment=hsi_event.healthcare_system.equipment.from_pkg_names('Blood Transfusion'))
-
-        if blood_transfusion_delivered:
-            mni[person_id]['received_blood_transfusion'] = True
-
-            # We assume that anaemia is corrected by blood transfusion
-            if df.at[person_id, 'pn_anaemia_following_pregnancy'] != 'none':
-                if params['treatment_effect_blood_transfusion_anaemia'] > self.rng.random_sample():
-                    pregnancy_helper_functions.store_dalys_in_mni(person_id, mni, 'severe_anaemia_resolution',
-                                                                  self.sim.date)
-                    df.at[person_id, 'pn_anaemia_following_pregnancy'] = 'none'
-
-    def assessment_and_treatment_of_anaemia(self, hsi_event):
-        """
-        This function represents the management of postnatal anaemia including iron and folic acid administration and
-        blood testing. Women with severe anaemia are scheduled to receive blood. It is called during
-        HSI_Labour_ReceivesPostnatalCheck
-        :param hsi_event: HSI event in which the function has been called
-        """
-        df = self.sim.population.props
-        person_id = hsi_event.target
-        params = self.current_parameters
-        mother = df.loc[person_id]
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        full_blood_count_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='full_blood_count', hsi_event=hsi_event,
-            opt_cons=self.item_codes_lab_consumables['blood_test_equipment'],
-            equipment={'Analyser, Haematology'}, dx_test='full_blood_count_hb_pn')
-
-        if full_blood_count_delivered:
-            # Start iron and folic acid supplementation for women not already receiving this
-            if not mother.la_iron_folic_acid_postnatal:
-
-                days = int((6 - df.at[person_id, 'pn_postnatal_period_in_weeks']) * 7)
-                dose = days * 3
-                cons = {_i: dose for _i in self.item_codes_lab_consumables['iron_folic_acid']}
-
-                iron_folic_acid_delivered = pregnancy_helper_functions.check_int_deliverable(
-                    self, int_name='iron_folic_acid', hsi_event=hsi_event, cons=cons)
-
-                if iron_folic_acid_delivered:
-                    df.at[person_id, 'la_iron_folic_acid_postnatal'] = True
-
-                    if self.rng.random_sample() < params['effect_of_ifa_for_resolving_anaemia']:
-                        # Store date of resolution for daly calculations
-                        pregnancy_helper_functions.store_dalys_in_mni(
-                            person_id, mni, f'{df.at[person_id, "pn_anaemia_following_pregnancy"]}_anaemia_resolution',
-                            self.sim.date)
-
-                        df.at[person_id, 'pn_anaemia_following_pregnancy'] = 'none'
-
-            # Severe anaemia would require treatment via blood transfusion
-            if mother.pn_anaemia_following_pregnancy == 'severe':
-                mni[person_id]['referred_for_blood'] = True
-
-    def assessment_for_depression(self, hsi_event):
-        """
-        This function schedules depression screening for women who attend postnatal care via the Depression module. It
-        is called within HSI_Labour_ReceivesPostnatalCheck.
-        :param hsi_event: HSI event in which the function has been called
-        """
-        person_id = hsi_event.target
-
-        if 'Depression' in self.sim.modules.keys():
-            self.sim.modules['Depression'].do_on_presentation_to_care(person_id=person_id,
-                                                                      hsi_event=hsi_event)
-
-    def interventions_delivered_pre_discharge(self, hsi_event):
-        """
-        This function contains the interventions that are delivered to women prior to discharge. This are considered
-        part of essential postnatal care and currently include testing for HIV and postnatal iron and folic acid
-        supplementation. It is called by HSI_Labour_ReceivesPostnatalCheck
-        :param hsi_event: HSI event in which the function has been called:
-        """
-        df = self.sim.population.props
-        person_id = int(hsi_event.target)
-        params = self.current_parameters
-
-        # HIV testing occurs within the HIV module for women who haven't already been diagnosed.
-        # The probability of getting the HIV test is determined by the Hiv module.
-        if 'Hiv' in self.sim.modules:
-            self.sim.modules['Hiv'].decide_whether_hiv_test_for_mother(person_id, referred_from="labour")
-
-        # ------------------------------- Postnatal iron and folic acid ---------------------------------------------
-        cons = {_i: params['number_ifa_tablets_required_postnatally'] for _i in
-                self.item_codes_lab_consumables['iron_folic_acid']}
-
-        iron_folic_acid_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='iron_folic_acid', hsi_event=hsi_event, cons=cons)
-
-        # Women are started on iron and folic acid for the next three months which reduces risk of anaemia in the
-        # postnatal period
-        if iron_folic_acid_delivered and (self.rng.random_sample() < params['prob_adherent_ifa']):
-            df.at[person_id, 'la_iron_folic_acid_postnatal'] = True
-
-    def run_if_receives_skilled_birth_attendance_cant_run(self, hsi_event):
-        """
-        This function is called by HSI_Labour_PresentsForSkilledBirthAttendanceFollowingLabour if the HSI is unable to
-        run on the date it has been scheduled for. For these women who cannot deliver in a facility despite presenting
-         for care, they will be scheduled to undergo a home birth via LabourAtHomeEvent and will continue with the
-         correct schedule of labour events
-        :param hsi_event: HSI event in which the function has been called:
-        """
-        person_id = hsi_event.target
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        logger.debug(key='message', data=f'HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour will not run for '
-                                         f'{person_id}')
-
-        # Women may have presented to HSI_Labour_PresentsForSkilledBirthAttendanceFollowingLabour following
-        # complications at a home birth. Those women should not be scheduled to LabourAtHomeEvent
-        if not mni[person_id]['sought_care_for_complication']:
-            mni[person_id]['delivery_setting'] = 'home_birth'
-            self.sim.schedule_event(LabourAtHomeEvent(self, person_id), self.sim.date)
-            mni[person_id]['hsi_cant_run'] = True
-
-    def run_if_receives_postnatal_check_cant_run(self, hsi_event):
-        """
-        This function is called by HSI_Labour_ReceivesPostnatalCheck if the HSI is unable to
-        run on the date it has been scheduled for. For these women who have may have experienced life threatening
-        complications we apply risk of death in this function, as it would have been applied in the HSI which can not
-        run
-        :param hsi_event: HSI event in which the function has been called:
-        """
-        person_id = hsi_event.target
-        logger.debug(key='message', data=f'HSI_Labour_ReceivesPostnatalCheck will not run for {person_id}')
-        self.apply_risk_of_early_postpartum_death(person_id)
-
-    def run_if_receives_comprehensive_emergency_obstetric_care_cant_run(self, hsi_event):
-        """
-        This function is called by HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare if the HSI is unable to
-        run on the date it has been scheduled for. For these women who have may have experienced life threatening
-        complications we apply risk of death in this function, as it would have been applied in the HSI which can not
-        run
-        :param hsi_event: HSI event in which the function has been called:
-        """
-        person_id = hsi_event.target
-        logger.debug(key='message', data=f'HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare will not run for'
-                                         f' {person_id}')
-
-        # For women referred to this event after the postnatal SBA HSI we apply risk of death (as if should have been
-        # applied in this event if it ran)
-        if hsi_event.timing == 'postpartum':
-            self.apply_risk_of_early_postpartum_death(person_id)
-
-    def do_at_generic_first_appt_emergency(
-        self,
-        person_id: int,
-        individual_properties: IndividualProperties,
-        schedule_hsi_event: HSIEventScheduler,
-        **kwargs,
-    ) -> None:
-        mni = self.sim.modules["PregnancySupervisor"].mother_and_newborn_info
-        labour_list = self.sim.modules["Labour"].women_in_labour
-
-        if person_id in labour_list:
-            la_currently_in_labour = individual_properties["la_currently_in_labour"]
-            if (
-                la_currently_in_labour
-                & mni[person_id]["sought_care_for_complication"]
-                & (mni[person_id]["sought_care_labour_phase"] == "intrapartum")
-            ):
-                event = HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour(
-                    module=self,
-                    person_id=person_id,
-                    facility_level_of_this_hsi=self.rng.choice(["1a", "1b"]),
-                )
-                schedule_hsi_event(
-                    event,
-                    priority=0,
-                    topen=self.sim.date,
-                    tclose=self.sim.date + pd.DateOffset(
-                        days=self.current_parameters['hsi_event_standard_delay_window']),
-                )
-
-class LabourOnsetEvent(Event, IndividualScopeEventMixin):
-    """
-    This is the LabourOnsetEvent. It is scheduled by the set_date_of_labour function for all women who are newly
-    pregnant. In addition it is scheduled via the Pregnancy Supervisor module for women who are going into preterm
-    labour and by the Care of Women During Pregnancy module for women who require emergency delivery as an intervention
-    to treat a pregnancy-threatening complication.
-
-    It represents the start of a womans labour and is the first event all woman who are going to give birth
-    pass through - regardless of mode of delivery or if they are already an inpatient. This event performs a number of
-    different functions including populating the mni dictionary to store additional variables important to labour
-    and HSIs, determining if and where a woman will seek care for delivery, schedules the LabourAtHome event and the
-    HSI_Labour_PresentsForSkilledAttendance at birth (depending on care seeking), the BirthAndPostnatalEvent and the
-    LabourDeathAndStillBirthEvent.
-    """
-
-    def __init__(self, module, individual_id):
-        super().__init__(module, person_id=individual_id)
-
-    def apply(self, individual_id):
-        df = self.sim.population.props
-        params = self.module.current_parameters
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        # First we use this check to determine if labour can precede (includes checks on is_alive)
-        if self.module.check_labour_can_proceed(individual_id):
-
-            # We indicate this woman is now in labour using this property, and by adding her individual ID to our
-            # labour list (for testing)
-            df.at[individual_id, 'la_currently_in_labour'] = True
-            self.module.women_in_labour.append(individual_id)
-
-            # We then run the labour_characteristics_checker as a final check that only appropriate women are here
-            self.module.labour_characteristics_checker(individual_id)
-
-            # Update the mni with new variables
-            pregnancy_helper_functions.update_mni_dictionary(self.module, individual_id)
-
-            # ===================================== LABOUR STATE  =====================================================
-            # Next we categories each woman according to her gestation age at delivery. These categories include term
-            # (37-42 weeks gestational age), post term (42 weeks plus), early preterm (24-33 weeks) and late preterm
-            # (34-36 weeks)
-
-            # First we calculate foetal age - days from conception until todays date and then add 2 weeks to calculate
-            # gestational age
-            foetal_age_in_days = (self.sim.date - df.at[individual_id, 'date_of_last_pregnancy']).days
-            gestational_age_in_days = foetal_age_in_days + 14
-
-            # We use parameters containing the upper and lower limits, in days, that a mothers pregnancy has to be to be
-            # categorised accordingly
-            if params['list_limits_for_defining_term_status'][0] <= gestational_age_in_days <= \
-               params['list_limits_for_defining_term_status'][1]:
-
-                mni[individual_id]['labour_state'] = 'term_labour'
-
-            # Here we allow a woman to go into early preterm labour with a gestational age of 23 (limit is 24) to
-            # account for PregnancySupervisor only updating weekly
-            elif params['list_limits_for_'
-                        'defining_term_status'][2] <= gestational_age_in_days <= params['list_limits_for_'
-                                                                                        'defining_term_status'][3]:
-
-                mni[individual_id]['labour_state'] = 'early_preterm_labour'
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['early_preterm_labour'] += 1
-
-            elif params['list_limits_for_defining_term_status'][4] <= gestational_age_in_days <= params['list_limits'
-                                                                                                        '_for_defining'
-                                                                                                        '_term_'
-                                                                                                        'status'][5]:
-
-                mni[individual_id]['labour_state'] = 'late_preterm_labour'
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['late_preterm_labour'] += 1
-
-            elif gestational_age_in_days >= params['list_limits_for_defining_term_status'][6]:
-
-                mni[individual_id]['labour_state'] = 'postterm_labour'
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['post_term_labour'] += 1
-
-            labour_state = mni[individual_id]['labour_state']
-
-            # We check all women have had their labour state set
-            if labour_state is None:
-                logger.info(key='error', data=f'Mother {individual_id} has not had their labour state stored in '
-                                              f'the mni')
-
-            logger.debug(key='message', data=f'This is LabourOnsetEvent, person {individual_id} has now gone into '
-                                             f'{labour_state} on date {self.sim.date}')
-
-            # ----------------------------------- FOETAL WEIGHT/BIRTH WEIGHT ----------------------------------------
-            # Here we determine the weight of the foetus being carried by this mother, this is calculated here to allow
-            # the size of the baby to effect risk of certain maternal complications (i.e. obstructed labour)
-            if df.at[individual_id, 'ps_gestational_age_in_weeks'] < 24:
-                mean_birth_weight_list_location = 1
-            else:
-                mean_birth_weight_list_location = int(min(41, df.at[individual_id, 'ps_gestational_age_in_weeks']) - 24)
-
-            standard_deviation = params['standard_deviation_birth_weights'][mean_birth_weight_list_location]
-
-            # We randomly draw this newborns weight from a normal distribution around the mean for their gestation
-            birth_weight = self.module.rng.normal(loc=params['mean_birth_weights'][mean_birth_weight_list_location],
-                                                  scale=standard_deviation)
-
-            # Then we calculate the 10th and 90th percentile, these are the case definition for 'small for gestational
-            # age and 'large for gestational age'
-            small_for_gestational_age_cutoff = scipy.stats.norm.ppf(
-                0.1, loc=params['mean_birth_weights'][mean_birth_weight_list_location], scale=standard_deviation)
-
-            large_for_gestational_age_cutoff = scipy.stats.norm.ppf(
-                0.9, loc=params['mean_birth_weights'][mean_birth_weight_list_location], scale=standard_deviation)
-
-            # Make the appropriate changes to the mni dictionary (both are stored as property of the newborn on birth)
-            if birth_weight >= params['birth_weight_threshold_macrosomia']:
-                mni[individual_id]['birth_weight'] = 'macrosomia'
-            elif birth_weight >= params['birth_weight_threshold_normal']:
-                if self.module.rng.random_sample() < params['residual_prob_of_macrosomia']:
-                    mni[individual_id]['birth_weight'] = 'macrosomia'
-                else:
-                    mni[individual_id]['birth_weight'] = 'normal_birth_weight'
-            elif params['birth_weight_threshold_low'] <= birth_weight < params['birth_weight_threshold_normal']:
-                mni[individual_id]['birth_weight'] = 'low_birth_weight'
-            elif params['birth_weight_threshold_very_low'] <= birth_weight < params['birth_weight_threshold_low']:
-                mni[individual_id]['birth_weight'] = 'very_low_birth_weight'
-            elif birth_weight < params['birth_weight_threshold_very_low']:
-                mni[individual_id]['birth_weight'] = 'extremely_low_birth_weight'
-
-            if birth_weight < small_for_gestational_age_cutoff:
-                mni[individual_id]['birth_size'] = 'small_for_gestational_age'
-            elif birth_weight > large_for_gestational_age_cutoff:
-                mni[individual_id]['birth_size'] = 'large_for_gestational_age'
-            else:
-                mni[individual_id]['birth_size'] = 'average_for_gestational_age'
-
-            # ===================================== CARE SEEKING AND DELIVERY SETTING ================================
-            # Next we determine if women who are now in labour will seek care for delivery. We assume women who have
-            # been admitted antenatally for delivery will be delivering in hospital and that is scheduled accordingly
-
-            if df.at[individual_id, 'ac_admitted_for_immediate_delivery'] == 'none':
-
-                # Here we calculate this womans predicted risk of home birth and health centre birth
-                pred_hb_delivery = self.module.la_linear_models['probability_delivery_at_home'].predict(
-                    df.loc[[individual_id]])[individual_id]
-                pred_hc_delivery = self.module.la_linear_models['probability_delivery_health_centre'].predict(
-                    df.loc[[individual_id]])[individual_id]
-                pred_hp_delivery = params['probability_delivery_hospital']
-
-                # The denominator is calculated
-                denom = pred_hp_delivery + pred_hb_delivery + pred_hc_delivery
-
-                # Followed by the probability of each of the three outcomes - home birth, health centre birth or
-                # hospital birth
-                prob_hb = pred_hb_delivery / denom
-                prob_hc = pred_hc_delivery / denom
-                prob_hp = pred_hp_delivery / denom
-
-                # And a probability weighted random draw is used to determine where the woman will deliver
-                facility_types = ['home_birth', 'health_centre', 'hospital']
-
-                # This allows us to simply manipulate care seeking during labour test file
-                if mni[individual_id]['test_run']:
-                    probabilities = params['test_care_seeking_probs']
-                else:
-                    probabilities = [prob_hb, prob_hc, prob_hp]
-
-                mni[individual_id]['delivery_setting'] = self.module.rng.choice(facility_types, p=probabilities)
-
-            else:
-                # We assume all women with complications will deliver in a hospital
-                mni[individual_id]['delivery_setting'] = 'hospital'
-
-            # Check all women's 'delivery setting' is set
-            if mni[individual_id]['delivery_setting'] is None:
-                logger.info(key='error', data=f'Mother {individual_id} did not have their delivery setting stored in '
-                                              f'the mni')
-
-            # Women delivering at home move the the LabourAtHomeEvent as they will not receive skilled birth attendance
-            if mni[individual_id]['delivery_setting'] == 'home_birth':
-                self.sim.schedule_event(LabourAtHomeEvent(self.module, individual_id), self.sim.date)
-
-            # Otherwise the appropriate HSI is scheduled
-            elif mni[individual_id]['delivery_setting'] == 'health_centre':
-                health_centre_delivery = HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour(
-                    self.module, person_id=individual_id, facility_level_of_this_hsi='1a')
-                self.sim.modules['HealthSystem'].schedule_hsi_event(health_centre_delivery, priority=0,
-                                                                    topen=self.sim.date,
-                                                                    tclose=self.sim.date +
-                                                                    DateOffset(days=params['delivery_event_delay_window']))
-
-            elif mni[individual_id]['delivery_setting'] == 'hospital':
-                facility_level = self.module.rng.choice(['1b', '2'])
-                hospital_delivery = HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour(
-                    self.module, person_id=individual_id, facility_level_of_this_hsi=facility_level)
-                self.sim.modules['HealthSystem'].schedule_hsi_event(hospital_delivery, priority=0,
-                                                                    topen=self.sim.date,
-                                                                    tclose=self.sim.date +
-                                                                    DateOffset(days=params['delivery_event_delay_window']))
-
-            # ======================================== SCHEDULING BIRTH AND DEATH EVENTS ============================
-            # We schedule all women to move through both the death and birth event.
-
-            # The death event is scheduled to happen after a woman has received care OR delivered at home to allow for
-            # any treatment effects to mitigate risk of poor outcomes
-            self.sim.schedule_event(LabourDeathAndStillBirthEvent(self.module, individual_id), self.module.sim.date +
-                                    DateOffset(days=params['death_stillbirth_event_delay']))
-
-            # After the death event women move to the Birth Event where, for surviving women and foetus, birth occurs
-            # in the simulation
-            self.sim.schedule_event(BirthAndPostnatalOutcomesEvent(self.module, individual_id), self.module.sim.date +
-                                    DateOffset(days=params['birth_event_delay']))
-
-
-class LabourAtHomeEvent(Event, IndividualScopeEventMixin):
-    """
-    This is the LabourAtHomeEvent. It is scheduled by the LabourOnsetEvent for women who will not seek delivery care at
-    a  health facility. This event applies the probability that women delivering at home will experience
-    complications associated with the intrapartum phase of labour and makes the appropriate changes to the data frame.
-     Additionally, this event applies a probability that women who develop complications during a home birth may choose
-     to seek care from at a health facility. In that case the appropriate HSI is scheduled.
-     """
-
-    def __init__(self, module, individual_id):
-        super().__init__(module, person_id=individual_id)
-
-    def apply(self, individual_id):
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.module.current_parameters
-
-        if not df.at[individual_id, 'is_alive']:
-            return
-
-        # Check only women delivering at home pass through this event and that the right characteristics are present
-        if not mni[individual_id]['delivery_setting'] == 'home_birth':
-            logger.info(key='error', data=f'Mother {individual_id} arrived at home birth event incorrectly')
-            return
-
-        self.module.labour_characteristics_checker(individual_id)
-
-        # ===================================  APPLICATION OF COMPLICATIONS ===========================================
-        # Using the complication_application function we loop through each complication and determine if a woman
-        # will experience any of these if she has delivered at home
-        for complication in ['obstruction_cpd', 'obstruction_malpos_malpres', 'obstruction_other',
-                             'placental_abruption', 'antepartum_haem', 'sepsis_chorioamnionitis', 'uterine_rupture']:
-            self.module.set_intrapartum_complications(individual_id, complication=complication)
-
-        if df.at[individual_id, 'la_obstructed_labour']:
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['obstructed_labour'] += 1
-
-        # And we determine if any existing hypertensive disorders would worsen
-        self.module.progression_of_hypertensive_disorders(individual_id, property_prefix='ps')
-
-        # ==============================  CARE SEEKING FOLLOWING COMPLICATIONS ========================================
-        # Next we determine if women who develop a complication during a home birth will seek care
-
-        # (Women who have been scheduled a home birth after seeking care at a facility that didnt have capacity to
-        # deliver the HSI will not try to seek care if they develop a complication)
-        if not mni[individual_id]['hsi_cant_run']:
-
-            if df.at[individual_id, 'la_obstructed_labour'] or \
-                (df.at[individual_id, 'la_antepartum_haem'] != 'none') or \
-                df.at[individual_id, 'la_sepsis'] or \
-                (df.at[individual_id, 'ps_htn_disorders'] == 'eclampsia') or \
-                ((df.at[individual_id, 'ps_htn_disorders'] == 'severe_pre_eclamp') and
-                 mni[individual_id]['new_onset_spe']) or df.at[individual_id, 'la_uterine_rupture']:
-
-                if self.module.rng.random_sample() < params['prob_careseeking_for_complication']:
-                    mni[individual_id]['sought_care_for_complication'] = True
-                    mni[individual_id]['sought_care_labour_phase'] = 'intrapartum'
-
-                    # We assume women present to the health system through the generic a&e appointment
-                    from tlo.methods.hsi_generic_first_appts import HSI_GenericEmergencyFirstAppt
-
-                    event = HSI_GenericEmergencyFirstAppt(
-                        module=self.module,
-                        person_id=individual_id)
-
-                    self.sim.modules['HealthSystem'].schedule_hsi_event(event,
-                                                                        priority=0,
-                                                                        topen=self.sim.date,
-                                                                        tclose=self.sim.date +
-                                                                        DateOffset(days=params['hsi_event_standard_delay_window']))
-                else:
-                    mni[individual_id]['didnt_seek_care'] = True
-
-
-class LabourDeathAndStillBirthEvent(Event, IndividualScopeEventMixin):
-    """
-     This is the LabourDeathAndStillBirthEvent. It is scheduled by the LabourOnsetEvent for all women in the labour
-     module following the application of complications (and possibly treatment) for women who have given birth at home
-     OR in a facility . This event determines if women who have experienced complications in labour will die or
-     experience an intrapartum stillbirth.
-     """
-
-    def __init__(self, module, individual_id):
-        super().__init__(module, person_id=individual_id)
-
-    def apply(self, individual_id):
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.module.current_parameters
-
-        if not df.at[individual_id, 'is_alive']:
-            return
-
-        # Check the correct amount of time has passed between labour onset and this event event
-        if not (self.sim.date - df.at[individual_id, 'la_due_date_current_pregnancy']) == pd.to_timedelta(4, unit='D'):
-            logger.info(key='error', data=f'Mother {individual_id} arrived at LabourDeathAndStillBirthEvent at the '
-                                          f'wrong date')
-
-        self.module.labour_characteristics_checker(individual_id)
-
-        # Function checks df for any potential cause of death, uses CFR parameters to determine risk of death
-        # (either from one or multiple causes) and if death occurs returns the cause
-        potential_cause_of_death = pregnancy_helper_functions.check_for_risk_of_death_from_cause_maternal(
-            self.module, individual_id=individual_id, timing='intrapartum')
-
-        # If a cause is returned death is scheduled
-        if potential_cause_of_death:
-            pregnancy_helper_functions.log_mni_for_maternal_death(self.module, individual_id)
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['direct_mat_death'] += 1
-            self.sim.modules['Demography'].do_death(individual_id=individual_id, cause=potential_cause_of_death,
-                                                    originating_module=self.sim.modules['Labour'])
-
-            mni[individual_id]['death_in_labour'] = True
-
-        # Next we determine if she will experience a stillbirth during her delivery
-        outcome_of_still_birth_equation = self.module.predict(self.module.la_linear_models['intrapartum_still_birth'],
-                                                              individual_id)
-
-        # We also assume that if a womans labour has started prior to 24 weeks the baby would not survive and we class
-        # this as a stillbirth
-        if (df.at[individual_id, 'ps_gestational_age_in_weeks'] < 24) or outcome_of_still_birth_equation:
-            logger.debug(key='message', data=f'person {individual_id} has experienced an intrapartum still birth')
-
-            random_draw = self.module.rng.random_sample()
-            self.module.intrapartum_stillbirth_since_last_reset += 1
-            # If this woman will experience a stillbirth and she was not pregnant with twins OR she was pregnant with
-            # twins but both twins have died during labour we reset/set the appropriate variables
-            if not df.at[individual_id, 'ps_multiple_pregnancy'] or \
-                (df.at[individual_id, 'ps_multiple_pregnancy'] and (random_draw < params['prob_both_twins_ip_still_'
-                                                                                         'birth'])):
-
-                df.at[individual_id, 'la_intrapartum_still_birth'] = True
-                # This variable is therefore only ever true when the pregnancy has ended in stillbirth
-                df.at[individual_id, 'ps_prev_stillbirth'] = True
-
-                # Next reset pregnancy and update contraception
-                self.sim.modules['Contraception'].end_pregnancy(individual_id)
-
-            # If one twin survives we store this as a property of the MNI which is reference on_birth of the newborn
-            # outcomes to ensure this twin pregnancy only leads to one birth
-            elif (df.at[individual_id, 'ps_multiple_pregnancy'] and (random_draw > params['prob_both_twins_ip_still_'
-                                                                                          'birth'])):
-                df.at[individual_id, 'ps_prev_stillbirth'] = True
-                mni[individual_id]['single_twin_still_birth'] = True
-                logger.debug(key='message', data=f'single twin stillbirth for {individual_id}')
-
-        if mni[individual_id]['death_in_labour'] and df.at[individual_id, 'la_intrapartum_still_birth']:
-            # We delete the mni dictionary if both mother and baby have died in labour, if the mother has died but
-            # the baby has survived we delete the dictionary following the on_birth function of NewbornOutcomes
-            del mni[individual_id]
-
-        if df.at[individual_id, 'la_intrapartum_still_birth'] or mni[individual_id]['single_twin_still_birth']:
-            self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['intrapartum_stillbirth'] += 1
-
-        # Reset property
-        if individual_id in mni:
-            mni[individual_id]['didnt_seek_care'] = False
-
-        # Finally, reset some treatment variables
-        if not potential_cause_of_death:
-            df.at[individual_id, 'la_maternal_hypertension_treatment'] = False
-            df.at[individual_id, 'ac_iv_anti_htn_treatment'] = False
-            df.at[individual_id, 'ac_mag_sulph_treatment'] = False
-            df.at[individual_id, 'la_eclampsia_treatment'] = False
-            df.at[individual_id, 'la_severe_pre_eclampsia_treatment'] = False
-
-
-class BirthAndPostnatalOutcomesEvent(Event, IndividualScopeEventMixin):
-    """
-    This is BirthAndPostnatalOutcomesEvent. It is scheduled by LabourOnsetEvent when women go into labour. This event
-    calls the do_birth function for all women who have gone into labour to generate a newborn within the simulation.
-    Additionally, this event applies the incidence of complications immediately following birth and determines if each
-    woman will receive a full postnatal check-up and when.
-    """
-
-    def __init__(self, module, mother_id):
-        super().__init__(module, person_id=mother_id)
-
-    def apply(self, mother_id):
-        df = self.sim.population.props
-        person = df.loc[mother_id]
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.module.current_parameters
-
-        # This event tells the simulation that the woman's pregnancy is over and generates the new child in the
-        # data frame - Check the correct amount of time has passed between labour onset and birth event and that women
-        # at the event have the right characteristics present
-
-        if not (self.sim.date - df.at[mother_id, 'la_due_date_current_pregnancy']) == pd.to_timedelta(5, unit='D'):
-            logger.info(key='error', data=f'Mother {mother_id} arrived at BirthAndPostnatalOutcomesEvent at the '
-                                          f'wrong date')
-
-        self.module.labour_characteristics_checker(mother_id)
-
-        if not person.is_alive and person.la_intrapartum_still_birth:
-            return
-
-        # =============================================== BIRTH ====================================================
-        # If the mother is alive and still pregnant OR has died but the foetus has survived we generate a child.
-
-        # Live women are scheduled to move to the postpartum event to determine if they experience any additional
-        # complications
-
-        if (person.is_alive and person.is_pregnant and not person.la_intrapartum_still_birth) or \
-           (not person.is_alive and mni[mother_id]['death_in_labour'] and not person.la_intrapartum_still_birth):
-            logger.info(key='message', data=f'A Birth is now occurring, to mother {mother_id}')
-
-            # If the mother is pregnant with twins, we call the do_birth function twice and then link the twins
-            # (via sibling id) in the newborn module
-            if person.ps_multiple_pregnancy:
-                child_one = self.sim.do_birth(mother_id)
-
-                if not mni[mother_id]['single_twin_still_birth']:
-                    child_two = self.sim.do_birth(mother_id)
-                    logger.debug(key='message', data=f'Mother {mother_id} will now deliver twins {child_one} & '
-                                                     f'{child_two}')
-                    self.sim.modules['NewbornOutcomes'].link_twins(child_one, child_two, mother_id)
-            else:
-                self.sim.do_birth(mother_id)
-
-        df = self.sim.population.props
-
-        # If the mother survived labour but experienced a stillbirth we reset all the relevant pregnancy variables now
-        if df.at[mother_id, 'is_alive'] and df.at[mother_id, 'la_intrapartum_still_birth']:
-            self.sim.modules['Labour'].further_on_birth_labour(mother_id)
-            self.sim.modules['PregnancySupervisor'].further_on_birth_pregnancy_supervisor(mother_id)
-            self.sim.modules['PostnatalSupervisor'].further_on_birth_postnatal_supervisor(mother_id)
-            self.sim.modules['CareOfWomenDuringPregnancy'].further_on_birth_care_of_women_in_pregnancy(mother_id)
-
-        # Next we apply the risk of complications following delivery
-        if df.at[mother_id, 'is_alive']:
-
-            df.at[mother_id, 'la_is_postpartum'] = True
-            df.at[mother_id, 'la_date_most_recent_delivery'] = self.sim.date
-
-            for complication in ['sepsis_endometritis', 'sepsis_urinary_tract', 'sepsis_skin_soft_tissue',
-                                 'pph_uterine_atony', 'pph_retained_placenta', 'pph_other']:
-                self.module.set_postpartum_complications(mother_id, complication=complication)
-
-            if df.at[mother_id, 'la_sepsis_pp']:
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['sepsis_postnatal'] += 1
-
-            if df.at[mother_id, 'la_postpartum_haem']:
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['primary_postpartum_haemorrhage'] += 1
-
-            self.module.progression_of_hypertensive_disorders(mother_id, property_prefix='pn')
-
-            # Following this we determine if this woman will receive/seek care for postnatal care after delivery
-            if (df.at[mother_id, 'la_sepsis_pp'] or
-                df.at[mother_id, 'la_postpartum_haem'] or
-                ((df.at[mother_id, 'pn_htn_disorders'] == 'severe_pre_eclamp') and mni[mother_id]['new_onset_spe']) or
-               (df.at[mother_id, 'pn_htn_disorders'] == 'eclampsia')):
-
-                # Women with complications have a higher baseline probability of seeking postnatal care
-                prob_pnc = params['prob_careseeking_for_complication_pn']
-                has_comps = True
-
-            else:
-                # We use a linear model to determine if women without complications will receive any postnatal care
-                prob_pnc = self.module.la_linear_models['postnatal_check'].predict(
-                    df.loc[[mother_id]],
-                    mode_of_delivery=pd.Series(mni[mother_id]['mode_of_delivery'], index=df.loc[[mother_id]].index),
-                    delivery_setting=pd.Series(mni[mother_id]['delivery_setting'], index=df.loc[[mother_id]].index)
-                )[mother_id]
-                has_comps = False
-
-            # If she will receive PNC, we determine if this will happen less than 48 hours from birth or later
-            if self.module.rng.random_sample() < prob_pnc:
-                timing = self.module.rng.choice(['<48', '>48'], p=params['prob_timings_pnc'])
-
-                if timing == '<48' or has_comps:
-                    mni[mother_id]['will_receive_pnc'] = 'early'
-
-                    early_event = HSI_Labour_ReceivesPostnatalCheck(
-                        module=self.module, person_id=mother_id)
-
-                    self.sim.modules['HealthSystem'].schedule_hsi_event(
-                        early_event,
-                        priority=0,
-                        topen=self.sim.date,
-                        tclose=self.sim.date + DateOffset(days=2))
-
-                else:
-                    # For women who do not have prompt PNC, we determine if they will die from complications occurring
-                    # following birth that have not been treated
-                    mni[mother_id]['will_receive_pnc'] = 'late'
-                    mni[mother_id]['didnt_seek_care'] = True
-                    self.module.apply_risk_of_early_postpartum_death(mother_id)
-            else:
-                # Similarly for women who will not receive PNC at all we apply risk of death
-                mni[mother_id]['didnt_seek_care'] = True
-                self.module.apply_risk_of_early_postpartum_death(mother_id)
-
-
-class HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is the HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour. This event is the first HSI for women who have
-    chosen to deliver in a health care facility. Broadly this HSI represents care provided by a skilled birth attendant
-    during labour. This event...
-
-    1.) Determines if women will benefit from prophylactic interventions and delivers the interventions
-    2.) Applies risk of intrapartum complications
-    3.) Determines if women who have experience complications will benefit from treatment interventions and delivers
-        the interventions
-    4.) Schedules additional comprehensive emergency obstetric care for women who need it. (Comprehensive
-        interventions (blood transfusion, caeasarean section and surgery) are housed within a different HSI.)
-
-    Only interventions that can be delivered in BEmONC facilities are delivered in this HSI. These include intravenous
-    antibiotics, intravenous anticonvulsants and assisted vaginal delivery. Additionally women may receive
-    antihypertensives in line with Malawi's EHP. Interventions will only be attempted to be delivered if the squeeze
-    factor of the HSI is below a predetermined threshold of each intervention. CEmONC level interventions are managed
-    within HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare
-    """
-
-    def __init__(self, module, person_id, facility_level_of_this_hsi):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, Labour)
-
-        self.TREATMENT_ID = 'DeliveryCare_Basic'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'NormalDelivery': 1})
-        self.ACCEPTED_FACILITY_LEVEL = facility_level_of_this_hsi
-        params = module.current_parameters
-        self.BEDDAYS_FOOTPRINT = self.make_beddays_footprint({'maternity_bed': params['beddays_regular_delivery']})
-
-    def apply(self, person_id, squeeze_factor):
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        df = self.sim.population.props
-        params = self.module.current_parameters
-        deliv_location = 'hc' if self.ACCEPTED_FACILITY_LEVEL == '1a' else 'hp'
-
-        if not df.at[person_id, 'is_alive']:
-            return
-
-        # First we capture women who have presented to this event during labour at home. Currently we just set these
-        # women to be delivering at a health centre (this will need to be randomised to match any available data)
-        if mni[person_id]['delivery_setting'] == 'home_birth' and mni[person_id]['sought_care_for_complication']:
-            mni[person_id]['delivery_setting'] = 'health_centre'
-
-        # Next we check this woman has the right characteristics to be at this event
-        self.module.labour_characteristics_checker(person_id)
-
-        # Log potential error
-        if mni[person_id]['delivery_setting'] == 'home_birth':
-            logger.info(key='error', data=f'Mother {person_id} is receiving SBA with delivery setting as home birth')
-
-        # Here we ensure that women who were admitted via the antenatal ward for assisted/caesarean delivery have the
-        # correct variables updated leading to referral for delivery
-        if (df.at[person_id, 'ac_admitted_for_immediate_delivery'] == 'caesarean_now') or \
-           (df.at[person_id, 'ac_admitted_for_immediate_delivery'] == 'caesarean_future'):
-            mni[person_id]['referred_for_cs'] = True
-
-        elif df.at[person_id, 'ac_admitted_for_immediate_delivery'] == 'avd_now':
-            self.module.assessment_for_assisted_vaginal_delivery(self, indication='spe_ec')
-
-        birth_kit_used = pregnancy_helper_functions.check_int_deliverable(
-            self.module, int_name='birth_kit',
-            hsi_event=self, cons=self.module.item_codes_lab_consumables['delivery_core'],
-            opt_cons=self.module.item_codes_lab_consumables['delivery_optional'])
-
-        if birth_kit_used:
-            mni[person_id]['clean_birth_practices'] = True
-
-        # Add used equipment
-        self.add_equipment({'Delivery set', 'Weighing scale', 'Stethoscope, foetal, monaural, Pinard, plastic',
-                            'Resuscitaire', 'Sphygmomanometer', 'Tray, emergency', 'Suction machine',
-                            'Thermometer', 'Drip stand', 'Infusion pump', 'Board for Cord Knotting',
-                            'Cot, baby (bassinet), hospital-type', 'Delivery Beds with Stirrups', 'Fetoscope',
-                            'Mucous Extractor for neonates', 'Amnio hook', 'Incubator, infant'})
-
-        if self.ACCEPTED_FACILITY_LEVEL == '2':
-            self.add_equipment({'Cardiotocography'})
-
-        # ===================================== PROPHYLACTIC CARE ===================================================
-        # The following function manages the consumables and administration of prophylactic interventions in labour
-        # (clean delivery practice, antibiotics for PROM, steroids for preterm labour)
-
-        self.module.prophylactic_labour_interventions(self)
-
-        # ================================= PROPHYLACTIC MANAGEMENT PRE-ECLAMPSIA  ==============================
-        # Next we see if women with severe pre-eclampsia will be identified and treated, reducing their risk of
-        # eclampsia
-        self.module.assessment_and_treatment_of_severe_pre_eclampsia_mgso4(self, 'ip')
-
-        # ===================================== APPLYING COMPLICATION INCIDENCE =======================================
-        # Following administration of prophylaxis we assess if this woman will develop any complications during labour.
-        # Women who have sought care because of complication have already had these risk applied so it doesnt happen
-        # again
-
-        if not mni[person_id]['sought_care_for_complication']:
-            for complication in ['obstruction_cpd', 'obstruction_malpos_malpres', 'obstruction_other',
-                                 'placental_abruption', 'antepartum_haem', 'sepsis_chorioamnionitis',
-                                 'uterine_rupture']:
-                # Uterine rupture is the only complication we dont apply the risk of here due to the causal link
-                # between obstructed labour and uterine rupture. Therefore we want interventions for obstructed labour
-                # to reduce the risk of uterine rupture
-
-                self.module.set_intrapartum_complications(person_id, complication=complication)
-            self.module.progression_of_hypertensive_disorders(person_id, property_prefix='ps')
-
-            if df.at[person_id, 'la_obstructed_labour']:
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['obstructed_labour'] += 1
-
-        # ======================================= COMPLICATION MANAGEMENT ==========================
-        # Next, women in labour are assessed for complications and treatment delivered if a need is identified and
-        # consumables are available
-
-        self.module.assessment_for_assisted_vaginal_delivery(self, indication='ol')
-        self.module.assessment_and_treatment_of_maternal_sepsis(self, 'ip')
-        self.module.assessment_and_treatment_of_hypertension(self, labour_stage='ip')
-        self.module.assessment_and_plan_for_antepartum_haemorrhage(self)
-        self.module.assessment_and_treatment_of_eclampsia(self, 'ip')
-        self.module.assessment_for_referral_uterine_rupture(self)
-
-        # -------------------------- Active Management of the third stage of labour ----------------------------------
-        # Prophylactic treatment to prevent postpartum bleeding is applied
-        if not mni[person_id]['sought_care_for_complication']:
-            self.module.active_management_of_the_third_stage_of_labour(self)
-
-        # -------------------------- Caesarean section/AVD for un-modelled reason ------------------------------------
-        # We apply a probability to women who have not already been allocated to undergo assisted/caesarean delivery
-        # that they will require assisted/caesarean delivery to capture indications which are not explicitly modelled
-        if not mni[person_id]['referred_for_cs'] and (not mni[person_id]['mode_of_delivery'] == 'instrumental'):
-            if df.at[person_id, 'la_previous_cs_delivery'] > 1:
-                mni[person_id]['referred_for_cs'] = True
-                mni[person_id]['cs_indication'] = 'previous_scar'
-
-            elif self.module.rng.random_sample() < params['residual_prob_caesarean']:
-                mni[person_id]['referred_for_cs'] = True
-                mni[person_id]['cs_indication'] = 'other'
-
-            elif self.module.rng.random_sample() < params['residual_prob_avd']:
-                self.module.assessment_for_assisted_vaginal_delivery(self, indication='other')
-
-        # -------------------------- Newborn resuscitation ------------------------------------------------------------
-        # We check in this HSI that if the mother has a live born baby who requires resucitation that they will receive
-        # the intervention
-        if not mni[person_id]['sought_care_for_complication']:
-            # TODO: potential issue is that this consumable is being logged now for every birth as opposed to
-            #  for each birth where resuscitation of the newborn is required
-
-            neo_resus_delivered = pregnancy_helper_functions.check_int_deliverable(
-                self.module, int_name='neo_resus', hsi_event=self,
-                q_param=[params['prob_hcw_avail_neo_resus'], params[f'mean_hcw_competence_{deliv_location}']],
-                cons=self.module.item_codes_lab_consumables['resuscitation'],
-                equipment={'Ambu bag, infant with mask', 'Resuscitator, manual, infant'})
-
-            if neo_resus_delivered:
-                mni[person_id]['neo_will_receive_resus_if_needed'] = True
-
-        # ========================================== SCHEDULING CEMONC CARE =========================================
-        # Finally women who require additional treatment have the appropriate HSI scheduled to deliver further care
-
-        if mni[person_id]['referred_for_cs'] or \
-            mni[person_id]['referred_for_surgery'] or \
-           mni[person_id]['referred_for_blood']:
-
-            if self.ACCEPTED_FACILITY_LEVEL != '1a':
-                cemonc_fl = str(self.ACCEPTED_FACILITY_LEVEL)
-            else:
-                cemonc_fl = self.module.rng.choice(['1b', '2'])
-
-            surgical_management = HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare(
-                self.module, person_id=person_id, timing='intrapartum', facility_level_of_this_hsi=cemonc_fl)
-            self.sim.modules['HealthSystem'].schedule_hsi_event(surgical_management,
-                                                                priority=0,
-                                                                topen=self.sim.date,
-                                                                tclose=self.sim.date + DateOffset(days=2))
-
-        # If a this woman has experienced a complication the appointment footprint is changed from normal to
-        # complicated
-        if (
-            df.at[person_id, 'la_sepsis']
-            or df.at[person_id, 'la_antepartum_haem'] != 'none'
-            or df.at[person_id, 'la_obstructed_labour']
-            or df.at[person_id, 'la_uterine_rupture']
-            or df.at[person_id, 'ps_htn_disorders'] == 'eclampsia'
-            or df.at[person_id, 'ps_htn_disorders'] == 'severe_pre_eclamp'
-        ):
-            return self.make_appt_footprint({'CompDelivery': 1})
-
-    def never_ran(self):
-        self.module.run_if_receives_skilled_birth_attendance_cant_run(self)
-
-    def did_not_run(self):
-        self.module.run_if_receives_skilled_birth_attendance_cant_run(self)
-        return False
-
-    def not_available(self):
-        self.module.run_if_receives_skilled_birth_attendance_cant_run(self)
-
-
-class HSI_Labour_ReceivesPostnatalCheck(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is HSI_Labour_ReceivesPostnatalCheck. It is scheduled by BirthAndPostnatalOutcomesEvent for all women who
-    will receive full postnatal checkup after birth. Additionally, this event is scheduled by the
-    PostnatalSupervisorEvent for women who require PNC later in the postnatal period. This event represents the
-    postpartum care contact after delivery and includes assessment and treatment of severe pre-eclampsia, hypertension,
-    sepsis and postpartum bleeding. In addition woman are scheduled HIV screening if appropriate and started on
-    postnatal iron tablets
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, Labour)
-
-        self.TREATMENT_ID = 'PostnatalCare_Maternal'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'Over5OPD': 1})
-        self.ACCEPTED_FACILITY_LEVEL = self._get_facility_level_for_pnc(person_id)
-
-    def apply(self, person_id, squeeze_factor):
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        df = self.sim.population.props
-        params = self.module.current_parameters
-
-        if not df.at[person_id, 'is_alive'] or pd.isnull(df.at[person_id, 'la_date_most_recent_delivery']):
-            return None
-
-        # Ensure that women who were scheduled to receive early PNC have received care prior to passing through
-            # PostnatalWeekOneMaternalEvent
-
-        if (mni[person_id]['will_receive_pnc'] == 'early') and not mni[person_id]['passed_through_week_one']:
-            if not self.sim.date <= (df.at[person_id, 'la_date_most_recent_delivery'] + pd.DateOffset(days=2)):
-                logger.info(key='error', data=f'Mother {person_id} attended early PNC too late')
-
-            if not df.at[person_id, 'la_pn_checks_maternal'] == 0:
-                logger.info(key='error', data=f'Mother {person_id} attended early PNC twice')
-
-        elif mni[person_id]['will_receive_pnc'] == 'late' and not mni[person_id]['passed_through_week_one']:
-            if not self.sim.date >= (df.at[person_id, 'la_date_most_recent_delivery'] + pd.DateOffset(days=2)):
-                logger.info(key='error', data=f'Mother {person_id} attended late PNC too early')
-
-            if not df.at[person_id, 'la_pn_checks_maternal'] == 0:
-                logger.info(key='error', data=f'Mother {person_id} attended late PNC twice')
-
-        # Run checks
-        self.module.postpartum_characteristics_checker(person_id)
-
-        # log the PNC visit
-        logger.info(key='postnatal_check', data={'person_id': person_id,
-                                                 'delivery_setting': str(mni[person_id]['delivery_setting']),
-                                                 'visit_number': df.at[person_id, 'la_pn_checks_maternal'],
-                                                 'timing': mni[person_id]['will_receive_pnc']})
-
-        df.at[person_id, 'la_pn_checks_maternal'] += 1
-        # reset variable for capturing early pnc
-        mni[person_id]['will_receive_pnc'] = 'none'
-
-        # Perform assessments and treatment for each of the major complications that can occur after birth
-        self.module.assessment_and_treatment_of_eclampsia(self, 'pp')
-        self.module.assessment_and_treatment_of_pph_retained_placenta(self)
-        self.module.assessment_and_treatment_of_pph_uterine_atony(self)
-
-        self.module.assessment_and_treatment_of_maternal_sepsis(self, 'pp')
-
-        self.module.assessment_and_treatment_of_severe_pre_eclampsia_mgso4(self, 'pp')
-        self.module.assessment_and_treatment_of_hypertension(self, 'pp')
-
-        if self.module.rng.random_sample() < params['prob_intervention_delivered_anaemia_assessment_pnc']:
-            self.module.assessment_and_treatment_of_anaemia(self)
-
-        self.module.assessment_for_depression(self)
-        self.module.interventions_delivered_pre_discharge(self)
-
-        mother = df.loc[person_id]
-
-        # Schedule higher level care for women requiring comprehensive treatment
-        if self.ACCEPTED_FACILITY_LEVEL != '1a':
-            cemonc_fl = str(self.ACCEPTED_FACILITY_LEVEL)
-        else:
-            cemonc_fl = self.module.rng.choice(['1b', '2'])
-
-        if mni[person_id]['referred_for_surgery'] or mni[person_id]['referred_for_blood']:
-
-            surgical_management = HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare(
-                self.module, person_id=person_id, timing='postpartum', facility_level_of_this_hsi=cemonc_fl)
-            self.sim.modules['HealthSystem'].schedule_hsi_event(surgical_management,
-                                                                priority=0,
-                                                                topen=self.sim.date,
-                                                                tclose=self.sim.date + DateOffset(days=1))
-
-        # Women who require treatment for postnatal complications are schedule to the inpatient HSI to capture inpatient
-        # days
-        elif (mother.la_sepsis_treatment or
-              mother.la_eclampsia_treatment or
-              mother.la_severe_pre_eclampsia_treatment or
-              mother.la_maternal_hypertension_treatment or
-              self.module.pph_treatment.has_all(person_id, 'manual_removal_placenta')):
-
-            postnatal_inpatient = HSI_Labour_PostnatalWardInpatientCare(
-                self.module, person_id=person_id, facility_level_of_this_hsi=cemonc_fl)
-            self.sim.modules['HealthSystem'].schedule_hsi_event(postnatal_inpatient,
-                                                                priority=0,
-                                                                topen=self.sim.date,
-                                                                tclose=self.sim.date + DateOffset(days=1))
-
-        # ====================================== APPLY RISK OF DEATH===================================================
-        if not mni[person_id]['referred_for_surgery'] and not mni[person_id]['referred_for_blood']:
-            self.module.apply_risk_of_early_postpartum_death(person_id)
-
-        return self.EXPECTED_APPT_FOOTPRINT
-
-    def never_ran(self):
-        self.module.run_if_receives_postnatal_check_cant_run(self)
-
-    def did_not_run(self):
-        self.module.run_if_receives_postnatal_check_cant_run(self)
-        return False
-
-    def not_available(self):
-        self.module.run_if_receives_postnatal_check_cant_run(self)
-
-    def _get_facility_level_for_pnc(self, person_id):
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        if (person_id in mni) and (mni[person_id]['will_receive_pnc'] == 'early') and \
-           (mni[person_id]['delivery_setting'] == 'hospital'):
-            return self.module.rng.choice(['1b', '2'])
-        else:
-            return '1a'
-
-
-class HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare. This event houses all the interventions that are
-    required to be delivered at a CEmONC level facility including caesarean section, blood transfusion and surgery
-    during or following labour Currently we assume that if this even runs and the consumables are available then the
-    intervention is delivered i.e. we dont apply squeeze factor threshold.
-    """
-
-    def __init__(self, module, person_id, timing, facility_level_of_this_hsi):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, Labour)
-
-        if timing == 'intrapartum':
-            t_id = 'DeliveryCare_Comprehensive'
-        else:
-            t_id = 'PostnatalCare_Comprehensive'
-
-        self.TREATMENT_ID = t_id
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'MajorSurg': 1})
-        self.ACCEPTED_FACILITY_LEVEL = facility_level_of_this_hsi
-        self.timing = timing
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.module.current_parameters
-        deliv_location = 'hc' if self.ACCEPTED_FACILITY_LEVEL == '1a' else 'hp'
-
-        # We use the variable self.timing to differentiate between women sent to this event during labour and women
-        # sent after labour
-
-        # ========================================== CAESAREAN SECTION ===============================================
-        # For women arriving to this event during labour who have been referred for caesarean the intervention is
-        # delivered
-        if mni[person_id]['referred_for_cs'] and self.timing == 'intrapartum':
-
-            cs_delivered = pregnancy_helper_functions.check_int_deliverable(
-                self.module, int_name='caesarean_section', hsi_event=self,
-                q_param=[params['prob_hcw_avail_surg'], params[f'mean_hcw_competence_{deliv_location}']],
-                cons=self.module.item_codes_lab_consumables['caesarean_delivery_core'],
-                opt_cons=self.module.item_codes_lab_consumables['caesarean_delivery_optional'])
-
-            # Block CS delivery for this analysis
-            if params['la_analysis_in_progress'] and (params['cemonc_availability'] == 0.0):
-                logger.debug(key='message', data="cs delivery blocked for this analysis")
-
-            elif cs_delivered or (mni[person_id]['cs_indication'] == 'other'):
-
-                # If intervention is delivered - add used equipment
-                self.add_equipment(self.healthcare_system.equipment.from_pkg_names('Major Surgery'))
-
-                logger.info(
-                    key='caesarean_delivery',
-                    data=get_dataframe_row_as_dict_for_logging(df, person_id),
-                )
-                logger.info(key='cs_indications', data={'id': person_id,
-                                                        'indication': mni[person_id]['cs_indication']})
-
-                # The appropriate variables in the MNI and dataframe are stored. Current caesarean section reduces
-                # risk of intrapartum still birth and death due to antepartum haemorrhage
-                mni[person_id]['mode_of_delivery'] = 'caesarean_section'
-                mni[person_id]['amtsl_given'] = True
-                df.at[person_id, 'la_previous_cs_delivery'] += 1
-
-        # ================================ SURGICAL MANAGEMENT OF RUPTURED UTERUS =====================================
-        # Women referred after the labour HSI following correct identification of ruptured uterus will also need to
-        # undergo surgical repair of this complication
-        if mni[person_id]['referred_for_surgery'] and self.timing == 'intrapartum' and df.at[person_id,
-                                                                                             'la_uterine_rupture']:
-
-            # If the staff and consumables are available to deliver a caesarean for this individual we do not run any
-            # further checks and surgical repair is assume to have occurred during their caesarean surgery
-            if mni[person_id]['mode_of_delivery'] == 'caesarean_section':
-
-                # Determine if the uterus can be repaired
-                treatment_success_ur = params['success_rate_uterine_repair'] > self.module.rng.random_sample()
-
-                if treatment_success_ur:
-                    df.at[person_id, 'la_uterine_rupture_treatment'] = True
-
-                # Unsuccessful repair will lead to this woman requiring a hysterectomy. Hysterectomy will also reduce
-                # risk of death from uterine rupture but leads to permanent infertility in the simulation
-                else:
-                    self.add_equipment({'Hysterectomy set'})
-                    df.at[person_id, 'la_has_had_hysterectomy'] = True
-
-        # ============================= SURGICAL MANAGEMENT OF POSTPARTUM HAEMORRHAGE==================================
-        # Women referred for surgery immediately following labour will need surgical management of postpartum bleeding
-        # Treatment is varied accordingly to underlying cause of bleeding
-
-        if (mni[person_id]['referred_for_surgery'] and
-            (self.timing == 'postpartum') and
-           (df.at[person_id, 'la_postpartum_haem'] or df.at[person_id, 'pn_postpartum_haem_secondary'])):
-            self.module.surgical_management_of_pph(self)
-
-        # =========================================== BLOOD TRANSFUSION ===============================================
-        # Women referred for blood transfusion alone or in conjunction with one of the above interventions will receive
-        # that here
-        if mni[person_id]['referred_for_blood']:
-            self.module.blood_transfusion(self)
-
-        # Women who have passed through the postpartum SBA HSI have not yet had their risk of death calculated because
-        # they required interventions delivered via this event. We now determine if these women will survive
-        if self.timing == 'postpartum':
-            self.module.apply_risk_of_early_postpartum_death(person_id)
-
-        # Schedule HSI that captures inpatient days
-        if df.at[person_id, 'is_alive']:
-            postnatal_inpatient = HSI_Labour_PostnatalWardInpatientCare(
-                self.module, person_id=person_id, facility_level_of_this_hsi=str(self.ACCEPTED_FACILITY_LEVEL))
-            self.sim.modules['HealthSystem'].schedule_hsi_event(postnatal_inpatient,
-                                                                priority=0,
-                                                                topen=self.sim.date,
-                                                                tclose=self.sim.date + DateOffset(days=1))
-
-        # Women who delivered via caesarean have the appropriate footprint applied
-        if (self.timing == 'intrapartum') and (mni[person_id]['mode_of_delivery'] == 'caesarean_section'):
-            return self.make_appt_footprint({'Csection': 1})
-
-        # And those who didnt have surgery had the expected footprint overwritten
-        elif not df.at[person_id, 'la_uterine_rupture_treatment'] and \
-            not df.at[person_id, 'la_has_had_hysterectomy'] and not self.module.pph_treatment.has_all(person_id,
-                                                                                                      'surgery'):
-            return self.make_appt_footprint({'InpatientDays': 1})
-
-    def never_ran(self):
-        self.module.run_if_receives_comprehensive_emergency_obstetric_care_cant_run(self)
-
-    def did_not_run(self):
-        self.module.run_if_receives_comprehensive_emergency_obstetric_care_cant_run(self)
-        return False
-
-    def not_available(self):
-        self.module.run_if_receives_comprehensive_emergency_obstetric_care_cant_run(self)
-
-
-class HSI_Labour_PostnatalWardInpatientCare(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is HSI_Labour_PostnatalWardInpatientCare. It is scheduled by HSI_Labour_ReceivesPostnatalCheck for all women
-    require treatment as inpatients after delivery. The primary function of this event is to capture inpatient bed
-    days
-    """
-
-    def __init__(self, module, person_id, facility_level_of_this_hsi):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, Labour)
-
-        self.TREATMENT_ID = 'PostnatalCare_Maternal_Inpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({})
-        self.ACCEPTED_FACILITY_LEVEL = facility_level_of_this_hsi
-        params = module.current_parameters
-        self.BEDDAYS_FOOTPRINT = self.make_beddays_footprint({'maternity_bed': params['beddays_extended_delivery']})
-
-    def apply(self, person_id, squeeze_factor):
-        logger.debug(key='message', data='HSI_Labour_PostnatalWardInpatientCare now running to capture '
-                                         'inpatient time for an unwell postnatal woman')
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_Labour_PostnatalWardInpatientCare: did not run')
-        return False
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_Labour_PostnatalWardInpatientCare: cannot not run with '
-                                         'this configuration')
-
-
-class LabourAndPostnatalCareAnalysisEvent(Event, PopulationScopeEventMixin):
-    """
-    This is LabourAndPostnatalCareAnalysisEvent. This event is scheduled in initialise_simulation. When this event runs,
-     and if any of the module parameters the signify analysis is being conducted are set to True, then key parameters
-    are overridden to alter the coverage and/or quality of either B/CEmONC interventions or Postnatal Care for mothers
-    and newborns.
-    """
-    def __init__(self, module):
+            self.la_postpartum_haem[new] = True
+            self.counter[complication] += len(new)
+            if complication == 'pph_uterine_atony':
+                mni.uterine_atony[new] = True
+            if complication == 'pph_retained_placenta':
+                mni.retained_placenta[new] = True
+            first = new[np.isnan(mni.mild_mod_pph_onset[new]) & np.isnan(mni.severe_pph_onset[new])] # The severity, once, for the disability
+            severe = pick(self.u(first), p['severity_maternal_haemorrhage']) == 1
+            mni.store(first[~severe], 'mild_mod_pph_onset', self.day)
+            mni.store(first[severe], 'severe_pph_onset', self.day)
+
+    def progression_of_hypertensive_disorders(self, uids, prefix):
+        """ Worse hypertensive disorders during labour or just after (property prefix 'ps' or 'pn'), less likely with treatment """
+        p, P, mni = self.cp, self.props, self.mni
+        arr = P[f'{prefix}_htn_disorders']
+        is_ = lambda label: uids[arr[uids] == arr.code(label)]
+        spe = is_('severe_pre_eclamp')
+        treated = P['la_severe_pre_eclampsia_treatment'][spe] | (P['ac_mag_sulph_treatment'][spe] & (P['ac_admitted_for_immediate_delivery'][spe] != 0))
+        ec = spe[self.chance(spe, np.where(treated, p['prob_progression_severe_pre_eclamp'] * p['eclampsia_treatment_effect_severe_pe'], p['prob_progression_severe_pre_eclamp']))]
+        arr[ec] = 'eclampsia'
+        mni.store(ec, 'eclampsia_onset', self.day)
+        self.counter['eclampsia'] += len(ec)
+        gh = is_('gest_htn')
+        tx = P['la_maternal_hypertension_treatment'][gh] | P['la_gest_htn_on_treatment'][gh] | P['ac_gest_htn_on_treatment'][gh]
+        sgh = gh[self.chance(gh, np.where(tx, p['prob_progression_gest_htn'] * p['anti_htns_treatment_effect_progression'], p['prob_progression_gest_htn']))]
+        arr[sgh] = 'severe_gest_htn'
+        self.counter['severe_gest_htn'] += len(sgh)
+        for label, key in [('severe_gest_htn', 'prob_progression_severe_gest_htn'), ('mild_pre_eclamp', 'prob_progression_mild_pre_eclamp')]:
+            these = is_(label)
+            new = these[self.chance(these, p[key])]
+            arr[new] = 'severe_pre_eclamp'
+            mni.new_onset_spe[new] = True
+            self.counter['severe_pre_eclamp'] += len(new)
+
+    def apply_risk_of_early_postpartum_death(self, uids):
+        """ Death from the complications of birth, else their resolution, and the postnatal week one event a few days on """
+        p, P, mni = self.cp, self.props, self.mni
+        causes = check_for_risk_of_death_from_cause_maternal(self, uids, timing='postnatal')
+        dead = causes != None # noqa: E711
+        self.ps.maternal_deaths(uids[dead], causes[dead], delete=False)
+        s = uids[~dead]
+        pn = P['pn_htn_disorders']
+        pn[s[pn[s] == pn.code('eclampsia')]] = 'severe_pre_eclamp'
+        mni.new_onset_spe[s[(pn[s] == pn.code('severe_pre_eclamp')) & mni.new_onset_spe[s]]] = False
+        for name in ['pn_postpartum_haem_secondary', 'pn_sepsis_late_postpartum', 'la_severe_pre_eclampsia_treatment', 'la_maternal_hypertension_treatment',
+                     'la_eclampsia_treatment', 'la_sepsis_treatment']:
+            P[name][s] = False
+        mni.retained_placenta[s] = False
+        mni.uterine_atony[s] = False
+        self.la_postpartum_haem_treatment[s] = 0
+        s = s[~mni.passed_through_week_one[s]]
+        self.la_currently_in_labour[s] = False
+        self.la_due_date_current_pregnancy[s] = np.nan
+        for name in ['la_intrapartum_still_birth', 'la_postpartum_haem', 'la_obstructed_labour', 'la_placental_abruption', 'la_uterine_rupture',
+                     'la_sepsis', 'la_sepsis_pp', 'la_uterine_rupture_treatment']:
+            self[name][s] = False
+        self.la_antepartum_haem[s] = 'none'
+        since = (self.day - self.la_date_most_recent_delivery[s]).astype(int)
+        day = np.array([2, 3, 4, 5, 6])[pick(self.u(s), p['probs_of_attending_pn_event_by_day'])]
+        day = np.where(day + since > 6, 1, day)
+        self.schedule(self.day + day, self.sim.postnatalsupervisor.postnatal_week_one_maternal_event, s)
+
+    # --- Interventions
+
+    def deliver(self, hsi, uids, **kw):
+        return check_int_deliverable(self, hsi, uids, **kw)
+
+    def quality(self, hsi, key):
+        return [self.cp[key], self.cp[f'mean_hcw_competence_{hsi.location}']]
+
+    def prophylactic_labour_interventions(self, hsi, uids):
+        P, mni = self.props, self.mni
+        prom = uids[P['ps_premature_rupture_of_membranes'][uids]]
+        had = P['ac_received_abx_for_prom'][prom]
+        mni.abx_for_prom_given[prom[had]] = True
+        rest = prom[~had]
+        mni.abx_for_prom_given[rest[self.deliver(hsi, rest, name='abx_for_prom', q_param=self.quality(hsi, 'prob_hcw_avail_iv_abx'), cons=self.items['abx_for_prom'],
+                                                 opt_cons=self.items['iv_drug_equipment'])]] = True
+        pre = uids[np.isin(mni.labour_state[uids], ['early_preterm_labour', 'late_preterm_labour'])]
+        mni.corticosteroids_given[pre[self.deliver(hsi, pre, name='antenatal_corticosteroids', cons=self.items['antenatal_steroids'], opt_cons=self.items['iv_drug_equipment'])]] = True
+
+    def refer_for_cs(self, uids, indication):
+        if indication != 'other':
+            self.mni.referred_for_cs[uids] = True
+        if indication in ('spe_ec', 'ol'):
+            self.mni.cs_indication[uids] = indication
+
+    def determine_delivery_mode_in_spe_or_ec(self, hsi, uids, complication):
+        mode = pick(self.u(uids), self.cp[f'prob_delivery_modes_{complication}'])
+        self.assessment_for_assisted_vaginal_delivery(hsi, uids[mode == 1], indication='spe_ec')
+        cs = uids[mode == 2]
+        self.mni.referred_for_cs[cs] = True
+        self.mni.cs_indication[cs] = 'spe_ec'
+
+    def htn(self, uids, label):
+        ps, pn = self.props['ps_htn_disorders'], self.props['pn_htn_disorders']
+        return (ps[uids] == ps.code(label)) | (pn[uids] == pn.code(label))
+
+    def assessment_and_treatment_of_severe_pre_eclampsia_mgso4(self, hsi, uids, stage):
+        uids = uids[self.htn(uids, 'severe_pre_eclamp')]
+        if stage == 'ip':
+            self.determine_delivery_mode_in_spe_or_ec(hsi, uids[self.props['ac_admitted_for_immediate_delivery'][uids] == 0], 'spe')
+        ok = self.deliver(hsi, uids, name='mgso4', q_param=self.quality(hsi, 'prob_hcw_avail_anticonvulsant'), cons=self.items['magnesium_sulfate'],
+                          opt_cons=self.items['eclampsia_management_optional'])
+        self.la_severe_pre_eclampsia_treatment[uids[ok]] = True
+
+    def assessment_and_treatment_of_hypertension(self, hsi, uids, stage):
+        P = self.props
+        ps, pn = P['ps_htn_disorders'], P['pn_htn_disorders']
+        uids = uids[(ps[uids] != 0) | (pn[uids] != 0)]
+        given = uids[self.deliver(hsi, uids, name='iv_antihypertensives', cons=self.items['iv_antihypertensives'], opt_cons=self.items['iv_drug_equipment'])]
+        self.la_maternal_hypertension_treatment[given] = True
+        arr = ps if stage == 'ip' else pn
+        arr[given[arr[given] == arr.code('severe_gest_htn')]] = 'gest_htn'
+        oral = self.deliver(hsi, given, name='oral_antihypertensives', cons={k: (7 * 4) * 6 for k in self.items['oral_antihypertensives']})
+        self.la_gest_htn_on_treatment[given[oral]] = True
+
+    def assessment_and_treatment_of_eclampsia(self, hsi, uids, stage):
+        uids = uids[self.htn(uids, 'eclampsia')]
+        ok = self.deliver(hsi, uids, name='mgso4', q_param=self.quality(hsi, 'prob_hcw_avail_anticonvulsant'), cons=self.items['magnesium_sulfate'],
+                          opt_cons=self.items['eclampsia_management_optional'])
+        if stage == 'ip':
+            self.determine_delivery_mode_in_spe_or_ec(hsi, uids[self.props['ac_admitted_for_immediate_delivery'][uids] == 0], 'ec')
+        self.la_eclampsia_treatment[uids[ok]] = True
+
+    def assessment_for_assisted_vaginal_delivery(self, hsi, uids, indication):
+        adm = self.props['ac_admitted_for_immediate_delivery']
+        uids = uids[~np.isin(adm[uids], adm.code(['caesarean_now', 'caesarean_future']))]
+        if indication not in ('spe_ec', 'other'):
+            uids = uids[self.la_obstructed_labour[uids]]
+        cpd = self.mni.cpd[uids]
+        self.refer_for_cs(uids[cpd], indication)
+        rest = uids[~cpd]
+        ok = self.deliver(hsi, rest, name='avd', q_param=self.quality(hsi, 'prob_hcw_avail_avd'), cons=self.items['vacuum'], opt_cons=self.items['obstructed_labour'],
+                          equipment={'Delivery Forceps', 'Vacuum extractor'})
+        success = ok.copy()
+        success[ok] = self.cp['prob_successful_assisted_vaginal_delivery'] > self.u(rest[ok])
+        self.mni.mode_of_delivery[rest[success]] = 'instrumental'
+        self.refer_for_cs(rest[~success], indication)
+
+    def assessment_and_treatment_of_maternal_sepsis(self, hsi, uids, stage):
+        P = self.props
+        sepsis = self.la_sepsis[uids] | self.la_sepsis_pp[uids] | ((stage == 'ip') & P['ps_chorioamnionitis'][uids]) | ((stage == 'pp') & P['pn_sepsis_late_postpartum'][uids])
+        uids = uids[sepsis]
+        ok = self.deliver(hsi, uids, name='sepsis_treatment', q_param=self.quality(hsi, 'prob_hcw_avail_iv_abx'), cons=self.items['maternal_sepsis_core'], opt_cons=self.items['maternal_sepsis_optional'])
+        self.la_sepsis_treatment[uids[ok]] = True
+
+    def assessment_and_plan_for_antepartum_haemorrhage(self, hsi, uids):
+        P, mni = self.props, self.mni
+        an = (P['ps_antepartum_haemorrhage'][uids] != 0) & (P['ac_admitted_for_immediate_delivery'][uids] != 0)
+        mni.referred_for_blood[uids[an]] = True
+        la = uids[~an & (self.la_antepartum_haem[uids] != 0)]
+        mni.referred_for_cs[la] = True
+        mni.cs_indication[la] = 'la_aph'
+        mni.referred_for_blood[la] = True
+
+    def assessment_for_referral_uterine_rupture(self, hsi, uids):
+        mni = self.mni
+        ur = uids[self.la_uterine_rupture[uids]]
+        mni.referred_for_surgery[ur] = True
+        mni.referred_for_cs[ur] = True
+        mni.cs_indication[ur] = 'ur'
+        mni.referred_for_blood[ur] = True
+
+    def active_management_of_the_third_stage_of_labour(self, hsi, uids):
+        ok = self.deliver(hsi, uids, name='amtsl', q_param=self.quality(hsi, 'prob_hcw_avail_uterotonic'), cons=self.items['amtsl'], opt_cons=self.items['iv_drug_equipment'])
+        self.mni.amtsl_given[uids[ok]] = True
+
+    def refer_surgery_and_blood(self, uids):
+        self.mni.referred_for_surgery[uids] = True
+        self.mni.referred_for_blood[uids] = True
+
+    def assessment_and_treatment_of_pph_uterine_atony(self, hsi, uids):
+        mni = self.mni
+        uids = uids[self.la_postpartum_haem[uids] & ~mni.retained_placenta[uids]]
+        given = uids[self.deliver(hsi, uids, name='pph_treatment_uterotonics', q_param=self.quality(hsi, 'prob_hcw_avail_uterotonic'), cons=self.items['pph_core'], opt_cons=self.items['pph_optional'])]
+        stop = self.chance(given, self.cp['prob_haemostatis_uterotonics'])
+        self.la_postpartum_haem[given[stop]] = False
+        mni.uterine_atony[given[stop]] = False
+        self.refer_surgery_and_blood(given[~stop])
+
+    def assessment_and_treatment_of_pph_retained_placenta(self, hsi, uids):
+        mni, P = self.mni, self.props
+        uids = uids[(self.la_postpartum_haem[uids] & mni.retained_placenta[uids]) | P['pn_postpartum_haem_secondary'][uids]]
+        given = uids[self.deliver(hsi, uids, name='pph_treatment_mrrp', q_param=self.quality(hsi, 'prob_hcw_avail_man_r_placenta'), opt_cons=self.items['pph_optional'])]
+        stop = self.chance(given, self.cp['prob_successful_manual_removal_placenta'])
+        ok = given[stop]
+        self.la_postpartum_haem[ok] = False
+        mni.retained_placenta[ok] = False
+        P['pn_postpartum_haem_secondary'][ok] = False
+        self.refer_surgery_and_blood(given[~stop])
+
+    def surgical_management_of_pph(self, hsi, uids):
+        given = uids[self.deliver(hsi, uids, name='pph_treatment_surg', q_param=self.quality(hsi, 'prob_hcw_avail_surg'), cons=self.items['obstetric_surgery_core'],
+                                  opt_cons=self.items['obstetric_surgery_optional'], equipment=equipment(self.sim.healthsystem, pkgs=['Major Surgery']))]
+        success = self.chance(given, self.cp['success_rate_pph_surgery'])
+        bits = self.la_postpartum_haem_treatment
+        bits[given[success]] = bits[given[success]] | PPH_TREATMENT['surgery']
+        hyst = given[~success]
+        hsi.add_equipment(hyst, {'Hysterectomy set'})
+        bits[hyst] = bits[hyst] | PPH_TREATMENT['hysterectomy']
+        self.la_has_had_hysterectomy[hyst] = True
+
+    def blood_transfusion(self, hsi, uids):
+        given = uids[self.deliver(hsi, uids, name='blood_transfusion', q_param=self.quality(hsi, 'prob_hcw_avail_blood_tran'), cons=self.items['blood_transfusion'],
+                                  opt_cons=self.items['blood_test_equipment'], equipment=equipment(self.sim.healthsystem, pkgs=['Blood Transfusion']))]
+        self.mni.received_blood_transfusion[given] = True
+        an = self.props['pn_anaemia_following_pregnancy']
+        anaemic = given[an[given] != 0]
+        fixed = anaemic[self.chance(anaemic, self.cp['treatment_effect_blood_transfusion_anaemia'])]
+        self.mni.store(fixed, 'severe_anaemia_resolution', self.day)
+        an[fixed] = 'none'
+
+    def assessment_and_treatment_of_anaemia(self, hsi, uids):
+        p, P = self.cp, self.props
+        an = P['pn_anaemia_following_pregnancy']
+        was_ifa, was_severe = self.la_iron_folic_acid_postnatal[uids].copy(), an[uids] == an.code('severe')
+        done = self.deliver(hsi, uids, name='full_blood_count', opt_cons=self.items['blood_test_equipment'], equipment={'Analyser, Haematology'}, dx_test='full_blood_count_hb_pn')
+        start = uids[done & ~was_ifa]
+        dose = (((6 - P['pn_postnatal_period_in_weeks'][start]) * 7).astype(int)) * 3
+        given = np.zeros(len(start), dtype=bool)
+        for d in np.unique(dose):
+            rows = dose == d
+            given[rows] = self.deliver(hsi, start[rows], name='iron_folic_acid', cons={k: d for k in self.items['iron_folic_acid']})
+        g = start[given]
+        self.la_iron_folic_acid_postnatal[g] = True
+        fixed = g[self.chance(g, p['effect_of_ifa_for_resolving_anaemia'])]
+        for code, level in enumerate(an.categories):
+            self.mni.store(fixed[an[fixed] == code], f'{level}_anaemia_resolution', self.day)
+        an[fixed] = 'none'
+        self.mni.referred_for_blood[uids[done & was_severe]] = True
+
+    def assessment_for_depression(self, hsi, uids):
+        dep = self.other('depression')
+        if dep is not None:
+            dep.do_on_presentation_to_care(uids, hsi)
+
+    def interventions_delivered_pre_discharge(self, hsi, uids):
+        hiv = self.other('hiv')
+        if hiv is not None:
+            hiv.decide_whether_hiv_test_for_mother(uids, referred_from='labour')
+        given = uids[self.deliver(hsi, uids, name='iron_folic_acid', cons={k: self.cp['number_ifa_tablets_required_postnatally'] for k in self.items['iron_folic_acid']})]
+        self.la_iron_folic_acid_postnatal[given[self.chance(given, self.cp['prob_adherent_ifa'])]] = True
+
+    def cemonc_level(self, hsi, uids):
+        """ The level for comprehensive care: the same hospital, or a hospital for those at a health centre """
+        return np.full(len(uids), hsi.merged_level, dtype=object) if hsi.merged_level != '1a' else np.array(['1b', '2'], dtype=object)[randint(self.u(uids), 0, 2)]
+
+    def schedule_by_level(self, hsi, uids, levels, **kw):
+        for lvl in np.unique(levels):
+            self.sim.healthsystem.schedule(hsi, uids[levels == lvl], level=lvl, **kw)
+
+    def schedule_pnc(self, uids, topen, tclose):
+        """ The maternal postnatal check: at a hospital for an early check after a hospital birth, else at a health centre """
+        mni = self.mni
+        hosp = mni.has[uids] & (mni.will_receive_pnc[uids] == 'early') & (mni.delivery_setting[uids] == 'hospital')
+        levels = np.where(hosp, np.array(['1b', '2'], dtype=object)[randint(self.u(uids), 0, 2)], '1a')
+        topen, tclose = np.broadcast_to(topen, len(uids)), np.broadcast_to(tclose, len(uids))
+        for lvl in np.unique(levels):
+            rows = levels == lvl
+            self.sim.healthsystem.schedule(self.pnc_hsi, uids[rows], topen=topen[rows], tclose=tclose[rows], priority=0, level=lvl)
+
+    def do_at_generic_first_appt_emergency(self, uids, hsi):
+        """ Women who sought care for a complication of labour at home are delivered at a facility """
+        mni = self.mni
+        uids = uids[self.women_in_labour.has[uids] & self.la_currently_in_labour[uids] & mni.sought_care_for_complication[uids]
+                    & (mni.sought_care_labour_phase[uids] == 'intrapartum')]
+        levels = np.array(['1a', '1b'], dtype=object)[randint(self.u(uids), 0, 2)]
+        self.schedule_by_level(self.sba_hsi, uids, levels, topen=self.day, tclose=self.day + self.cp['hsi_event_standard_delay_window'], priority=0)
+
+    # --- Events
+
+    def labour_onset_event(self, uids):
+        """ TLO's LabourOnsetEvent: labour, its term, the baby's weight, and where it happens, then death and birth events """
+        p, P, mni = self.cp, self.props, self.mni
+        uids = ss.uids(np.unique(uids))
+        adm = P['ac_admitted_for_immediate_delivery']
+        ok = self.alive(uids) & P['is_pregnant'][uids] & ~self.la_currently_in_labour[uids]
+        admitted = adm[uids] != 0
+        due_today = self.la_due_date_current_pregnancy[uids] == self.day
+        uids, admitted = uids[ok & (due_today | admitted)], admitted[ok & (due_today | admitted)]
+        self.la_due_date_current_pregnancy[uids] = self.day
+        self.la_currently_in_labour[uids] = True
+        self.women_in_labour.has[uids] = True
+        mni.reset(uids, names=list(self.ps_labour_fields))
+        mni.twins[uids] = P['ps_multiple_pregnancy'][uids]
+        mni.an_placental_abruption[uids] = P['ps_placental_abruption'][uids]
+
+        # The term of labour
+        ga_days = self.day - P['date_of_last_pregnancy'][uids] + 14
+        lim = p['list_limits_for_defining_term_status']
+        state = np.select([(ga_days >= lim[0]) & (ga_days <= lim[1]), (ga_days >= lim[2]) & (ga_days <= lim[3]), (ga_days >= lim[4]) & (ga_days <= lim[5]),
+                           ga_days >= lim[6]], ['term_labour', 'early_preterm_labour', 'late_preterm_labour', 'postterm_labour'], None)
+        mni.labour_state[uids] = state
+        for s, key in [('early_preterm_labour', 'early_preterm_labour'), ('late_preterm_labour', 'late_preterm_labour'), ('postterm_labour', 'post_term_labour')]:
+            self.counter[key] += int((state == s).sum())
+
+        # The baby's weight and size for gestational age
+        ga = P['ps_gestational_age_in_weeks'][uids]
+        loc = np.where(ga < 24, 1, (np.minimum(41, ga) - 24).astype(int))
+        mean, sd = np.array(p['mean_birth_weights'])[loc], np.array(p['standard_deviation_birth_weights'])[loc]
+        bw = mean + sd * self.rng_normal.rvs(uids)
+        resid = self.u(uids) < p['residual_prob_of_macrosomia']
+        mni.birth_weight[uids] = np.select([bw >= p['birth_weight_threshold_macrosomia'], (bw >= p['birth_weight_threshold_normal']) & resid,
+                                            bw >= p['birth_weight_threshold_normal'], bw >= p['birth_weight_threshold_low'], bw >= p['birth_weight_threshold_very_low']],
+                                           ['macrosomia', 'macrosomia', 'normal_birth_weight', 'low_birth_weight', 'very_low_birth_weight'], 'extremely_low_birth_weight')
+        mni.birth_size[uids] = np.select([bw < scipy.stats.norm.ppf(0.1, loc=mean, scale=sd), bw > scipy.stats.norm.ppf(0.9, loc=mean, scale=sd)],
+                                         ['small_for_gestational_age', 'large_for_gestational_age'], 'average_for_gestational_age')
+
+        # Where she delivers: at home, a health centre or a hospital (a hospital for those admitted)
+        hb = self.la_linear_models['probability_delivery_at_home'](self, uids)
+        hc = self.la_linear_models['probability_delivery_health_centre'](self, uids)
+        hp = p['probability_delivery_hospital']
+        probs = np.column_stack([hb, hc, np.full(len(uids), hp)]) / (hb + hc + hp)[:, None]
+        setting = np.array(['home_birth', 'health_centre', 'hospital'], dtype=object)[pick(self.u(uids), probs)]
+        setting[admitted] = 'hospital'
+        mni.delivery_setting[uids] = setting
+        self.schedule(self.day, self.labour_at_home_event, uids[setting == 'home_birth'])
+        kw = dict(topen=self.day, tclose=self.day + p['delivery_event_delay_window'], priority=0)
+        self.sim.healthsystem.schedule(self.sba_hsi, uids[setting == 'health_centre'], level='1a', **kw)
+        hosp = uids[setting == 'hospital']
+        self.schedule_by_level(self.sba_hsi, hosp, np.array(['1b', '2'], dtype=object)[randint(self.u(hosp), 0, 2)], **kw)
+        self.schedule(self.day + p['death_stillbirth_event_delay'], self.labour_death_and_still_birth_event, uids)
+        self.schedule(self.day + p['birth_event_delay'], self.birth_and_postnatal_outcomes_event, uids)
+
+    @property
+    def ps_labour_fields(self):
+        from tlo.methods.pregnancy_supervisor import LABOUR_DEFAULTS
+        return LABOUR_DEFAULTS
+
+    def labour_at_home_event(self, uids):
+        """ TLO's LabourAtHomeEvent: complications of a home birth, and perhaps care seeking for them """
+        p, P, mni = self.cp, self.props, self.mni
+        uids = uids[self.alive(uids) & (mni.delivery_setting[uids] == 'home_birth')]
+        for c in INTRAPARTUM:
+            self.set_intrapartum_complications(uids, c)
+        self.counter['obstructed_labour'] += int(self.la_obstructed_labour[uids].sum())
+        self.progression_of_hypertensive_disorders(uids, 'ps')
+        uids = uids[~mni.hsi_cant_run[uids]]
+        htn = P['ps_htn_disorders']
+        comp = self.la_obstructed_labour[uids] | (self.la_antepartum_haem[uids] != 0) | self.la_sepsis[uids] | (htn[uids] == htn.code('eclampsia')) \
+            | ((htn[uids] == htn.code('severe_pre_eclamp')) & mni.new_onset_spe[uids]) | self.la_uterine_rupture[uids]
+        uids = uids[comp]
+        seek = self.chance(uids, p['prob_careseeking_for_complication'])
+        s = uids[seek]
+        mni.sought_care_for_complication[s] = True
+        mni.sought_care_labour_phase[s] = 'intrapartum'
+        self.sim.healthsystem.schedule(self.emergency_hsi, s, topen=self.day, tclose=self.day + p['hsi_event_standard_delay_window'], priority=0)
+        mni.didnt_seek_care[uids[~seek]] = True
+
+    def labour_death_and_still_birth_event(self, uids):
+        """ TLO's LabourDeathAndStillBirthEvent (four days after onset): maternal death and intrapartum stillbirth """
+        p, P, mni = self.cp, self.props, self.mni
+        uids = uids[self.alive(uids)]
+        causes = check_for_risk_of_death_from_cause_maternal(self, uids, timing='intrapartum')
+        dead = causes != None # noqa: E711
+        self.ps.maternal_deaths(uids[dead], causes[dead], delete=False)
+        mni.death_in_labour[uids[dead]] = True
+        sb = (P['ps_gestational_age_in_weeks'][uids] < 24) | self.predict('intrapartum_still_birth', uids)
+        draw = self.u(uids)
+        twins = P['ps_multiple_pregnancy'][uids]
+        both = sb & (~twins | (draw < p['prob_both_twins_ip_still_birth']))
+        one = sb & twins & (draw > p['prob_both_twins_ip_still_birth'])
+        self.la_intrapartum_still_birth[uids[both]] = True
+        P['ps_prev_stillbirth'][uids[both | one]] = True
+        self.sim.contraception.end_pregnancy(uids[both])
+        mni.single_twin_still_birth[uids[one]] = True
+        gone = uids[mni.death_in_labour[uids] & self.la_intrapartum_still_birth[uids]]
+        self.counter['intrapartum_stillbirth'] += int((self.la_intrapartum_still_birth[uids] | mni.single_twin_still_birth[uids]).sum())
+        mni.has[gone] = False
+        mni.didnt_seek_care[uids[mni.has[uids]]] = False
+        s = uids[~dead]
+        for name in ['la_maternal_hypertension_treatment', 'ac_iv_anti_htn_treatment', 'ac_mag_sulph_treatment', 'la_eclampsia_treatment', 'la_severe_pre_eclampsia_treatment']:
+            P[name][s] = False
+
+    def birth_and_postnatal_outcomes_event(self, uids):
+        """ TLO's BirthAndPostnatalOutcomesEvent (five days after onset): birth (twice for twins), postpartum complications, and postnatal care """
+        p, P, mni = self.cp, self.props, self.mni
+        alive = self.alive(uids)
+        sb = self.la_intrapartum_still_birth[uids]
+        uids, alive, sb = uids[alive | ~sb], alive[alive | ~sb], sb[alive | ~sb]
+        born = uids[~sb & ((alive & P['is_pregnant'][uids]) | (~alive & mni.death_in_labour[uids]))]
+        if logger.isEnabledFor(logging.INFO):
+            for u in born:
+                logger.info(key='message', data=f'A Birth is now occurring, to mother {u}')
+        first = self.sim.do_births(born)
+        twins = mni.has[born] & P['ps_multiple_pregnancy'][born] & ~mni.single_twin_still_birth[born]
+        second = self.sim.do_births(born[twins])
+        self.sim.newbornoutcomes.link_twins(first[twins], second, born[twins])
+
+        uids = uids[self.alive(uids)]
+        still = uids[self.la_intrapartum_still_birth[uids]]
+        self.further_on_birth_labour(still)
+        self.ps.further_on_birth_pregnancy_supervisor(still)
+        self.sim.postnatalsupervisor.further_on_birth_postnatal_supervisor(still)
+        self.sim.careofwomenduringpregnancy.further_on_birth_care_of_women_in_pregnancy(still)
+
+        self.la_is_postpartum[uids] = True
+        self.la_date_most_recent_delivery[uids] = self.day
+        for c in POSTPARTUM:
+            self.set_postpartum_complications(uids, c)
+        self.counter['sepsis_postnatal'] += int(self.la_sepsis_pp[uids].sum())
+        self.counter['primary_postpartum_haemorrhage'] += int(self.la_postpartum_haem[uids].sum())
+        self.progression_of_hypertensive_disorders(uids, 'pn')
+        pn = P['pn_htn_disorders']
+        comps = self.la_sepsis_pp[uids] | self.la_postpartum_haem[uids] | ((pn[uids] == pn.code('severe_pre_eclamp')) & mni.new_onset_spe[uids]) | (pn[uids] == pn.code('eclampsia'))
+        prob = np.where(comps, p['prob_careseeking_for_complication_pn'],
+                        self.la_linear_models['postnatal_check'](self, uids, mode_of_delivery=mni.mode_of_delivery[uids], delivery_setting=mni.delivery_setting[uids]))
+        pnc = self.chance(uids, prob)
+        early = np.zeros(len(uids), dtype=bool)
+        early[pnc] = (pick(self.u(uids[pnc]), p['prob_timings_pnc']) == 0) | comps[pnc]
+        e = uids[early]
+        mni.will_receive_pnc[e] = 'early'
+        self.schedule_pnc(e, self.day, self.day + 2)
+        late = uids[pnc & ~early]
+        mni.will_receive_pnc[late] = 'late'
+        none = uids[~early]
+        mni.didnt_seek_care[none] = True
+        self.apply_risk_of_early_postpartum_death(none)
+
+    def logging_event(self):
+        p, P = self.cp, self.props
+        alive = self.sim.people.alive.uids
+        age = self.sim.demography.age_years[alive]
+        w = alive[self.sim.people.female[alive] & (age > p['min_reproductive_age']) & (age < p['max_reproductive_age'])]
+        share = lambda x: x.sum() / len(w) * 100
+        logger.info(key='women_data_debug', data={'hyst': share(self.la_has_had_hysterectomy[w]), 'labour': share(self.la_currently_in_labour[w]),
+                                                  'pn': share(self.la_is_postpartum[w]), 'ip': share(self.sim.healthsystem.hs_is_inpatient[w])})
+
+
+class HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour(MaternalHSI):
+    """ Skilled birth attendance: prophylaxis, complications and their basic treatment, and referral for comprehensive care """
+    TREATMENT_ID = 'DeliveryCare_Basic'
+    FOOTPRINTS = [{'NormalDelivery': 1}, {'CompDelivery': 1}]
+
+    def did_not_run(self, uids, info):
+        self.never_ran(uids, info)
+        return np.zeros(len(uids), dtype=bool) # Not tried again
+
+    def beddays(self, uids, info):
+        return self.hs.beds.footprint_array({'maternity_bed': self.module.cp['beddays_regular_delivery']})
+
+    def run(self, uids, info):
+        m = self.module
+        p, P, mni = m.cp, m.props, m.mni
+        keep = m.alive(uids)
+        out = np.full(len(uids), -2)
+        uids = uids[keep]
+        home = uids[(mni.delivery_setting[uids] == 'home_birth') & mni.sought_care_for_complication[uids]]
+        mni.delivery_setting[home] = 'health_centre'
+        adm = P['ac_admitted_for_immediate_delivery']
+        mni.referred_for_cs[uids[np.isin(adm[uids], adm.code(['caesarean_now', 'caesarean_future']))]] = True
+        m.assessment_for_assisted_vaginal_delivery(self, uids[adm[uids] == adm.code('avd_now')], indication='spe_ec')
+        mni.clean_birth_practices[uids[m.deliver(self, uids, name='birth_kit', cons=m.items['delivery_core'], opt_cons=m.items['delivery_optional'])]] = True
+        self.add_equipment(uids, DELIVERY_EQUIPMENT | ({'Cardiotocography'} if self.merged_level == '2' else set()))
+        m.prophylactic_labour_interventions(self, uids)
+        m.assessment_and_treatment_of_severe_pre_eclampsia_mgso4(self, uids, 'ip')
+        fresh = uids[~mni.sought_care_for_complication[uids]] # Those who sought care for a complication had their risks applied at home
+        for c in INTRAPARTUM:
+            m.set_intrapartum_complications(fresh, c)
+        m.progression_of_hypertensive_disorders(fresh, 'ps')
+        m.counter['obstructed_labour'] += int(m.la_obstructed_labour[fresh].sum())
+        m.assessment_for_assisted_vaginal_delivery(self, uids, indication='ol')
+        m.assessment_and_treatment_of_maternal_sepsis(self, uids, 'ip')
+        m.assessment_and_treatment_of_hypertension(self, uids, 'ip')
+        m.assessment_and_plan_for_antepartum_haemorrhage(self, uids)
+        m.assessment_and_treatment_of_eclampsia(self, uids, 'ip')
+        m.assessment_for_referral_uterine_rupture(self, uids)
+        fresh = uids[~mni.sought_care_for_complication[uids]]
+        m.active_management_of_the_third_stage_of_labour(self, fresh)
+
+        # Caesarean section or assisted delivery for reasons not modelled
+        rest = uids[~mni.referred_for_cs[uids] & (mni.mode_of_delivery[uids] != 'instrumental')]
+        scar = m.la_previous_cs_delivery[rest] > 1
+        mni.referred_for_cs[rest[scar]] = True
+        mni.cs_indication[rest[scar]] = 'previous_scar'
+        rest = rest[~scar]
+        cs = m.chance(rest, p['residual_prob_caesarean'])
+        mni.referred_for_cs[rest[cs]] = True
+        mni.cs_indication[rest[cs]] = 'other'
+        rest = rest[~cs]
+        m.assessment_for_assisted_vaginal_delivery(self, rest[m.chance(rest, p['residual_prob_avd'])], indication='other')
+
+        ok = m.deliver(self, fresh, name='neo_resus', q_param=m.quality(self, 'prob_hcw_avail_neo_resus'), cons=m.items['resuscitation'],
+                       equipment={'Ambu bag, infant with mask', 'Resuscitator, manual, infant'})
+        mni.neo_will_receive_resus_if_needed[fresh[ok]] = True
+        refer = uids[mni.referred_for_cs[uids] | mni.referred_for_surgery[uids] | mni.referred_for_blood[uids]]
+        m.schedule_by_level(m.cemonc['intrapartum'], refer, m.cemonc_level(self, refer), topen=m.day, tclose=m.day + 2, priority=0)
+        htn = P['ps_htn_disorders']
+        comp = m.la_sepsis[uids] | (m.la_antepartum_haem[uids] != 0) | m.la_obstructed_labour[uids] | m.la_uterine_rupture[uids] \
+            | np.isin(htn[uids], htn.code(['eclampsia', 'severe_pre_eclamp']))
+        out[keep] = np.where(comp, 1, -2) # CompDelivery for a complicated delivery
+        return out
+
+    def never_ran(self, uids, info):
+        """ Those who couldn't be seen deliver at home (unless they came with a complication from home) """
+        m = self.module
+        uids = uids[~m.mni.sought_care_for_complication[uids]]
+        m.mni.delivery_setting[uids] = 'home_birth'
+        m.schedule(m.day, m.labour_at_home_event, uids)
+        m.mni.hsi_cant_run[uids] = True
+
+
+class HSI_Labour_ReceivesPostnatalCheck(MaternalHSI):
+    """ The postnatal check of a mother: treatment of complications, then the risk of death (or comprehensive care first) """
+    TREATMENT_ID = 'PostnatalCare_Maternal'
+    FOOTPRINTS = [{'Over5OPD': 1}]
+
+    def did_not_run(self, uids, info):
+        self.never_ran(uids, info)
+        return np.zeros(len(uids), dtype=bool) # Not tried again
+
+    def run(self, uids, info):
+        m = self.module
+        p, P, mni = m.cp, m.props, m.mni
+        uids = uids[m.alive(uids) & ~np.isnan(m.la_date_most_recent_delivery[uids])]
+        if logger.isEnabledFor(logging.INFO):
+            for u, s, n, t in zip(uids, mni.delivery_setting[uids], m.la_pn_checks_maternal[uids], mni.will_receive_pnc[uids]):
+                logger.info(key='postnatal_check', data={'person_id': u, 'delivery_setting': str(s), 'visit_number': n, 'timing': t})
+        m.la_pn_checks_maternal[uids] += 1
+        mni.will_receive_pnc[uids] = 'none'
+        m.assessment_and_treatment_of_eclampsia(self, uids, 'pp')
+        m.assessment_and_treatment_of_pph_retained_placenta(self, uids)
+        m.assessment_and_treatment_of_pph_uterine_atony(self, uids)
+        m.assessment_and_treatment_of_maternal_sepsis(self, uids, 'pp')
+        m.assessment_and_treatment_of_severe_pre_eclampsia_mgso4(self, uids, 'pp')
+        m.assessment_and_treatment_of_hypertension(self, uids, 'pp')
+        m.assessment_and_treatment_of_anaemia(self, uids[m.chance(uids, p['prob_intervention_delivered_anaemia_assessment_pnc'])])
+        m.assessment_for_depression(self, uids)
+        m.interventions_delivered_pre_discharge(self, uids)
+        levels = m.cemonc_level(self, uids)
+        refer = mni.referred_for_surgery[uids] | mni.referred_for_blood[uids]
+        m.schedule_by_level(m.cemonc['postpartum'], uids[refer], levels[refer], topen=m.day, tclose=m.day + 1, priority=0)
+        ward = ~refer & (m.la_sepsis_treatment[uids] | m.la_eclampsia_treatment[uids] | m.la_severe_pre_eclampsia_treatment[uids]
+                         | m.la_maternal_hypertension_treatment[uids] | ((m.la_postpartum_haem_treatment[uids] & PPH_TREATMENT['manual_removal_placenta']) != 0))
+        m.schedule_by_level(m.pn_ward_hsi, uids[ward], levels[ward], topen=m.day, tclose=m.day + 1, priority=0)
+        m.apply_risk_of_early_postpartum_death(uids[~refer])
+
+    def never_ran(self, uids, info):
+        self.module.apply_risk_of_early_postpartum_death(uids)
+
+
+class HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare(MaternalHSI):
+    """ Comprehensive emergency obstetric care: caesarean section, surgery for uterine rupture or haemorrhage, and blood """
+    TREATMENT_ID = 'PostnatalCare_Comprehensive' # The default, as TLO (intrapartum care is DeliveryCare_Comprehensive)
+    FACILITY_LEVEL = '1b'
+    FOOTPRINTS = [{'MajorSurg': 1}, {'Csection': 1}, {'InpatientDays': 1}]
+
+    def did_not_run(self, uids, info):
+        self.never_ran(uids, info)
+        return np.zeros(len(uids), dtype=bool) # Not tried again
+
+    def __init__(self, module, timing):
         super().__init__(module)
+        self.timing = timing
+        self.TREATMENT_ID = 'DeliveryCare_Comprehensive' if timing == 'intrapartum' else 'PostnatalCare_Comprehensive'
 
-    def apply(self, population):
-        params = self.module.current_parameters
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        mni_df = pd.DataFrame.from_dict(mni, orient='index')
-        pn_params = self.sim.modules['PostnatalSupervisor'].current_parameters
-        nb_params = self.sim.modules['NewbornOutcomes'].current_parameters
+    def run(self, uids, info):
+        m = self.module
+        p, P, mni = m.cp, m.props, m.mni
+        out = np.full(len(uids), -2)
+        ip = self.timing == 'intrapartum'
+        if ip:
+            cs = uids[mni.referred_for_cs[uids]]
+            ok = m.deliver(self, cs, name='caesarean_section', q_param=m.quality(self, 'prob_hcw_avail_surg'), cons=m.items['caesarean_delivery_core'], opt_cons=m.items['caesarean_delivery_optional'])
+            done = cs[ok | (mni.cs_indication[cs] == 'other')]
+            if p['la_analysis_in_progress'] and p['cemonc_availability'] == 0:
+                done = done[:0] # Blocked for the analysis
+            self.add_equipment(done, equipment(self.hs, pkgs=['Major Surgery']))
+            if logger.isEnabledFor(logging.INFO):
+                log_props_row(logger, 'caesarean_delivery', m.sim, done)
+                for u in done:
+                    logger.info(key='cs_indications', data={'id': u, 'indication': mni.cs_indication[u]})
+            mni.mode_of_delivery[done] = 'caesarean_section'
+            mni.amtsl_given[done] = True
+            m.la_previous_cs_delivery[done] += 1
+            ur = uids[mni.referred_for_surgery[uids] & m.la_uterine_rupture[uids] & (mni.mode_of_delivery[uids] == 'caesarean_section')]
+            repaired = m.chance(ur, p['success_rate_uterine_repair'])
+            m.la_uterine_rupture_treatment[ur[repaired]] = True
+            self.add_equipment(ur[~repaired], {'Hysterectomy set'})
+            m.la_has_had_hysterectomy[ur[~repaired]] = True
+        else:
+            m.surgical_management_of_pph(self, uids[mni.referred_for_surgery[uids] & (m.la_postpartum_haem[uids] | P['pn_postpartum_haem_secondary'][uids])])
+        m.blood_transfusion(self, uids[mni.referred_for_blood[uids]])
+        if not ip:
+            m.apply_risk_of_early_postpartum_death(uids)
+        alive = uids[m.alive(uids)]
+        m.schedule_by_level(m.pn_ward_hsi, alive, np.full(len(alive), self.merged_level, dtype=object), topen=m.day, tclose=m.day + 1, priority=0)
+        no_surgery = ~m.la_uterine_rupture_treatment[uids] & ~m.la_has_had_hysterectomy[uids] & ((m.la_postpartum_haem_treatment[uids] & PPH_TREATMENT['surgery']) == 0)
+        out[no_surgery] = 2
+        if ip:
+            out[mni.mode_of_delivery[uids] == 'caesarean_section'] = 1
+        return out
 
-        # Check to see if analysis is being conducted when this event runs
-        if params['alternative_bemonc_availability'] or params['alternative_cemonc_availability'] or \
-            params['alternative_pnc_coverage'] or params['alternative_pnc_quality'] or params['sba_sens_analysis_max'] \
-           or params['pnc_sens_analysis_max'] or params['pnc_sens_analysis_min']:
-
-            params['la_analysis_in_progress'] = True
-
-            # If PNC analysis is being conducted we reset the intercept parameter of the equation determining care
-            # seeking for PNC and scale the model
-            if params['alternative_pnc_coverage']:
-                target = params['pnc_availability_odds']
-                params['odds_will_attend_pnc'] = 1
-
-                repro_mask = (df.is_alive & (df.sex == 'F') &
-                              (df.age_years > params['min_reproductive_age']) &
-                              (df.age_years < params['max_reproductive_age']))
-                women = df.loc[repro_mask]
-                mode_of_delivery = pd.Series(False, index=women.index)
-                delivery_setting = pd.Series(False, index=women.index)
-
-                if 'mode_of_delivery' in mni_df.columns:
-                    mode_of_delivery = pd.Series(mni_df['mode_of_delivery'], index=women.index)
-                if 'delivery_setting' in mni_df.columns:
-                    delivery_setting = pd.Series(mni_df['delivery_setting'], index=women.index)
-
-                repro_mask_pred = (df.is_alive & (df.sex == 'F') &
-                                   (df.age_years > params['min_reproductive_age']) &
-                                   (df.age_years < params['max_reproductive_age']))
-                mean = self.module.la_linear_models['postnatal_check'].predict(
-                    df.loc[repro_mask_pred],
-                    year=self.module.sim.date.year,
-                    mode_of_delivery=mode_of_delivery,
-                    delivery_setting=delivery_setting).mean()
-
-                mean = mean / (1.0 - mean)
-                scaled_intercept = 1.0 * (target / mean) if (target != 0 and mean != 0 and not np.isnan(mean)) else 1.0
-
-                params['odds_will_attend_pnc'] = scaled_intercept
-
-                # Then override the parameters which control neonatal care seeking
-                cov_prob = params['pnc_availability_odds'] / (params['pnc_availability_odds'] + 1)
-                params['prob_timings_pnc'] = params['prob_timings_pnc_<48_scenario']
-
-                nb_params['prob_pnc_check_newborn'] = cov_prob
-                nb_params['prob_timings_pnc_newborns'] = params['prob_timings_pnc_newborns_<48_scenario']
-
-            if params['alternative_pnc_quality']:
-                params['prob_intervention_delivered_anaemia_assessment_pnc'] = params['pnc_availability_probability']
-
-            if params['pnc_sens_analysis_max'] or params['pnc_sens_analysis_min']:
-
-                self.module.la_linear_models['postnatal_check'] = LinearModel(
-                         LinearModelType.MULTIPLICATIVE,
-                         params['pnc_availability_probability'])
-                params['prob_timings_pnc'] = [params['pnc_availability_probability'],
-                                              1 - params['pnc_availability_probability']]
-                params['prob_careseeking_for_complication_pn'] = params['pnc_availability_probability']
-                pn_params['prob_care_seeking_postnatal_emergency'] = params['pnc_availability_probability']
-
-                nb_params['prob_pnc_check_newborn'] = params['pnc_availability_probability']
-                nb_params['prob_timings_pnc_newborns'] = [params['pnc_availability_probability'],
-                                                          1 - params['pnc_availability_probability']]
-                nb_params['prob_care_seeking_for_complication'] = params['pnc_availability_probability']
-                pn_params['prob_care_seeking_postnatal_emergency_neonate'] = params['pnc_availability_probability']
-
-            if params['sba_sens_analysis_max']:
-                params['odds_deliver_at_home'] = params['home_delivery_sens_analysis_prob']
+    def never_ran(self, uids, info):
+        if self.timing == 'postpartum':
+            self.module.apply_risk_of_early_postpartum_death(uids)
 
 
-class LabourLoggingEvent(RegularEvent, PopulationScopeEventMixin):
-    """This is the LabourLoggingEvent. It uses the data frame and the labour_tracker to produce summary statistics which
-    are processed and presented by different analysis scripts """
+class HSI_Labour_PostnatalWardInpatientCare(MaternalHSI):
+    """ The days in hospital of a mother treated after birth """
+    TREATMENT_ID = 'PostnatalCare_Maternal_Inpatient'
+    FOOTPRINTS = [{}]
 
-    def __init__(self, module):
-        self.repeat = 1
-        super().__init__(module, frequency=DateOffset(years=self.repeat))
+    def did_not_run(self, uids, info):
+        return np.zeros(len(uids), dtype=bool) # Not tried again
 
-    def apply(self, population):
-        df = self.sim.population.props
-        params = self.module.current_parameters
-        repro_women = (df.is_alive & (df.sex == 'F') &
-                     (df.age_years > params['min_reproductive_age']) &
-                     (df.age_years < params['max_reproductive_age']))
+    def beddays(self, uids, info):
+        return self.hs.beds.footprint_array({'maternity_bed': self.module.cp['beddays_extended_delivery']})
 
-        hysterectomy = repro_women & df.la_has_had_hysterectomy
-        labour = repro_women & df.la_currently_in_labour
-        postnatal = repro_women & df.la_is_postpartum
-        inpatient = repro_women & df.hs_is_inpatient
-
-        prop_hyst = (len(hysterectomy.loc[hysterectomy]) / len(repro_women.loc[repro_women])) * 100
-        prop_in_labour = (len(labour.loc[labour]) / len(repro_women.loc[repro_women])) * 100
-        prop_pn = (len(postnatal.loc[postnatal]) / len(repro_women.loc[repro_women])) * 100
-        prop_ip = (len(inpatient.loc[inpatient]) / len(repro_women.loc[repro_women])) * 100
-
-        logger.info(key='women_data_debug', data={'hyst': prop_hyst,
-                                                  'labour': prop_in_labour,
-                                                  'pn': prop_pn,
-                                                  'ip': prop_ip})
+    def run(self, uids, info):
+        return None

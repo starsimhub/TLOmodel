@@ -30,13 +30,6 @@ start_date = Date(2010, 1, 1)
 end_date = Date(2012, 1, 1)
 popsize = 200
 
-def check_dtypes(simulation):
-    # check types of columns
-    df = simulation.population.props
-    orig = simulation.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
-
-
 @pytest.mark.slow
 def test_individual_history_tracker(tmpdir, seed):
 
@@ -76,10 +69,8 @@ def test_individual_history_tracker(tmpdir, seed):
     # Run the simulation
     sim.make_initial_population(n=popsize)
     sim.simulate(end_date=end_date)
-    check_dtypes(sim)
 
     # read the results
-    output = parse_log_file(sim.log_filepath, level=logging.DEBUG)
     output_chains = parse_log_file(sim.log_filepath, level=logging.INFO)
     individual_histories = reconstruct_individual_histories(
                             output_chains['tlo.methods.individual_history_tracker']['individual_histories'])
@@ -108,8 +99,9 @@ def test_individual_history_tracker(tmpdir, seed):
     # are not currently treated as being individual-specific
     
     Num_of_HSIs_in_individual_histories = individual_histories["event_name"].str.contains('HSI', na=False).sum()
-    Num_of_HSIs_in_hs_log = len(output['tlo.methods.healthsystem']['HSI_Event'].loc[
-        output['tlo.methods.healthsystem']['HSI_Event']['Event_Name'] != 'Inpatient_Care'])
+    # (The health system's DEBUG log of each HSI isn't written now: its counts of HSIs that ran are used instead)
+    Num_of_HSIs_in_hs_log = sum(n for counts in sim.modules['HealthSystem'].counts.values()
+                                for treatment_id, n in counts.items() if treatment_id != 'Inpatient_Care')
     assert Num_of_HSIs_in_individual_histories == Num_of_HSIs_in_hs_log
 
     # Check that aside from HSIs, StartOfSimulation, and Birth, other events were collected too

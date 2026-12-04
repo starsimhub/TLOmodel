@@ -84,7 +84,7 @@ def get_annual_num_appts_by_level(results_folder: Path) -> pd.DataFrame:
             .pipe(unpack_nested_dict_in_series) \
             .rename(columns=appt_dict, level=1) \
             .rename(columns={'1b': '2'}, level=0) \
-            .groupby(level=[0, 1], axis=1).sum() \
+            .T.groupby(level=[0, 1]).sum().T \
             .mean(axis=0)  # mean over each year (row)
 
     return summarize(
@@ -111,7 +111,7 @@ def get_annual_num_appts_by_level_with_confidence_interval(results_folder: Path)
         def unpack_nested_dict_in_series(_raw: pd.Series):
             return pd.concat(
                 {
-                  idx: pd.DataFrame.from_dict(mydict) for idx, mydict in _raw.iteritems()
+                  idx: pd.DataFrame.from_dict(mydict) for idx, mydict in _raw.items()
                  }
              ).unstack().fillna(0.0).astype(int)
 
@@ -120,7 +120,7 @@ def get_annual_num_appts_by_level_with_confidence_interval(results_folder: Path)
             .pipe(unpack_nested_dict_in_series) \
             .rename(columns=appt_dict, level=1) \
             .rename(columns={'1b': '2'}, level=0) \
-            .groupby(level=[0, 1], axis=1).sum() \
+            .T.groupby(level=[0, 1]).sum().T \
             .mean(axis=0)  # mean over each year (row)
 
     return summarize(
@@ -148,7 +148,7 @@ def get_annual_num_appts_with_confidence_interval(results_folder: Path) -> pd.Da
             .loc[pd.to_datetime(_df['date']).between(*TARGET_PERIOD), 'Number_By_Appt_Type_Code'] \
             .apply(pd.Series) \
             .rename(columns=appt_dict) \
-            .groupby(level=0, axis=1).sum() \
+            .T.groupby(level=0).sum().T \
             .mean(axis=0)  # mean over each year (row)
 
     return summarize(

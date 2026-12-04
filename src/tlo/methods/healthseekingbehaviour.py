@@ -1,418 +1,139 @@
 """
-Health Seeking Behaviour Module
-This module determines if care is sought once a symptom is developed.
+Seeking care for symptoms, and the generic first appointments where modules see the people who come (as TLO's
+`tlo.methods.healthseekingbehaviour` and `tlo.methods.hsi_generic_first_appts`)
 
-The write-up of these estimates is: Health-seeking behaviour estimates for adults and children.docx
-
+A module that acts at a first appointment defines `do_at_generic_first_appt(uids, hsi)` and/or
+`do_at_generic_first_appt_emergency(uids, hsi)`, called with everyone seen that day at once.
 """
-from __future__ import annotations
-
-from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional
-
 import numpy as np
-import pandas as pd
+import starsim as ss
 
-from tlo import Date, DateOffset, Module, Parameter, Types
-from tlo.events import PopulationScopeEventMixin, Priority, RegularEvent
-from tlo.lm import LinearModel
-from tlo.methods import Metadata
-from tlo.methods.hsi_generic_first_appts import (
-    GenericFirstAppointmentsMixin,
-    HSI_EmergencyCare_SpuriousSymptom,
-    HSI_GenericEmergencyFirstAppt,
-    HSI_GenericNonEmergencyFirstAppt,
-)
+from tlo.core import Module, read_pars, resources
+from tlo.methods.healthsystem import HSI
 
-if TYPE_CHECKING:
-    from tlo.methods.hsi_generic_first_appts import HSIEventScheduler
-
-# ---------------------------------------------------------------------------------------------------------
-#   MODULE DEFINITIONS
-# ---------------------------------------------------------------------------------------------------------
-
-HIGH_ODDS_RATIO = 1e5
+__all__ = ['HealthSeekingBehaviour', 'HSI_GenericNonEmergencyFirstAppt', 'HSI_GenericEmergencyFirstAppt', 'HSI_EmergencyCare_SpuriousSymptom']
 
 
-class HealthSeekingBehaviour(Module, GenericFirstAppointmentsMixin):
+class _GenericFirstAppt(HSI):
+    """ A first appointment: every module that wants to sees the people who came """
+    hook = None
+
+    def apply(self, uids, info):
+        for mod in self.sim.custom.values():
+            fn = getattr(mod, self.hook, None)
+            if fn is not None:
+                fn(uids, self)
+        return
+
+
+class HSI_GenericNonEmergencyFirstAppt(_GenericFirstAppt):
+    TREATMENT_ID = 'FirstAttendance_NonEmergency'
+    FACILITY_LEVEL = '0'
+    hook = 'do_at_generic_first_appt'
+
+
+class HSI_GenericEmergencyFirstAppt(_GenericFirstAppt):
+    TREATMENT_ID = 'FirstAttendance_Emergency'
+    FACILITY_LEVEL = '1b'
+    hook = 'do_at_generic_first_appt_emergency'
+
+
+class HSI_EmergencyCare_SpuriousSymptom(HSI):
+    TREATMENT_ID = 'FirstAttendance_SpuriousEmergencyCare'
+    FACILITY_LEVEL = '1a'
+    FOOTPRINTS = [{'AccidentsandEmerg': 1}]
+
+    def apply(self, uids, info):
+        sm = self.sim.symptommanager
+        sm.change_symptom(uids, 'spurious_emergency_symptom', '-', sm)
+
+
+class HealthSeekingBehaviour(Module):
     """
-    This modules determines if the onset of symptoms will lead to that person presenting at the health
-    facility for a HSI_GenericFirstAppointment.
+    Each day, people whose symptoms began seek care or not, as emergency or routine first appointments
 
-    An equation gives the probability of seeking care in response to the "average" symptom. This is modified according
-    to if the symptom is associated with a particular effect.
+    Args:
+        force_any_symptom_to_lead_to_healthcareseeking (bool): everyone with a symptom seeks care at once (default: the resource file's value)
     """
-
     INIT_DEPENDENCIES = {'Demography', 'HealthSystem', 'SymptomManager'}
     ADDITIONAL_DEPENDENCIES = {'Lifestyle'}
-
-    # Declare Metadata
-    METADATA = {Metadata.USES_HEALTHSYSTEM}
-
-    # No parameters to declare
-    PARAMETERS = {
-        'force_any_symptom_to_lead_to_healthcareseeking': Parameter(
-            Types.BOOL, "Whether every symptom [except those that declare they should not lead to any healthcare "
-                        "seeking] should always lead to healthcare seeking immediately."),
-        'prob_non_emergency_care_seeking_by_level': Parameter(
-            Types.LIST, "The probability of going to each facility-level when non-emergency care is sought. The "
-                        "values in the list are the probabilities of going to facility level 0 / 1a / 1b / 2, "
-                        "respectively, and these values must sum to 1.0."),
-        'baseline_odds_of_healthcareseeking_children': Parameter(Types.REAL, 'odds of health-care seeking (children:'
-                                                                             ' 0-14) if male, 0-5 years-old, living in'
-                                                                             ' a rural setting in the Northern region,'
-                                                                             ' and not in the wealth categories 4 or '
-                                                                             '5'),
-        'odds_ratio_children_sex_Female': Parameter(Types.REAL, 'odds ratio for health-care seeking (children) if sex'
-                                                                ' is Female'),
-        'odds_ratio_children_age_5to14': Parameter(Types.REAL, 'odds ratio for health-care seeking (children) if aged'
-                                                               ' 5-14'),
-        'odds_ratio_children_setting_urban': Parameter(Types.REAL, 'odds ratio for health-care seeking (children) if'
-                                                                   ' setting is Urban'),
-        'odds_ratio_children_region_Central': Parameter(Types.REAL, 'odds ratio for health-care seeking (children) if'
-                                                                    ' region is Central'),
-        'odds_ratio_children_region_Southern': Parameter(Types.REAL, 'odds ratio for health-care seeking (children) if'
-                                                                     ' region is Southern'),
-        'odds_ratio_children_wealth_higher': Parameter(Types.REAL, 'odds ratio for health-care seeking (children) if '
-                                                                   'wealth is in categories 4 or 5'),
-        'baseline_odds_of_healthcareseeking_adults': Parameter(Types.REAL, 'odds of health-care seeking (adults: 15+) '
-                                                                           'if male, 15-34 year-olds, living in a rural'
-                                                                           ' setting in the Northern region, and not in'
-                                                                           ' the wealth categories 4 or 5.'),
-        'odds_ratio_adults_sex_Female': Parameter(Types.REAL, 'odds ratio for health-care seeking (adults) if sex is'
-                                                              ' Female'),
-        'odds_ratio_adults_age_35to59': Parameter(Types.REAL, 'odds ratio for health-care seeking (adults) if aged'
-                                                              ' 35-59'),
-        'odds_ratio_adults_age_60plus': Parameter(Types.REAL, 'odds ratio for health-care seeking (adults) if aged'
-                                                              ' 60+'),
-        'odds_ratio_adults_setting_urban': Parameter(Types.REAL, 'odds ratio for health-care seeking (adults) if '
-                                                                 'setting is Urban'),
-        'odds_ratio_adults_region_Central': Parameter(Types.REAL, 'odds ratio for health-care seeking (adults) if '
-                                                                  'region is Central'),
-        'odds_ratio_adults_region_Southern': Parameter(Types.REAL, 'odds ratio for health-care seeking (adults) if '
-                                                                   'region is Southern'),
-        'odds_ratio_adults_wealth_higher': Parameter(Types.REAL, 'odds ratio for health-care seeking (adults) if wealth'
-                                                                 ' is in categories 4 or 5'),
-        'max_days_delay_to_generic_HSI_after_symptoms': Parameter(Types.INT,
-                                                                  'Maximum days delay between symptom onset and first'
-                                                                  'generic HSI. Actual delay is sample between 0 and '
-                                                                  'this value.')
-    }
-
-    # No properties to declare
-    PROPERTIES = {}
-
-    def __init__(self, name=None, force_any_symptom_to_lead_to_healthcareseeking=None):
-        super().__init__(name)
-        self.odds_ratio_health_seeking_in_children = dict()
-        self.odds_ratio_health_seeking_in_adults = dict()
-        self.prob_seeks_emergency_appt_in_children = dict()
-        self.prob_seeks_emergency_appt_in_adults = dict()
-
-        self.hsb_linear_models = dict()
-        self.emergency_appt_linear_models = dict()
-
-        # "force_any_symptom_to_lead_to_healthcareseeking"=True will mean that probability of health care seeking is 1.0
-        # for anyone with newly onset symptoms (excepting symptoms explicitly declared to have no healthcareseeking
-        # behaviour) and the care is sought on the same day.
-        # (Note that if this is not specified, then the value is taken from the ResourceFile.)
-        if force_any_symptom_to_lead_to_healthcareseeking is not None:
-            assert isinstance(force_any_symptom_to_lead_to_healthcareseeking, bool)
-        self.arg_force_any_symptom_to_lead_to_healthcareseeking = force_any_symptom_to_lead_to_healthcareseeking
-
-    def read_parameters(self, resourcefilepath: Optional[Path] = None):
-        """Read in ResourceFile"""
-        # Load parameters from resource file:
-        wb = pd.read_csv(resourcefilepath / 'ResourceFile_HealthSeekingBehaviour.csv')
-        wb.loc[wb['parameter_name'] == 'force_any_symptom_to_lead_to_healthcareseeking', 'value'] = \
-            wb.loc[wb['parameter_name'] == 'force_any_symptom_to_lead_to_healthcareseeking', 'value'].apply(pd.eval)
-        # <-- Needed to prevent the contents being stored as strings
-        self.load_parameters_from_dataframe(wb)
-
-        # Check that force_any_symptom_to_lead_to_healthcareseeking is a bool (this is returned in
-        # `self.force_any_symptom_to_lead_to_healthcareseeking` without any further checking).
-        assert isinstance(self.parameters['force_any_symptom_to_lead_to_healthcareseeking'], bool)
-
-    def initialise_population(self, population):
-        """Nothing to initialise in the population
-        """
-        pass
-
-    def initialise_simulation(self, sim):
-        """
-        * define the linear models that govern healthcare seeking
-        * set the first occurrence of the repeating HealthSeekingBehaviourPoll
-        * assemble the health-care seeking information from the registered symptoms
-        """
-
-        # Schedule the HealthSeekingBehaviourPoll
-        self.theHealthSeekingBehaviourPoll = HealthSeekingBehaviourPoll(self)
-        sim.schedule_event(self.theHealthSeekingBehaviourPoll, sim.date)
-
-        # Assemble the health-care seeking information from the registered symptoms
-        for symptom in self.sim.modules['SymptomManager'].all_registered_symptoms:
-            # Children:
-            if not symptom.no_healthcareseeking_in_children:
-                self.odds_ratio_health_seeking_in_children[symptom.name] = (
-                    symptom.odds_ratio_health_seeking_in_children
-                )
-                self.prob_seeks_emergency_appt_in_children[symptom.name] = (
-                    symptom.prob_seeks_emergency_appt_in_children
-                )
-
-            # Adults:
-            if not symptom.no_healthcareseeking_in_adults:
-                self.odds_ratio_health_seeking_in_adults[symptom.name] = (
-                    symptom.odds_ratio_health_seeking_in_adults
-                )
-                self.prob_seeks_emergency_appt_in_adults[symptom.name] = (
-                    symptom.prob_seeks_emergency_appt_in_adults
-                )
-
-        # Define the linear models that govern healthcare seeking
-        self.define_linear_models()
-
-        # Check that the parameters for 'prob_non_emergency_care_seeking_by_level' make sense
-        probs = self.parameters['prob_non_emergency_care_seeking_by_level']
-        assert all(np.isfinite(probs)) and np.isclose(sum(probs), 1.0)
-
-    def on_birth(self, mother_id, child_id):
-        """Nothing to handle on_birth
-        """
-        pass
-
-    def define_linear_models(self):
-        """Define linear models for health seeking behaviour for children and adults"""
-        p = self.parameters
-
-        # Use a custom function to represent the linear model for healthcare seeking
-        def predict_healthcareseeking(
-            self, df, rng=None, subgroup=None, care_seeking_odds_ratios=None
-        ):
-            if subgroup is None or care_seeking_odds_ratios is None:
-                raise ValueError("subgroup and care_seeking_odds_ratios must both be specified")
-
-            result = pd.Series(data=p[f'baseline_odds_of_healthcareseeking_{subgroup}'], index=df.index)
-            # Predict behaviour due to the 'average symptom'
-            if subgroup == 'children':
-                result[df.age_years >= 5] *= p['odds_ratio_children_age_5to14']
-            if subgroup == 'adults':
-                result[df.age_years.between(35, 59)] *= p['odds_ratio_adults_age_35to59']
-                result[df.age_years >= 60] *= p['odds_ratio_adults_age_60plus']
-            result[df.li_urban] *= p[f'odds_ratio_{subgroup}_setting_urban']
-            result[df.sex == 'F'] *= p[f'odds_ratio_{subgroup}_sex_Female']
-            result[df.region_of_residence == 'Central'] *= p[f'odds_ratio_{subgroup}_region_Central']
-            result[df.region_of_residence == 'Southern'] *= p[f'odds_ratio_{subgroup}_region_Southern']
-            result[(df.li_wealth == 4) | (df.li_wealth == 5)] *= p[f'odds_ratio_{subgroup}_wealth_higher']
-            # Predict for symptom-specific odd ratios
-            for symptom, odds in care_seeking_odds_ratios.items():
-                result[df[f'sy_{symptom}'] > 0] *= odds
-            result = (1 / (1 + 1 / result))
-            # If a random number generator is supplied provide boolean outcomes, not probabilities
-            if rng:
-                outcome = rng.random_sample(len(result)) < result
-                return outcome
-            else:
-                return result
-
-        for subgroup in (
-            'children',
-            'adults'
-        ):
-            self.hsb_linear_models[subgroup] = LinearModel.custom(predict_function=predict_healthcareseeking)
-
-        # Model for the care-seeking (if it occurs) to be for an EMERGENCY Appointment:
-        def custom_predict(self, df, rng=None, **externals) -> pd.Series:
-            """Custom predict function for LinearModel. This finds the probability that a person seeks emergency care
-            by finding the highest probability of seeking emergency care for all symptoms they have currently."""
-            prob = pd.Series(
-                (
-                    (df[[f'sy_{s}' for s in self.prob_emergency_appt]].to_numpy() > 0)
-                    * np.array(list(self.prob_emergency_appt.values()))
-                ).max(axis=1),
-                df.index
-            )
-            return prob > rng.random_sample(len(prob))
-
-        for subgroup, prob_emergency_appt in zip(
-            (
-                'children',
-                'adults'
-            ),
-            (
-                self.prob_seeks_emergency_appt_in_children,
-                self.prob_seeks_emergency_appt_in_adults
-            ),
-        ):
-            self.emergency_appt_linear_models[subgroup] = LinearModel.custom(predict_function=custom_predict,
-                                                                             prob_emergency_appt=prob_emergency_appt)
+    PINNED = 2 # TLO's poll runs late in the day (priority LAST_HALF_OF_DAY), before the health system
+    def __init__(self, name='healthseekingbehaviour', path=resources, force_any_symptom_to_lead_to_healthcareseeking=None, **kwargs):
+        super().__init__(name=name)
+        self.define_pars(**read_pars(path / 'ResourceFile_HealthSeekingBehaviour.csv'))
+        self.update_pars(**kwargs)
+        self.rng_seek = ss.random(name='seeks_care')
+        self.rng_emergency = ss.random(name='seeks_emergency_care')
+        self.rng_delay = ss.randint(0, self.pars.max_days_delay_to_generic_HSI_after_symptoms + 1, name='care_delay')
+        self.rng_level = ss.choice(a=4, p=self.pars.prob_non_emergency_care_seeking_by_level, name='care_level')
+        self.non_emergency = HSI_GenericNonEmergencyFirstAppt(self)
+        self.emergency = HSI_GenericEmergencyFirstAppt(self)
+        self.spurious = HSI_EmergencyCare_SpuriousSymptom(self)
+        return
 
     @property
-    def force_any_symptom_to_lead_to_healthcareseeking(self):
-        """Returns the parameter value stored for `force_any_symptom_to_lead_to_healthcareseeking` unless this has
-         been over-ridden by an argument to the module."""
-        if self.arg_force_any_symptom_to_lead_to_healthcareseeking is None:
-            return self.parameters['force_any_symptom_to_lead_to_healthcareseeking']
+    def force(self):
+        arg = self._made_with[1].get('force_any_symptom_to_lead_to_healthcareseeking') # The argument overrides the parameter, as TLO
+        return bool(self.pars.force_any_symptom_to_lead_to_healthcareseeking if arg is None else arg)
+
+    def odds_of_seeking_care(self, uids, group, symptoms):
+        """ The odds of seeking care for each person, as TLO's `predict_healthcareseeking()` """
+        p = self.pars
+        d = self.sim.demography
+        ls = self.sim.lifestyle
+        age = d.age_years[uids]
+        odds = np.full(len(uids), p[f'baseline_odds_of_healthcareseeking_{group}'])
+        if group == 'children':
+            odds[age >= 5] *= p.odds_ratio_children_age_5to14
         else:
-            return self.arg_force_any_symptom_to_lead_to_healthcareseeking
+            odds[(age >= 35) & (age <= 59)] *= p.odds_ratio_adults_age_35to59
+            odds[age >= 60] *= p.odds_ratio_adults_age_60plus
+        odds[ls.li_urban[uids]] *= p[f'odds_ratio_{group}_setting_urban']
+        odds[d.sex[uids] == d.sex.code('F')] *= p[f'odds_ratio_{group}_sex_Female']
+        region = d.region_of_residence[uids]
+        odds[region == d.region_of_residence.code('Central')] *= p[f'odds_ratio_{group}_region_Central']
+        odds[region == d.region_of_residence.code('Southern')] *= p[f'odds_ratio_{group}_region_Southern']
+        wealth = ls.li_wealth[uids]
+        odds[(wealth == ls.li_wealth.code(4)) | (wealth == ls.li_wealth.code(5))] *= p[f'odds_ratio_{group}_wealth_higher']
+        sm = self.sim.symptommanager
+        for s in symptoms:
+            odds[sm.has(uids, s)] *= sm.symptoms[s].odds_ratio[group]
+        return odds
 
-    def do_at_generic_first_appt_emergency(
-        self,
-        person_id: int,
-        symptoms: List[str],
-        schedule_hsi_event: HSIEventScheduler,
-        **kwargs,
-    ) -> None:
-        if "spurious_emergency_symptom" in symptoms:
-            event = HSI_EmergencyCare_SpuriousSymptom(
-                module=self.sim.modules["HealthSeekingBehaviour"],
-                person_id=person_id,
-            )
-            schedule_hsi_event(event, priority=0, topen=self.sim.date)
-
-# ---------------------------------------------------------------------------------------------------------
-#   REGULAR POLLING EVENT
-# ---------------------------------------------------------------------------------------------------------
-
-
-class HealthSeekingBehaviourPoll(RegularEvent, PopulationScopeEventMixin):
-    """This event occurs every day and determines if persons with newly onset symptoms will seek care.
-    """
-
-    def __init__(self, module):
-        """Initialise the HealthSeekingBehaviourPoll
-        :param module: the module that created this event
-        """
-        super().__init__(module, frequency=DateOffset(days=1), priority=Priority.LAST_HALF_OF_DAY)
-        assert isinstance(module, HealthSeekingBehaviour)
-
-    @staticmethod
-    def _has_any_symptoms(persons, symptoms):
-        """Which rows in `persons` have non-zero values for columns in `symptoms`."""
-        if len(symptoms) == 0:
-            raise ValueError('At least one symptom must be specified')
-        return (persons[[f'sy_{symptom}' for symptom in symptoms]] != 0).any(axis=1)
-
-    def apply(self, population):
-        """Determine if persons with newly onset acute generic symptoms will seek care. This event runs second-to-last
-        every day (i.e., just before the `HealthSystemScheduler`) in order that symptoms arising this day can lead to
-        FirstAttendance on the same day.
-
-        :param population: the current population
-        """
-        # Define some shorter aliases
-        module = self.module
-        symptom_manager = self.sim.modules["SymptomManager"]
-        health_system = self.sim.modules["HealthSystem"]
-        max_delay = module.parameters['max_days_delay_to_generic_HSI_after_symptoms']
-        routine_hsi_event_class = HSI_GenericNonEmergencyFirstAppt
-        emergency_hsi_event_class = HSI_GenericEmergencyFirstAppt
-
-        # Get IDs of alive persons with new symptoms
-        person_ids_with_newly_onset_symptoms = sorted(
-            symptom_manager.get_persons_with_newly_onset_symptoms())
-        newly_symptomatic_persons = population.props.loc[person_ids_with_newly_onset_symptoms]
-        alive_newly_symptomatic_persons = newly_symptomatic_persons[newly_symptomatic_persons.is_alive]
-
-        # Clear the list of persons with newly onset symptoms
-        symptom_manager.reset_persons_with_newly_onset_symptoms()
-
-        # Split alive newly symptomatic persons into child and adult subgroups
-        are_under_15 = alive_newly_symptomatic_persons.age_years < 15
-        alive_newly_symptomatic_children = alive_newly_symptomatic_persons[are_under_15]
-        alive_newly_symptomatic_adults = alive_newly_symptomatic_persons[~are_under_15]
-
-        idx_where_true = lambda series: series.loc[series].index  # noqa: E731
-
-        # Separately schedule HSI events for child and adult subgroups
-        for subgroup, subgroup_name, care_seeking_odds_ratios, hsb_model, emergency_appt_model in zip(
-            (
-                alive_newly_symptomatic_children,
-                alive_newly_symptomatic_adults
-            ),
-            (
-                'children',
-                'adults'
-             ),
-            (
-                module.odds_ratio_health_seeking_in_children,
-                module.odds_ratio_health_seeking_in_adults,
-            ),
-            (
-                module.hsb_linear_models['children'],
-                module.hsb_linear_models['adults']
-            ),
-            (
-                module.emergency_appt_linear_models['children'],
-                module.emergency_appt_linear_models['adults']
-            ),
-        ):
-            symptoms_that_allow_healthcareseeking = care_seeking_odds_ratios.keys()
-            # Determine who will seek care:
-            if module.force_any_symptom_to_lead_to_healthcareseeking:
-                # If forcing any person with symptoms to seek care, find all those with any symptoms which cause
-                # any degree of healthcare seeking (i.e., excluding symptoms declared to have no healthcare-seeking
-                # behaviour).
-                will_seek_care = idx_where_true(self._has_any_symptoms(subgroup, symptoms_that_allow_healthcareseeking))
+    def step(self):
+        """ TLO's `HealthSeekingBehaviourPoll`, which runs daily after the other modules and before the health system """
+        sm = self.sim.symptommanager
+        hs = self.sim.healthsystem
+        new = sm.get_newly_onset()
+        if not len(new):
+            return
+        adult = self.sim.demography.age_years[new] >= 15
+        for group, uids in [('children', new[~adult]), ('adults', new[adult])]:
+            symptoms = [s for s, sym in sm.symptoms.items() if not sym.no_healthcareseeking[group]]
+            any_symptom = np.zeros(len(uids), dtype=bool)
+            for s in symptoms:
+                any_symptom |= sm.has(uids, s)
+            if self.force:
+                seek = uids[any_symptom]
             else:
-                # If not forcing, run the custom model to predict which persons will seek care, from among those
-                # with symptoms that cause any degree of healthcare seeking.
-                will_seek_care = idx_where_true(
-                    hsb_model.predict(
-                        subgroup.loc[self._has_any_symptoms(subgroup, symptoms_that_allow_healthcareseeking)],
-                        module.rng,
-                        subgroup=subgroup_name, care_seeking_odds_ratios=care_seeking_odds_ratios)
-                )
+                cand = uids[any_symptom]
+                odds = self.odds_of_seeking_care(cand, group, symptoms)
+                seek = cand[self.rng_seek.rvs(cand) < 1 / (1 + 1 / odds)]
+                seek = ss.uids(np.union1d(seek, uids[hs.hs_is_inpatient[uids]]))
+            p_emerg = np.zeros(len(seek))
+            for s in symptoms:
+                p_emerg = np.maximum(p_emerg, sm.has(seek, s) * sm.symptoms[s].prob_emergency[group])
+            emerg = p_emerg > self.rng_emergency.rvs(seek)
+            hs.schedule(self.emergency, seek[emerg], topen=self.day)
+            routine = seek[~emerg]
+            delay = 0 if self.force else self.rng_delay.rvs(routine)
+            level = self.rng_level.rvs(routine)
+            for i, lvl in enumerate(['0', '1a', '1b', '2']):
+                rows = level == i
+                hs.schedule(self.non_emergency, routine[rows], topen=self.day + (delay[rows] if np.ndim(delay) else delay), level=lvl)
+        return
 
-                # Force the addition to this set those who are already in-patient. (In-patients will always get the
-                # notional "FirstAppointment" for a new symptom.)
-                will_seek_care = will_seek_care.union(idx_where_true(subgroup.hs_is_inpatient))
-
-            # Determine if the care sought will be emergency care (for those that seek care):
-            will_seek_emergency_care = idx_where_true(
-                emergency_appt_model.predict(subgroup.loc[will_seek_care], module.rng, squeeze_single_row_output=False))
-
-            # Determine who will seek non-emergency care (those that did not seek emergency care):
-            will_seek_non_emergency_care = will_seek_care.difference(will_seek_emergency_care)
-
-            # Schedule Emergency Care for same day
-            health_system.schedule_batch_of_individual_hsi_events(
-                hsi_event_class=emergency_hsi_event_class,
-                person_ids=sorted(will_seek_emergency_care),
-                priority=0,
-                topen=self.sim.date,
-                tclose=None,
-                module=module
-            )
-
-            # Schedule Non-Emergency Care for "soon" (after a random delay), or the same day if using
-            # `force_any_symptom_to_lead_to_healthcareseeking`.
-            if not module.force_any_symptom_to_lead_to_healthcareseeking:
-                care_seeking_dates = (
-                    # Create NumPy datetime with day unit to allow directly adding
-                    # array of generated integer delays in [0, max_delay]
-                    np.array(self.sim.date, dtype='datetime64[D]')
-                    + module.rng.randint(0, max_delay + 1, size=len(will_seek_non_emergency_care))
-                    # (The +1 is because `randint` takes the upper bound to be excluded.)
-                )
-            else:
-                care_seeking_dates = np.full(len(will_seek_non_emergency_care), self.sim.date)
-
-            # Determine the level at which care is sought
-            fac_levels = ('0', '1a', '1b', '2')
-            level_assigned = self.module.rng.choice(
-                fac_levels,
-                p=self.module.parameters['prob_non_emergency_care_seeking_by_level'],
-                size=len(will_seek_non_emergency_care))
-
-            for level in fac_levels:
-                mask_to_this_level = np.where(level_assigned == level)
-                health_system.schedule_batch_of_individual_hsi_events(
-                    hsi_event_class=routine_hsi_event_class,
-                    facility_level=level,
-                    person_ids=sorted(will_seek_non_emergency_care[mask_to_this_level]),
-                    priority=0,
-                    topen=map(Date, care_seeking_dates[mask_to_this_level]),
-                    tclose=None,
-                    module=module
-                )
+    def do_at_generic_first_appt_emergency(self, uids, hsi):
+        """ Emergency care for a spurious emergency symptom """
+        spurious = uids[self.sim.symptommanager.has(uids, 'spurious_emergency_symptom')]
+        self.sim.healthsystem.schedule(self.spurious, spurious, topen=self.day)

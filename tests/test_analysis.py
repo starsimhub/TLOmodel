@@ -5,8 +5,9 @@ from typing import List
 import numpy as np
 import pandas as pd
 import pytest
+import starsim as ss
 
-from tlo import Date, DateOffset, Module, Property, Simulation, Types, logging
+from tlo import Date, Module, Simulation, logging
 from tlo.analysis.utils import (
     colors_in_matplotlib,
     compute_summary_statistics,
@@ -27,7 +28,7 @@ from tlo.analysis.utils import (
     summarize,
     unflatten_flattened_multi_index_in_logging,
 )
-from tlo.events import PopulationScopeEventMixin, RegularEvent
+from tlo.core import cause_mappers
 from tlo.methods import demography
 from tlo.methods.fullmodel import fullmodel
 from tlo.methods.scenario_switcher import ImprovedHealthSystemAndCareSeekingScenarioSwitcher
@@ -55,28 +56,19 @@ def test_parse_log_levels(tmpdir):
     end_date = Date(2011, 1, 1)
     pop_size = 100
 
-    class DummyEvent(RegularEvent, PopulationScopeEventMixin):
-        def apply(self, population):
+    class Dummy(Module):
+        def __init__(self, name='dummy'):
+            super().__init__(name=name)
+            self.define_states(ss.IntArr('dummy', label='dummy'))
+
+        def init_post(self):
+            super().init_post()
+            self.regular(self.log, months=1)
+
+        def log(self):
             logger.info(key="info_level1", data={"number": np.random.randint(0, 100)})
             logger.info(key="info_level2", data={"number": np.random.randint(0, 100)})
             logger.debug(key="debug_level", data={"number": np.random.randint(0, 100)})
-
-    class Dummy(Module):
-        PROPERTIES = {"dummy": Property(Types.INT, description="dummy")}
-
-        def read_parameters(self, resourcefilepath=None):
-            pass
-
-        def initialise_population(self, population):
-            pass
-
-        def on_birth(self, mother, child):
-            pass
-
-        def initialise_simulation(self, sim: Simulation):
-            sim.schedule_event(
-                DummyEvent(self, frequency=DateOffset(months=1)), start_date
-            )
 
     # test parsing when log level is INFO
     sim = Simulation(
@@ -134,13 +126,8 @@ def test_flattening_and_unflattening_multiindex(tmpdir):
         logger.setLevel(logging.INFO)
 
         class DummyModule(Module):
-            def read_parameters(self, resourcefilepath=None):
-                pass
-
-            def initialise_population(self, population):
-                pass
-
-            def initialise_simulation(self, sim):
+            def init_post(self):
+                super().init_post()
                 logger.info(
                     key="key",
                     data=flatten_multi_index_series_into_dict_for_logging(
@@ -159,7 +146,7 @@ def test_flattening_and_unflattening_multiindex(tmpdir):
             DummyModule()
         )
         sim.make_initial_population(n=100)
-        sim.simulate(end_date=sim_start_date)
+        sim.simulate(end_date=sim_start_date + pd.DateOffset(days=1))
 
         return parse_log_file(sim.log_filepath)["tlo.methods.demography"]["key"]
 
@@ -313,10 +300,8 @@ def test_colormap_cause_of_death_label(seed):
             *fullmodel(use_simplified_births=False)
         )
         sim.make_initial_population(n=1_000)
-        sim.simulate(end_date=start_date)
-        mapper, _ = (
-            sim.modules["Demography"]
-        ).create_mappers_from_causes_of_death_to_label()
+        sim.initialise(end_date=start_date + pd.DateOffset(days=1))
+        mapper, _ = cause_mappers(sim.modules["Demography"].causes_of_death)
         return sorted(set(mapper.values()))
 
     all_labels = get_all_cause_of_death_labels(seed)
@@ -379,7 +364,13 @@ def test_get_parameter_functions(seed):
                 # Check that the original value and the updated value are of the same type.
                 original = sim.modules[module].parameters[name]
 
-                assert type(original) is type(updated_value), (
+                # (Parameters have no declared types now: a number read from a resource file is an int or a float as
+                # written there, a True/False may be written 1/0, and a table of named values may be a dict rather
+                # than a Series)
+                def kind(v):
+                    return float if isinstance(v, (bool, int, float, np.number, np.bool_)) else dict if isinstance(v, pd.Series) else type(v)
+
+                assert kind(original) is kind(updated_value), (
                     f"Updated value type does not match original type: "
                     f"{module}:{name} >> {updated_value=}, "
                     f"{type(original)=}, {type(updated_value)=}"
@@ -488,26 +479,10 @@ def test_improved_healthsystem_and_care_seeking_scenario_switcher(seed):
     # Set up a simulation in which the parameters are checked regularly to see if they are correct, given the
     # phase of the simulation.
 
-    class CheckParametersEvent(RegularEvent, PopulationScopeEventMixin):
-        def __init__(self, module):
-            super().__init__(module, frequency=DateOffset(months=1))  # repeats every month
-
-        def apply(self, population):
-            self.module.check_parameters()  # Checks parameters are as expected
-
     class DummyModule(Module):
-        def read_parameters(self, resourcefilepath=None):
-            pass
-
-        def initialise_population(self, population):
-            pass
-
-        def initialise_simulation(self, sim):
-            # Schedule `CheckParametersEvent` to run immediately (and it will then repeat monthly).
-            sim.schedule_event(CheckParametersEvent(self), sim.date)
-
-        def on_birth(self, *args, **kwargs):
-            pass
+        def init_post(self):
+            super().init_post()
+            self.regular(self.check_parameters, months=1)  # Checks parameters are as expected, now and every month
 
         def check_parameters(self) -> None:
             """Check that the parameter values in the simulation currently match expectations for this phase of the
@@ -540,7 +515,7 @@ def test_improved_healthsystem_and_care_seeking_scenario_switcher(seed):
                     print('Parameters all look good.')
 
             # Check for health care seeking being forced to occur for all symptoms
-            hcs = sim.modules["HealthSeekingBehaviour"].force_any_symptom_to_lead_to_healthcareseeking
+            hcs = sim.modules["HealthSeekingBehaviour"].force
             assert isinstance(hcs, bool) and (hcs is max_healthcare_seeking[phase_of_simulation])
 
     sim = Simulation(start_date=Date(2010, 1, 1), seed=seed, resourcefilepath=resourcefilepath)
@@ -554,11 +529,6 @@ def test_improved_healthsystem_and_care_seeking_scenario_switcher(seed):
         )
     )
 
-    # Check that the `ImprovedHealthSystemAndCareSeekingScenarioSwitcher` is the first registered module.
-    assert (
-            "ImprovedHealthSystemAndCareSeekingScenarioSwitcher"
-            == list(sim.modules.keys())[0]
-    )
     module = sim.modules["ImprovedHealthSystemAndCareSeekingScenarioSwitcher"]
 
     # Set the changes for the ScenarioSwitcher by manipulating its parameters (mimicking what `Scenario` class does).
@@ -728,13 +698,10 @@ def test_control_loggers_from_same_module_independently(seed, tmpdir):
         """Register demography in the simulations, runs it and causes one death; return the resulting log."""
         sim.register(demography.Demography())
         sim.make_initial_population(n=100)
-        sim.simulate(end_date=sim.start_date)
-        # Cause one death to occur
-        sim.modules['Demography'].do_death(
-            individual_id=0,
-            originating_module=sim.modules['Demography'],
-            cause='Other'
-        )
+        sim.initialise(end_date=sim.start_date + pd.DateOffset(days=1))
+        # Cause one death to occur (on the first day)
+        sim.modules['Demography'].do_death([0], cause='Other')
+        sim.run_simulation_to(to_date=sim.end_date)
         return parse_log_file(sim.log_filepath)
 
     def check_log(log):

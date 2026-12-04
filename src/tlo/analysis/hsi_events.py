@@ -6,170 +6,35 @@ import importlib
 import inspect
 import io
 import json
-import os.path
 import pkgutil
 import warnings
 from pathlib import Path
-from typing import Any, Iterable, List, Mapping, Optional, Set, Union
+from typing import Iterable, List, Set
 
 import pandas as pd
 
 import tlo.methods
-from tlo import Date, Module, Simulation
-from tlo.analysis.utils import get_root_path
-from tlo.dependencies import (
-    get_dependencies_and_initialise,
-    get_init_dependencies,
-    get_module_class_map,
-    is_valid_tlo_module_subclass,
-)
-from tlo.methods import alri, contraception, diarrhoea, healthseekingbehaviour, hiv, stunting, tb
-from tlo.methods.healthsystem import HSI_Event, HSIEventDetails
+from tlo import Module
+from tlo.methods.healthsystem import HSI, HSIEventDetails
 
 
-def is_valid_hsi_event_subclass(obj: Any) -> bool:
-    """Whether an object is a *strict* subclass of HSI_Event"""
-    return inspect.isclass(obj) and issubclass(obj, HSI_Event) and obj is not HSI_Event
-
-
-def get_hsi_event_classes_per_module(
-    excluded_modules: Set[str],
-    zero_module_class_map: Mapping[str, Module],
-    multiple_module_class_map: Mapping[str, Module],
-) -> Mapping[Module, List[HSI_Event]]:
-    """Get details of HSI event classes for each (non-excluded) module in tlo.methods"""
-    methods_package_path = os.path.dirname(inspect.getfile(tlo.methods))
-    hsi_event_classes_per_module = {}
-    for _, module_name, _ in pkgutil.iter_modules([methods_package_path]):
-        if module_name in excluded_modules:
-            # Module does not need processing therefore skip
+def get_details_of_defined_hsi_events(excluded_modules=('mockitis', 'chronicsyndrome', 'skeleton')) -> Set[HSIEventDetails]:
+    """Get details of all HSI events defined in `tlo.methods` (but the example modules), one for each of the appointment footprints each can have."""
+    details = set()
+    for _, name, _ in pkgutil.iter_modules(tlo.methods.__path__):
+        if name in excluded_modules:
             continue
-        module = importlib.import_module(f'tlo.methods.{module_name}')
-        tlo_module_classes = [
-            obj for _, obj in inspect.getmembers(module)
-            if is_valid_tlo_module_subclass(obj, {})
-        ]
-        hsi_event_classes = [
-            obj for _, obj in inspect.getmembers(module)
-            if is_valid_hsi_event_subclass(obj) and inspect.getmodule(obj) is module
-        ]
-        if len(hsi_event_classes) == 0:
-            # No HSI events defined so skip
-            continue
-        if len(tlo_module_classes) == 1:
-            tlo_module_class = tlo_module_classes[0]
-        elif len(tlo_module_classes) == 0 and module_name in zero_module_class_map:
-            tlo_module_class = zero_module_class_map[module_name]
-        elif len(tlo_module_classes) > 1 and module_name in multiple_module_class_map:
-            tlo_module_class = multiple_module_class_map[module_name]
-        else:
-            raise RuntimeError(
-                f'Module {module_name} defines HSI events but contains '
-                f'{len(tlo_module_classes)} TLO Module classes and no specific '
-                'exceptions have been defined in `zero_module_class_map` or '
-                '`multiple_module_class_map`.'
-            )
-        hsi_event_classes_per_module[tlo_module_class] = hsi_event_classes
-    return hsi_event_classes_per_module
-
-
-def get_details_of_defined_hsi_events(
-    excluded_modules: Optional[Set[str]] = None,
-    zero_module_class_map: Optional[Mapping[str, Module]] = None,
-    multiple_module_class_map: Optional[Mapping[str, Module]] = None,
-    init_population: int = 10,
-    resource_file_path: Optional[Union[str, Path]] = None,
-) -> Set[HSIEventDetails]:
-    """Get details of all HSI events defined in `tlo.methods`.
-
-    :param excluded_modules: Set of tlo.methods module names to not search for HSI
-        events in. If ``None``, set to the dummy modules 'mockitis', 'chronicsyndrome'
-        and 'skeleton'.
-    :param zero_module_class_map: Map from ``tlo.methods`` module name to ``Module ``
-        subclass to use for HSI events in module for modules with no ``Module``
-        subclasses defined in module. If ``None``, a map specifying only that all
-        HSI events in the ``hsi_generic_first_appts`` module are assumed to originate
-        from the `HealthSeekingBehaviour` module.
-    :param multiple_module_class_map: Map from tlo.methods module name to ``Module``
-        subclass to use for HSI events in module for modules with multiple ``Module``
-        subclasses defined. If ``None``, set to a map specifying the 'main' fully-
-        functional ``Module`` subclass in each module in `tlo.methods` with additional
-        dummy ``Module`` subclasses defined.
-    :param init_population: Initial population to use in simulation instance used to
-        get HSI event details. Smaller values will decrease computation time but some
-        modules may raise errors if the initial population is too small.
-    :param resource_file_path: Path to the directory containing resource files. If
-        ``None``, the `resources` directory in the root directory of the Git repository
-        will be used.
-    """
-    if excluded_modules is None:
-        excluded_modules = {'mockitis', 'chronicsyndrome', 'skeleton'}
-    if zero_module_class_map is None:
-        zero_module_class_map = {
-            # Assume generic first appointments generated by HealthSeekingBehaviour
-            # In reality HSI_GenericEmergencyFirstApptAtFacilityLevel1 may also be
-            # generate by Labour or PregnancySupervisor currently
-            'hsi_generic_first_appts': healthseekingbehaviour.HealthSeekingBehaviour
-        }
-    if multiple_module_class_map is None:
-        multiple_module_class_map = {
-            'hiv': hiv.Hiv,
-            'tb': tb.Tb,
-            'alri': alri.Alri,
-            'diarrhoea': diarrhoea.Diarrhoea,
-            'contraception': contraception.Contraception,
-            'stunting': stunting.Stunting
-        }
-    if resource_file_path is None:
-        resource_file_path = get_root_path() / 'resources'
-    hsi_event_classes_per_module = get_hsi_event_classes_per_module(
-        excluded_modules, zero_module_class_map, multiple_module_class_map
-    )
-    # Setting show_progress_bar=True hacky way to disable all log output to stdout
-    sim = Simulation(start_date=Date(2010, 1, 1), seed=1,
-                     show_progress_bar=True, resourcefilepath=resource_file_path)
-    # Register modules and their dependencies
-    sim.register(
-        *get_dependencies_and_initialise(
-            *hsi_event_classes_per_module.keys(),
-            module_class_map=get_module_class_map(set()),
-            # Only select initialisation dependencies as we will not actually run
-            # simulation
-            get_dependencies=get_init_dependencies),
-        # As we only select initialisation dependencies, disable check that additional
-        # dependencies are present
-        check_all_dependencies=False
-    )
-    # Initialise a small population for events that access population dataframe
-    sim.make_initial_population(n=init_population)
-    details_of_defined_hsi_events = set()
-    for tlo_module_class, hsi_event_classes in hsi_event_classes_per_module.items():
-        module = sim.modules[tlo_module_class.__name__]
-        for hsi_event_class in hsi_event_classes:
-            signature = inspect.signature(hsi_event_class)
-            dummy_kwargs = {
-                param_name:
-                # Use default value if specified
-                param.default if param.default is not param.empty
-                # If target person_id set to 0 as should always be present in population
-                else 0 if param_name == 'person_id'
-                # Otherwise use None value to indicate only known at runtime
-                # We could replace this with a unittest.Mock instance if the constructor
-                # raises an exception on trying to use a None value for the argument
-                else None
-                for param_name, param in signature.parameters.items()
-                if param_name != 'module'
-            }
-            arguments = signature.bind(module=module, **dummy_kwargs)
-            try:
-                hsi_event = hsi_event_class(*arguments.args, **arguments.kwargs)
-            except NotImplementedError:
-                # If method called in HSI event constructor is not implemented assume
-                # this is an abstract base class and so does not need documenting
-                pass
-            else:
-                details_of_defined_hsi_events.add(hsi_event.as_namedtuple())
-    return details_of_defined_hsi_events
+        module = importlib.import_module(f'tlo.methods.{name}')
+        classes = [obj for _, obj in inspect.getmembers(module, inspect.isclass) if obj.__module__ == module.__name__]
+        owners = [c.__name__ for c in classes if issubclass(c, Module) and not c.__name__.startswith(('Dummy', 'AgeUpdate'))]
+        for c in classes:
+            if issubclass(c, HSI) and c.TREATMENT_ID and owners and c.TREATMENT_ID != 'Inpatient_Care': # Those without a treatment ID or a module are base classes; in-patient care isn't an HSI in TLO
+                for footprint in c.FOOTPRINTS:
+                    details.add(HSIEventDetails(
+                        event_name=c.__name__, module_name=owners[0], treatment_id=c.TREATMENT_ID, facility_level=c.FACILITY_LEVEL,
+                        appt_footprint=tuple(sorted(footprint.items())), beddays_footprint=tuple(sorted(c.BEDDAYS_FOOTPRINT.items())),
+                        equipment=tuple(sorted(c.EQUIPMENT))))
+    return details
 
 
 def sort_hsi_event_details(

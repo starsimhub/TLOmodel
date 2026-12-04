@@ -463,7 +463,6 @@ class SampleRunner:
             sim.save_to_pickle(pickle_path=suspended_simulation_path)
         else:
             sim.run_simulation_to(to_date=self.scenario.end_date)
-            sim.finalise()
 
     def run(self):
         """Run all samples for the scenario. Used by `tlo scenario-run` to run the scenario locally"""
@@ -488,7 +487,7 @@ class SampleRunner:
             if module_name in sim.modules:
                 module = sim.modules[module_name]
                 for param_name, param_val in overrides.items():
-                    assert param_name in module.PARAMETERS, f"{module} does not have parameter '{param_name}'"
+                    assert param_name in module.parameters, f"{module} does not have parameter '{param_name}'"
                     # assert np.isscalar(param_val),
                     #  f"Parameter value '{param_val}' is not scalar type (float, int, str)"
 

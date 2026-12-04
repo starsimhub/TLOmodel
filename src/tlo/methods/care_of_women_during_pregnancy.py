@@ -1,2767 +1,774 @@
-from pathlib import Path
-from typing import Optional
-
+"""
+CareOfWomenDuringPregnancy: the health system's care in pregnancy (as TLO's
+`tlo.methods.care_of_women_during_pregnancy`): up to eight routine antenatal care (ANC) contacts with their
+screening and interventions, the antenatal ward for complications (and admission for delivery), follow-up for
+anaemia and gestational diabetes, induction of labour after term, and treatment after abortion and for ectopic
+pregnancy.
+"""
 import numpy as np
 import pandas as pd
+import starsim as ss
+from tlo import logging
 
-from tlo import DateOffset, Module, Parameter, Property, Types, logging
-from tlo.events import IndividualScopeEventMixin, PopulationScopeEventMixin, RegularEvent
-from tlo.methods import Metadata, pregnancy_helper_functions
+from tlo.core import read_pars, resources
 from tlo.methods.dxmanager import DxTest
-from tlo.methods.epi import HSI_TdVaccine
-from tlo.methods.hsi_event import HSI_Event
-from tlo.methods.labour import LabourOnsetEvent
-from tlo.methods.malaria import HSI_MalariaIPTp
-from tlo.methods.tb import HSI_Tb_ScreeningAndRefer
-from tlo.util import read_csv_files
+from tlo.methods.epi import HSI_TdVaccine as EpiTd
+from tlo.methods.pregnancy_helper_functions import MaternalHSI, MaternalModule, check_int_deliverable, equipment, pick
 
-logger = logging.getLogger(__name__)
+__all__ = ['CareOfWomenDuringPregnancy']
+
+logger = logging.getLogger('tlo.methods.care_of_women_during_pregnancy')
 logger.setLevel(logging.INFO)
 
+ADMISSION = ['none', 'induction_now', 'induction_future', 'caesarean_now', 'caesarean_future', 'avd_now']
+ITEMS = dict( # Item names and quantities, by intervention (TLO's get_and_store_pregnancy_item_codes())
+    blood_test_equipment={'Blood collecting tube, 5 ml': 1, 'Cannula iv  (winged with injection pot) 18_each_CMST': 1, 'Disposables gloves, powder free, 100 pieces per box': 1},
+    iv_drug_equipment={'Giving set iv administration + needle 15 drops/ml_each_CMST': 1, 'Cannula iv  (winged with injection pot) 18_each_CMST': 1,
+                       'Disposables gloves, powder free, 100 pieces per box': 1},
+    ectopic_pregnancy_core={'Halothane (fluothane)_250ml_CMST': 100},
+    ectopic_pregnancy_optional={'Scalpel blade size 22 (individually wrapped)_100_CMST': 1, 'Sodium chloride, injectable solution, 0,9 %, 500 ml': 2000,
+                                'Paracetamol, tablet, 500 mg': 8000, 'Pethidine, 50 mg/ml, 2 ml ampoule': 6, 'Suture pack': 1, 'Gauze, absorbent 90cm x 40m_each_CMST': 30,
+                                'Cannula iv  (winged with injection pot) 18_each_CMST': 1, 'Giving set iv administration + needle 15 drops/ml_each_CMST': 1,
+                                'Disposables gloves, powder free, 100 pieces per box': 1},
+    post_abortion_care_core={'Misoprostol, tablet, 200 mcg': 600},
+    post_abortion_care_optional={'Complete blood count': 1, 'Blood collecting tube, 5 ml': 1, 'Paracetamol, tablet, 500 mg': 8000, 'Gauze, absorbent 90cm x 40m_each_CMST': 30,
+                                 'Cannula iv  (winged with injection pot) 18_each_CMST': 1, 'Giving set iv administration + needle 15 drops/ml_each_CMST': 1,
+                                 'Disposables gloves, powder free, 100 pieces per box': 1},
+    post_abortion_care_sepsis_core={'Benzathine benzylpenicillin, powder for injection, 2.4 million IU': 8, 'Gentamycin, injection, 40 mg/ml in 2 ml vial': 6},
+    post_abortion_care_sepsis_optional={'Sodium chloride, injectable solution, 0,9 %, 500 ml': 2000, 'Cannula iv  (winged with injection pot) 18_each_CMST': 1,
+                                        'Giving set iv administration + needle 15 drops/ml_each_CMST': 1, 'Disposables gloves, powder free, 100 pieces per box': 1,
+                                        'Oxygen, 1000 liters, primarily with oxygen cylinders': 23_040},
+    post_abortion_care_shock={'Sodium chloride, injectable solution, 0,9 %, 500 ml': 2000, 'Oxygen, 1000 liters, primarily with oxygen cylinders': 23_040},
+    post_abortion_care_shock_optional={'Cannula iv  (winged with injection pot) 18_each_CMST': 1, 'Giving set iv administration + needle 15 drops/ml_each_CMST': 1,
+                                       'Disposables gloves, powder free, 100 pieces per box': 1},
+    urine_dipstick={'Urine analysis': 1}, iron_folic_acid={'Ferrous Salt + Folic Acid, tablet, 200 + 0.25 mg': 1},
+    balanced_energy_protein={'Dietary supplements (country-specific)': 1}, itn={'Insecticide-treated net': 1}, calcium={'Calcium, tablet, 600 mg': 1},
+    hb_test={'Haemoglobin test (HB)': 1}, albendazole={'Albendazole 200mg_1000_CMST': 400}, hep_b_test={'Hepatitis B test kit-Dertemine_100 tests_CMST': 1},
+    syphilis_test={'Test, Rapid plasma reagin (RPR)': 1}, syphilis_treatment={'Benzathine benzylpenicillin, powder for injection, 2.4 million IU': 1},
+    gdm_test={'Blood glucose level test': 1}, full_blood_count={'Complete blood count': 1}, blood_transfusion={'Blood, one unit': 2},
+    oral_antihypertensives={'Methyldopa 250mg_1000_CMST': 1}, iv_antihypertensives={'Hydralazine, powder for injection, 20 mg ampoule': 1},
+    magnesium_sulfate={'Magnesium sulfate, injection, 500 mg/ml in 10-ml ampoule': 2},
+    eclampsia_management_optional={'Sodium chloride, injectable solution, 0,9 %, 500 ml': 2000, 'Cannula iv  (winged with injection pot) 18_each_CMST': 1,
+                                   'Giving set iv administration + needle 15 drops/ml_each_CMST': 1, 'Disposables gloves, powder free, 100 pieces per box': 1,
+                                   'Oxygen, 1000 liters, primarily with oxygen cylinders': 23_040, 'Complete blood count': 1, 'Blood collecting tube, 5 ml': 1,
+                                   'Foley catheter': 1, 'Bag, urine, collecting, 2000 ml': 1},
+    abx_for_prom={'Benzathine benzylpenicillin, powder for injection, 2.4 million IU': 8}, oral_diabetic_treatment={'Glibenclamide 5mg_1000_CMST': 1},
+    insulin_treatment={'Insulin soluble 100 IU/ml, 10ml_each_CMST': 1})
+DRIP = {'Drip stand', 'Infusion pump'}
+ULTRASOUND = {'Ultrasound, combined 2/4 pole interferential with vacuum and dual frequency 1-3MHZ', 'Ultrasound quality control'}
 
-class CareOfWomenDuringPregnancy(Module):
-    """This is the CareOfWomenDuringPregnancy module which contains health system interaction events relevant to
-     pregnancy and pregnancy loss including:
 
-     1.) HSI_CareOfWomenDuringPregnancy_AntenatalCareContact (1-8) representing all 8 routine antenatal care contacts
-        (ANC) recommended during pregnancy (with sequential scheduling of each event occurring within the HSI)
-
-     2.) HSI_CareOfWomenDuringPregnancy_FocusedANCVisit which replicates the pre 2016 structure of ANC (focused ANC)
-         used in some analysis scripts
-
-     3.) HSI_CareOfWomenDuringPregnancy_PostAbortionCaseManagement representing treatment for complications following
-         abortion (post abortion care of PAC) for women seeking care from the community
-
-     4.) HSI_CareOfWomenDuringPregnancy_TreatmentForEctopicPregnancy representing treatment for ectopic pregnancy for
-         women seeking care from the community
-
-     5.) HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare which represents antenatal inpatient care for women
-         who require admission following complications of pregnancy, detected via ANC or following care seeking from the
-         community including treatment and/or referral for (hypertension, diabetes, antepartum haemorrhage, anaemia,
-         premature of membranes, chorioamnionitis)
-
-    Additionally, the module stores a number of HSIs which represent follow up for women who are scheduled for
-    additional testing following an admission and initiation of treatment (i.e. anaemia or gestational diabetes).
-    Individual interventions are stored as functions within the module to prevent repetition.
-    """
-
-    def __init__(self, name=None):
-        super().__init__(name)
-
-        # First we define dictionaries which will store the current parameters of interest (to allow parameters to
-        # change between 2010 and 2020)
-        self.current_parameters = dict()
-
-        # and then define a dictionary which will hold the required consumables for each intervention
-        self.item_codes_preg_consumables = dict()
-
-        # Finally set up a counter for ANC visits.
-        self.anc_counter = dict()
-
+class CareOfWomenDuringPregnancy(MaternalModule):
+    """ Antenatal care, and the other care of women in pregnancy and after pregnancy loss """
     INIT_DEPENDENCIES = {'Demography', 'HealthSystem', 'PregnancySupervisor'}
-
     ADDITIONAL_DEPENDENCIES = {'Contraception', 'Labour', 'Lifestyle'}
 
-    METADATA = {
-        Metadata.USES_HEALTHSYSTEM,
-    }
-
-    PARAMETERS = {
-
-        # n.b. Parameters are stored as LIST variables due to containing values to match both 2010 and 2015 data.
-
-        # CARE SEEKING...
-        'max_anc_visits': Parameter(
-            Types.INT, 'Maximum number of ANC visits'),
-        'prob_seek_anc2': Parameter(
-            Types.LIST, 'Probability a woman who is not predicted to attended four or more ANC visits will attend '
-                        'ANC2'),
-        'prob_seek_anc3': Parameter(
-            Types.LIST, 'Probability a woman who is not predicted to attended four or more ANC visits will attend '
-                        'ANC3'),
-        'prob_seek_anc5': Parameter(
-            Types.LIST, 'Probability a woman who is predicted to attend four or more ANC visits will attend ANC5'),
-        'prob_seek_anc6': Parameter(
-            Types.LIST, 'Probability a woman who is predicted to attend four or more ANC visits will attend ANC6'),
-        'prob_seek_anc7': Parameter(
-            Types.LIST, 'Probability a woman who is predicted to attend four or more ANC visits will attend ANC7'),
-        'prob_seek_anc8': Parameter(
-            Types.LIST, 'Probability a woman who is predicted to attend four or more ANC visits will attend ANC8'),
-        'anc_consistency_threshold': Parameter(
-            Types.INT, 'Minimum ANC appts required to attend for remaining ANC appts to be automatically scheduled'
-        ),
-
-        # TREATMENT EFFECTS...
-        'effect_of_ifa_for_resolving_anaemia': Parameter(
-            Types.LIST, 'treatment effectiveness of starting iron and folic acid on resolving anaemia'),
-        'treatment_effect_blood_transfusion_anaemia': Parameter(
-            Types.LIST, 'treatment effectiveness of blood transfusion for anaemia in pregnancy'),
-
-        # INTERVENTION PROBABILITIES...
-        'prob_intervention_delivered_urine_ds': Parameter(
-            Types.LIST, 'probability a woman will receive the intervention "urine dipstick" given that the HSI has ran '
-                        'and the consumables are available (proxy for clinical quality)'),
-        'prob_intervention_delivered_bp': Parameter(
-            Types.LIST, 'probability a woman will receive the intervention "blood pressure measurement" given that the '
-                        'HSI has ran and the consumables are available (proxy for clinical quality)'),
-        'prob_adherent_ifa': Parameter(
-            Types.LIST, 'probability a woman who is given iron and folic acid will adhere to the treatment for their'
-                        ' pregnancy'),
-        'prob_intervention_delivered_syph_test': Parameter(
-            Types.LIST, 'probability a woman will receive the intervention "Syphilis test" given that the HSI has ran '
-                        'and the consumables are available (proxy for clinical quality)'),
-        'prob_intervention_delivered_gdm_test': Parameter(
-            Types.LIST, 'probability a woman will receive the intervention "GDM screening" given that the HSI has ran '
-                        'and the consumables are available (proxy for clinical quality)'),
-        'prob_delivery_modes_ec': Parameter(
-            Types.LIST, 'probabilities that a woman admitted with eclampsia will deliver normally, via caesarean or '
-                        'via assisted vaginal delivery'),
-        'prob_delivery_modes_spe': Parameter(
-            Types.LIST, 'probabilities that a woman admitted with severe pre-eclampsia will deliver normally, via '
-                        'caesarean or via assisted vaginal delivery'),
-
-        # ASSESSMENT SENSITIVITIES/SPECIFICITIES...
-        'sensitivity_bp_monitoring': Parameter(
-            Types.LIST, 'sensitivity of blood pressure monitoring to detect hypertension'),
-        'specificity_bp_monitoring': Parameter(
-            Types.LIST, 'specificity of blood pressure monitoring to detect hypertension'),
-        'sensitivity_urine_protein_1_plus': Parameter(
-            Types.LIST, 'sensitivity of a urine dipstick test to detect proteinuria at 1+'),
-        'specificity_urine_protein_1_plus': Parameter(
-            Types.LIST, 'specificity of a urine dipstick test to detect proteinuria at 1+'),
-        'sensitivity_poc_hb_test': Parameter(
-            Types.LIST, 'sensitivity of a point of care Hb test to detect anaemia'),
-        'specificity_poc_hb_test': Parameter(
-            Types.LIST, 'specificity of a point of care Hb test to detect anaemia'),
-        'sensitivity_fbc_hb_test': Parameter(
-            Types.LIST, 'sensitivity of a Full Blood Count test to detect anaemia'),
-        'specificity_fbc_hb_test': Parameter(
-            Types.LIST, 'specificity of a Full Blood Count test to detect anaemia'),
-        'sensitivity_blood_test_glucose': Parameter(
-            Types.LIST, 'sensitivity of a blood test to detect raised blood glucose'),
-        'specificity_blood_test_glucose': Parameter(
-            Types.LIST, 'specificity of a blood test to detect raised blood glucose'),
-        'sensitivity_blood_test_syphilis': Parameter(
-            Types.LIST, 'sensitivity of a blood test to detect syphilis'),
-        'specificity_blood_test_syphilis': Parameter(
-            Types.LIST, 'specificity of a blood test to detect syphilis'),
-
-        # ANC GESTATIONAL AGE ...
-        'anc_gestational_age_weeks_anc2': Parameter(
-            Types.INT, 'recommended gestational age in weeks for ANC2'),
-        'anc_gestational_age_weeks_anc3': Parameter(
-            Types.INT, 'recommended gestational age in weeks for ANC3'),
-        'anc_gestational_age_weeks_anc4': Parameter(
-            Types.INT, 'recommended gestational age in weeks for ANC4'),
-        'anc_gestational_age_weeks_anc5': Parameter(
-            Types.INT, 'recommended gestational age in weeks for ANC5'),
-        'anc_gestational_age_weeks_anc6': Parameter(
-            Types.INT, 'recommended gestational age in weeks for ANC6'),
-        'anc_gestational_age_weeks_anc7': Parameter(
-            Types.INT, 'recommended gestational age in weeks for ANC7'),
-        'anc_gestational_age_weeks_anc8': Parameter(
-            Types.INT, 'recommended gestational age in weeks for ANC8'),
-        'anc_gestational_age_weeks_late_anc': Parameter(
-            Types.INT, 'gestational age in weeks for late ANC visits'),
-        'gestational_age_weeks_upper_bound': Parameter(
-            Types.INT, 'gestational age beyond normal length of pregnancy'),
-
-        # FOCUSED ANC GESTATIONAL AGE ...
-        'focused_anc_gestational_age_weeks_visit2': Parameter(
-            Types.INT, 'recommended gestational age in weeks for focused ANC visit 2'),
-        'focused_anc_gestational_age_weeks_visit3': Parameter(
-            Types.INT, 'recommended gestational age in weeks for focused ANC visit 3'),
-        'focused_anc_gestational_age_weeks_visit4': Parameter(
-            Types.INT, 'recommended gestational age in weeks for focused ANC visit 4'),
-
-        # DELIVERY GESTATIONAL AGE ...
-        'delivery_weeks_placental_abruption': Parameter(
-            Types.INT, 'gestational age in weeks for delivery in placental abruption'),
-        'delivery_weeks_placenta_praevia_severe': Parameter(
-            Types.INT, 'gestational age in weeks for delivery in severe placenta praevia'),
-        'delivery_weeks_placenta_praevia_mild': Parameter(
-            Types.INT, 'gestational age in weeks for delivery in mild placenta praevia'),
-        'delivery_weeks_prom_no_infection': Parameter(
-            Types.INT, 'gestational age in weeks for delivery in PROM without infection'),
-        'delivery_weeks_chorioamnionitis': Parameter(
-            Types.INT, 'gestational age in weeks for delivery in chorioamnionitis'),
-        'delivery_ga_weeks_cs': Parameter(
-            Types.INT, 'gestational age in weeks at which CS will most likely be scheduled for in '
-                       'those for which it is indicated'),
-
-        # FOLLOW-UP TIMING AND CLINICAL...
-        'follow_up_days_anaemia': Parameter(
-            Types.INT, 'days until follow-up for anaemia treatment'),
-        'days_to_glycaemic_control_event': Parameter(
-            Types.INT, 'days to glycaemic control event'),
-        'follow_up_days_gestational_diabetes': Parameter(
-            Types.INT, 'days until follow-up for gestational diabetes'),
-        'days_to_rupture_ectopic_untreated': Parameter(
-            Types.INT, 'days until rupture event if individual has untreated ectopic pregnancy'),
-        'bmi_min_gdm': Parameter(
-            Types.REAL, 'Min BMI to be diagnosed with gestational diabetes'
-        ),
-        'avg_mother_weight_kg': Parameter(
-            Types.REAL, 'Average weight of mother'
-        ),
-
-        # BEDDAYS ...
-        'beddays_default': Parameter(
-            Types.INT, 'default beddays for antenatal inpatient admission'),
-        'beddays_postabortion': Parameter(
-            Types.INT, ' beddays following abortion'),
-        'beddays_etopic_pregnancy': Parameter(
-            Types.INT, 'default following etopic pregnancy'),
-    }
-
-    PROPERTIES = {
-        'ac_total_anc_visits_current_pregnancy': Property(Types.INT, 'rolling total of antenatal visits this woman has '
-                                                                     'attended during her pregnancy'),
-        'ac_date_next_contact': Property(Types.DATE, 'Date on which this woman is scheduled to return for her next '
-                                                     'ANC contact'),
-        'ac_to_be_admitted': Property(Types.BOOL, 'Whether this woman requires admission following an ANC visit'),
-        'ac_receiving_iron_folic_acid': Property(Types.BOOL, 'whether this woman is receiving daily iron & folic acid '
-                                                             'supplementation'),
-        'ac_receiving_bep_supplements': Property(Types.BOOL, 'whether this woman is receiving daily balanced energy '
-                                                             'and protein supplementation'),
-        'ac_receiving_calcium_supplements': Property(Types.BOOL, 'whether this woman is receiving daily calcium '
-                                                                 'supplementation'),
-        'ac_gest_htn_on_treatment': Property(Types.BOOL, 'Whether this woman has been initiated on treatment for '
-                                                         'gestational hypertension'),
-        'ac_gest_diab_on_treatment': Property(Types.CATEGORICAL, 'Treatment this woman is receiving for gestational '
-                                                                 'diabetes', categories=['none', 'diet_exercise',
-                                                                                         'orals', 'insulin']),
-        'ac_ectopic_pregnancy_treated': Property(Types.BOOL, 'Whether this woman has received treatment for an ectopic '
-                                                             'pregnancy'),
-        'ac_received_post_abortion_care': Property(Types.BOOL, 'bitset list of interventions delivered to a woman '
-                                                               'undergoing post abortion care'),
-        'ac_received_abx_for_prom': Property(Types.BOOL, 'Whether this woman has received antibiotics as treatment for '
-                                                         'premature rupture of membranes'),
-        'ac_mag_sulph_treatment': Property(Types.BOOL, 'Whether this woman has received magnesium sulphate for '
-                                                       'treatment of severe pre-eclampsia/eclampsia'),
-        'ac_iv_anti_htn_treatment': Property(Types.BOOL, 'Whether this woman has received intravenous antihypertensive '
-                                                         'drugs for treatment of severe hypertension'),
-        'ac_admitted_for_immediate_delivery': Property(Types.CATEGORICAL, 'Admission type for women needing urgent '
-                                                                          'delivery in the antenatal period',
-                                                       categories=['none', 'induction_now', 'induction_future',
-                                                                   'caesarean_now', 'caesarean_future', 'avd_now']),
-    }
-
-    def read_parameters(self, resourcefilepath: Optional[Path] = None):
-        parameter_dataframe = read_csv_files(resourcefilepath / 'ResourceFile_AntenatalCare',
-                                            files='parameter_values')
-        self.load_parameters_from_dataframe(parameter_dataframe)
-
-    def initialise_population(self, population):
-        df = population.props
-
-        df.loc[df.is_alive, 'ac_total_anc_visits_current_pregnancy'] = 0
-        df.loc[df.is_alive, 'ac_date_next_contact'] = pd.NaT
-        df.loc[df.is_alive, 'ac_to_be_admitted'] = False
-        df.loc[df.is_alive, 'ac_receiving_iron_folic_acid'] = False
-        df.loc[df.is_alive, 'ac_receiving_bep_supplements'] = False
-        df.loc[df.is_alive, 'ac_receiving_calcium_supplements'] = False
-        df.loc[df.is_alive, 'ac_gest_htn_on_treatment'] = False
-        df.loc[df.is_alive, 'ac_gest_diab_on_treatment'] = 'none'
-        df.loc[df.is_alive, 'ac_ectopic_pregnancy_treated'] = False
-        df.loc[df.is_alive, 'ac_received_post_abortion_care'] = False
-        df.loc[df.is_alive, 'ac_received_abx_for_prom'] = False
-        df.loc[df.is_alive, 'ac_mag_sulph_treatment'] = False
-        df.loc[df.is_alive, 'ac_iv_anti_htn_treatment'] = False
-        df.loc[df.is_alive, 'ac_admitted_for_immediate_delivery'] = 'none'
-
-    def get_and_store_pregnancy_item_codes(self):
-        """
-        This function defines the required consumables for each intervention delivered during this module and stores
-        them in a module level dictionary called within HSIs
-        """
-        ic = self.sim.modules['HealthSystem'].get_item_code_from_item_name
-
-        # First we store the item codes for the consumables for which their quantity varies for individuals based on
-        # length of pregnancy
-        # ---------------------------------- BLOOD TEST EQUIPMENT ---------------------------------------------------
-        self.item_codes_preg_consumables['blood_test_equipment'] = \
-            {ic('Blood collecting tube, 5 ml'): 1,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1
-             }
-        # ---------------------------------- IV DRUG ADMIN EQUIPMENT  -------------------------------------------------
-        self.item_codes_preg_consumables['iv_drug_equipment'] = \
-            {ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1
-             }
-
-        # -------------------------------------------- ECTOPIC PREGNANCY ---------------------------------------------
-        self.item_codes_preg_consumables['ectopic_pregnancy_core'] = \
-            {ic('Halothane (fluothane)_250ml_CMST'): 100}
-
-        self.item_codes_preg_consumables['ectopic_pregnancy_optional'] = \
-            {ic('Scalpel blade size 22 (individually wrapped)_100_CMST'): 1,
-             ic('Sodium chloride, injectable solution, 0,9 %, 500 ml'): 2000,
-             ic('Paracetamol, tablet, 500 mg'): 8000,
-             ic('Pethidine, 50 mg/ml, 2 ml ampoule'): 6,
-             ic('Suture pack'): 1,
-             ic('Gauze, absorbent 90cm x 40m_each_CMST'): 30,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1,
-             }
-
-        # ------------------------------------------- POST ABORTION CARE - GENERAL  -----------------------------------
-        self.item_codes_preg_consumables['post_abortion_care_core'] = \
-            {ic('Misoprostol, tablet, 200 mcg'): 600}
-
-        self.item_codes_preg_consumables['post_abortion_care_optional'] = \
-            {ic('Complete blood count'): 1,
-             ic('Blood collecting tube, 5 ml'): 1,
-             ic('Paracetamol, tablet, 500 mg'): 8000,
-             ic('Gauze, absorbent 90cm x 40m_each_CMST'): 30,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1,
-             }
-
-        # ------------------------------------------- POST ABORTION CARE - SEPSIS -------------------------------------
-        self.item_codes_preg_consumables['post_abortion_care_sepsis_core'] = \
-            {ic('Benzathine benzylpenicillin, powder for injection, 2.4 million IU'): 8,
-             ic('Gentamycin, injection, 40 mg/ml in 2 ml vial'): 6,
-             }
-
-        self.item_codes_preg_consumables['post_abortion_care_sepsis_optional'] = \
-            {ic('Sodium chloride, injectable solution, 0,9 %, 500 ml'): 2000,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1,
-             ic('Oxygen, 1000 liters, primarily with oxygen cylinders'): 23_040,
-             }
-
-        # ------------------------------------------- POST ABORTION CARE - SHOCK ------------------------------------
-        self.item_codes_preg_consumables['post_abortion_care_shock'] = \
-            {ic('Sodium chloride, injectable solution, 0,9 %, 500 ml'): 2000,
-             ic('Oxygen, 1000 liters, primarily with oxygen cylinders'): 23_040,
-             }
-
-        self.item_codes_preg_consumables['post_abortion_care_shock_optional'] = \
-            {ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1,
-             }
-        # ---------------------------------- URINE DIPSTICK ----------------------------------------------------------
-        self.item_codes_preg_consumables['urine_dipstick'] = {ic('Urine analysis'): 1}
-
-        # ---------------------------------- IRON AND FOLIC ACID ------------------------------------------------------
-        # Dose changes at run time
-        self.item_codes_preg_consumables['iron_folic_acid'] = \
-            {ic('Ferrous Salt + Folic Acid, tablet, 200 + 0.25 mg'): 1}
-
-        # --------------------------------- BALANCED ENERGY AND PROTEIN ----------------------------------------------
-        # Dose changes at run time
-        self.item_codes_preg_consumables['balanced_energy_protein'] = \
-            {ic('Dietary supplements (country-specific)'): 1}
-
-        # --------------------------------- INSECTICIDE TREATED NETS ------------------------------------------------
-        self.item_codes_preg_consumables['itn'] = {ic('Insecticide-treated net'): 1}
-
-        # --------------------------------- CALCIUM SUPPLEMENTS -----------------------------------------------------
-        self.item_codes_preg_consumables['calcium'] = {ic('Calcium, tablet, 600 mg'): 1}
-
-        # -------------------------------- HAEMOGLOBIN TESTING -------------------------------------------------------
-        self.item_codes_preg_consumables['hb_test'] = {ic('Haemoglobin test (HB)'): 1}
-
-        # ------------------------------------------- ALBENDAZOLE -----------------------------------------------------
-        self.item_codes_preg_consumables['albendazole'] = {ic('Albendazole 200mg_1000_CMST'): 400}
-
-        # ------------------------------------------- HEP B TESTING ---------------------------------------------------
-        self.item_codes_preg_consumables['hep_b_test'] = {ic('Hepatitis B test kit-Dertemine_100 tests_CMST'): 1}
-
-        # ------------------------------------------- SYPHILIS TESTING ------------------------------------------------
-        self.item_codes_preg_consumables['syphilis_test'] = {ic('Test, Rapid plasma reagin (RPR)'): 1}
-
-        # ------------------------------------------- SYPHILIS TREATMENT ----------------------------------------------
-        self.item_codes_preg_consumables['syphilis_treatment'] =\
-            {ic('Benzathine benzylpenicillin, powder for injection, 2.4 million IU'): 1}
-
-        # ----------------------------------------------- GDM TEST ----------------------------------------------------
-        self.item_codes_preg_consumables['gdm_test'] = {ic('Blood glucose level test'): 1}
-
-        # ------------------------------------------ FULL BLOOD COUNT -------------------------------------------------
-        self.item_codes_preg_consumables['full_blood_count'] = {ic('Complete blood count'): 1}
-
-        # ---------------------------------------- BLOOD TRANSFUSION -------------------------------------------------
-        self.item_codes_preg_consumables['blood_transfusion'] = {ic('Blood, one unit'): 2}
-
-        # --------------------------------------- ORAL ANTIHYPERTENSIVES ---------------------------------------------
-        # Dose changes at run time
-        self.item_codes_preg_consumables['oral_antihypertensives'] = {ic('Methyldopa 250mg_1000_CMST'): 1}
-
-        # -------------------------------------  INTRAVENOUS ANTIHYPERTENSIVES ---------------------------------------
-        self.item_codes_preg_consumables['iv_antihypertensives'] = \
-            {ic('Hydralazine, powder for injection, 20 mg ampoule'): 1}
-
-        # ---------------------------------------- MAGNESIUM SULPHATE ------------------------------------------------
-        self.item_codes_preg_consumables['magnesium_sulfate'] = \
-            {ic('Magnesium sulfate, injection, 500 mg/ml in 10-ml ampoule'): 2}
-
-        # ---------------------------------------- MANAGEMENT OF ECLAMPSIA --------------------------------------------
-        self.item_codes_preg_consumables['eclampsia_management_optional'] = \
-            {ic('Sodium chloride, injectable solution, 0,9 %, 500 ml'): 2000,
-             ic('Cannula iv  (winged with injection pot) 18_each_CMST'): 1,
-             ic('Giving set iv administration + needle 15 drops/ml_each_CMST'): 1,
-             ic('Disposables gloves, powder free, 100 pieces per box'): 1,
-             ic('Oxygen, 1000 liters, primarily with oxygen cylinders'): 23_040,
-             ic('Complete blood count'): 1,
-             ic('Blood collecting tube, 5 ml'): 1,
-             ic('Foley catheter'): 1,
-             ic('Bag, urine, collecting, 2000 ml'): 1,
-             }
-
-        # -------------------------------------- ANTIBIOTICS FOR PROM ------------------------------------------------
-        self.item_codes_preg_consumables['abx_for_prom'] = \
-            {ic('Benzathine benzylpenicillin, powder for injection, 2.4 million IU'): 8}
-
-        # ----------------------------------- ORAL DIABETIC MANAGEMENT -----------------------------------------------
-        # Dose changes at run time
-        self.item_codes_preg_consumables['oral_diabetic_treatment'] = \
-            {ic('Glibenclamide 5mg_1000_CMST'): 1}
-
-        # ---------------------------------------- INSULIN ----------------------------------------------------------
-        # Dose changes at run time
-        self.item_codes_preg_consumables['insulin_treatment'] = \
-            {ic('Insulin soluble 100 IU/ml, 10ml_each_CMST'): 1}
-
-    def initialise_simulation(self, sim):
-
-        # We call the following function to store the required consumables for the simulation run within the appropriate
-        # dictionary
-        self.get_and_store_pregnancy_item_codes()
-
-        # set up anc counter
-        self.anc_counter = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0}
-
-        # Schedule logging event
-        sim.schedule_event(CareOfWomenDuringPregnancyLoggingEvent(self), sim.date + DateOffset(days=364))
-
-        # For the first period (2010-2015) we use the first value in each list as a parameter
-        pregnancy_helper_functions.update_current_parameter_dictionary(self, list_position=0)
-
-        # ==================================== REGISTERING DX_TESTS =================================================
-        params = self.current_parameters
-
-        # Next we register the relevant dx_tests used within this module...
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-
-            # This test represents measurement of blood pressure used in ANC screening to detect hypertension in
-            # pregnancy
-            blood_pressure_measurement=DxTest(
-                property='ps_htn_disorders',
-                target_categories=['gest_htn', 'mild_pre_eclamp', 'severe_gest_htn', 'severe_pre_eclamp', 'eclampsia'],
-                sensitivity=params['sensitivity_bp_monitoring'],
-                specificity=params['specificity_bp_monitoring']),
-
-            # This test represents a urine dipstick which is used to measuring the presence and amount of protein in a
-            # woman's urine, proteinuria being indicative of pre-eclampsia/eclampsia
-            urine_dipstick_protein=DxTest(
-                property='ps_htn_disorders',
-                target_categories=['mild_pre_eclamp', 'severe_pre_eclamp', 'eclampsia'],
-                sensitivity=params['sensitivity_urine_protein_1_plus'],
-                specificity=params['specificity_urine_protein_1_plus']),
-
-
-            # This test represents point of care haemoglobin testing used in ANC to detect anaemia (all-severity)
-            point_of_care_hb_test=DxTest(
-                property='ps_anaemia_in_pregnancy',
-                target_categories=['mild', 'moderate', 'severe'],
-                sensitivity=params['sensitivity_poc_hb_test'],
-                specificity=params['specificity_poc_hb_test']),
-
-            # This test represents laboratory based full blood count testing used in hospitals to determine severity of
-            # anaemia via Hb levels
-            full_blood_count_hb=DxTest(
-                property='ps_anaemia_in_pregnancy',
-                target_categories=['mild', 'moderate', 'severe'],
-                sensitivity=params['sensitivity_fbc_hb_test'],
-                specificity=params['specificity_fbc_hb_test']),
-
-            # This test represents point of care glucose testing used in ANC to detect hyperglycemia, associated with
-            # gestational diabetes
-            blood_test_glucose=DxTest(
-                property='ps_gest_diab',
-                target_categories=['uncontrolled'],
-                sensitivity=params['sensitivity_blood_test_glucose'],
-                specificity=params['specificity_blood_test_glucose']),
-
-            # This test represents point of care testing for syphilis
-            blood_test_syphilis=DxTest(
-                property='ps_syphilis',
-                sensitivity=params['sensitivity_blood_test_syphilis'],
-                specificity=params['specificity_blood_test_syphilis']))
-
-        if 'Hiv' not in self.sim.modules:
-            logger.debug(key='message', data='HIV module is not registered in this simulation run and therefore HIV '
-                                             'testing will not happen in antenatal care')
-
-    def care_of_women_in_pregnancy_property_reset(self, id_or_index):
-        """
-        This function is called following birth/pregnancy loss to reset the variables stored in this module. This
-        prevents women experiencing the effects of these properties in future pregnancies
-        :param id_or_index: individual id OR set of indexes to change the properties
-        :return:
-        """
-        df = self.sim.population.props
-
-        df.loc[id_or_index, 'ac_total_anc_visits_current_pregnancy'] = 0
-        df.loc[id_or_index, 'ac_to_be_admitted'] = False
-        df.loc[id_or_index, 'ac_date_next_contact'] = pd.NaT
-        df.loc[id_or_index, 'ac_receiving_iron_folic_acid'] = False
-        df.loc[id_or_index, 'ac_receiving_bep_supplements'] = False
-        df.loc[id_or_index, 'ac_receiving_calcium_supplements'] = False
-        df.loc[id_or_index, 'ac_gest_htn_on_treatment'] = False
-        df.loc[id_or_index, 'ac_gest_diab_on_treatment'] = 'none'
-        df.loc[id_or_index, 'ac_ectopic_pregnancy_treated'] = False
-        df.loc[id_or_index, 'ac_received_post_abortion_care'] = False
-        df.loc[id_or_index, 'ac_received_abx_for_prom'] = False
-        df.loc[id_or_index, 'ac_mag_sulph_treatment'] = False
-        df.loc[id_or_index, 'ac_iv_anti_htn_treatment'] = False
-        df.loc[id_or_index, 'ac_admitted_for_immediate_delivery'] = 'none'
-
-    def on_birth(self, mother_id, child_id):
-        df = self.sim.population.props
-
-        df.at[child_id, 'ac_total_anc_visits_current_pregnancy'] = 0
-        df.at[child_id, 'ac_to_be_admitted'] = False
-        df.at[child_id, 'ac_date_next_contact'] = pd.NaT
-        df.at[child_id, 'ac_receiving_iron_folic_acid'] = False
-        df.at[child_id, 'ac_receiving_bep_supplements'] = False
-        df.at[child_id, 'ac_receiving_calcium_supplements'] = False
-        df.at[child_id, 'ac_gest_htn_on_treatment'] = False
-        df.at[child_id, 'ac_gest_diab_on_treatment'] = 'none'
-        df.at[child_id, 'ac_ectopic_pregnancy_treated'] = False
-        df.at[child_id, 'ac_received_post_abortion_care'] = False
-        df.at[child_id, 'ac_received_abx_for_prom'] = False
-        df.at[child_id, 'ac_mag_sulph_treatment'] = False
-        df.at[child_id, 'ac_iv_anti_htn_treatment'] = False
-        df.at[child_id, 'ac_admitted_for_immediate_delivery'] = 'none'
-
-    def further_on_birth_care_of_women_in_pregnancy(self, mother_id):
-        """
-        This function is called by the on_birth function of NewbornOutcomes module following a live birth or the Labour
-         module following an intrapartum stillbirth . This function contains additional code related to the antenatal
-         care module that should be ran following all births/late stillbirths - this is to ensure each modules
-         (pregnancy,antenatal care, labour, newborn, postnatal) on_birth code is ran in the correct sequence
-        :param mother_id: mothers individual id
-        """
-        df = self.sim.population.props
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        param = self.parameters
-
-        if df.at[mother_id, 'is_alive']:
-
-            anc_count = df.at[mother_id, "ac_total_anc_visits_current_pregnancy"]
-
-            #  run a check at birth to make sure no women exceed max no. visits
-            if anc_count > param['max_anc_visits'] +1:
-                logger.info(key='error', data=f'Mother {mother_id} attended >8 ANC visits during her pregnancy')
-
-            if anc_count > param['max_anc_visits']:
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter['anc8+'] += 1
-            else:
-                self.sim.modules['PregnancySupervisor'].mnh_outcome_counter[f'anc{anc_count}'] += 1
-
-            # We log the gestational age at first ANC
-            if 'ga_anc_one' in mni[mother_id]:
-                ga_anc_one = float(mni[mother_id]['ga_anc_one'])
-            else:
-                ga_anc_one = 0.0
-
-            logger.info(key='ga_at_anc1', data={'person_id': mother_id, 'ga_anc_one': ga_anc_one},
-                        description='A dictionary containing the number of ANC visits each woman has on birth')
-
-    def on_hsi_alert(self, person_id, treatment_id):
-        logger.debug(key='message', data=f'This is CareOfWomenDuringPregnancy, being alerted about a health system '
-                                         f'interaction person {person_id} for: {treatment_id}')
-
-    #  ================================ ADDITIONAL ANTENATAL HELPER FUNCTIONS =========================================
-    def get_approx_days_of_pregnancy(self, person_id):
-        """
-        This function calculates the approximate number of days remaining in a woman's pregnancy - assuming all
-         pregnancies go to full term (40 weeks gestational age)
-        :param person_id: Mothers individual id
-        :return: Approximate number of days left in a term pregnancy
-        """
-        df = self.sim.population.props
-
-        approx_days = (40 - df.at[person_id, 'ps_gestational_age_in_weeks']) * 7
-
-        # Ensure only a positive number of days is returned
-        if approx_days <= 1:
-            approx_days = 7
-
-        return round(approx_days)
-
-    def determine_gestational_age_for_next_contact(self, person_id):
-        """
-        This function is called by each of the ANC HSIs to determine the number of weeks before a woman is required to
-        return for her next ANC contact in the schedule
-        :param person_id: individual_id
-        """
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-        params = self.current_parameters
-
-        # The recommended ANC schedule (gestational age in weeks at which it is recommended women attend) is
-        # ANC1 - 12wks, ANC2 - 20wks, ANC3 - 26wks, ANC4 - 30wks, ANC5 - 34wks, ANC6 - 36wks, ANC7 - 38wks,
-        # ANC8 - 40 wks
-
-        # Using a woman's gestational age at the time of her current visit, we calculate how many weeks in the future
-        # until she should return for her next visit in the schedule
-        if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc2']:
-            recommended_gestation_next_anc = params['anc_gestational_age_weeks_anc2']
-
-        elif (params['anc_gestational_age_weeks_anc2'] <=
-              mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc3']):
-            recommended_gestation_next_anc = params['anc_gestational_age_weeks_anc3']
-
-        elif (params['anc_gestational_age_weeks_anc3'] <=
-              mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc4']):
-            recommended_gestation_next_anc = params['anc_gestational_age_weeks_anc4']
-
-        elif (params['anc_gestational_age_weeks_anc4'] <=
-              mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc5']):
-            recommended_gestation_next_anc = params['anc_gestational_age_weeks_anc5']
-
-        elif (params['anc_gestational_age_weeks_anc5'] <=
-              mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc6']):
-            recommended_gestation_next_anc = params['anc_gestational_age_weeks_anc6']
-
-        elif (params['anc_gestational_age_weeks_anc6'] <=
-              mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc7']):
-            recommended_gestation_next_anc = params['anc_gestational_age_weeks_anc7']
-
-        elif (params['anc_gestational_age_weeks_anc7'] <=
-              mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc8']):
-            recommended_gestation_next_anc = params['anc_gestational_age_weeks_anc8']
-
-        # We schedule women who present very late for ANC to return in two weeks
-        elif (params['anc_gestational_age_weeks_late_anc'] >
-              mother.ps_gestational_age_in_weeks >= params['anc_gestational_age_weeks_anc8']):
-            recommended_gestation_next_anc = params['anc_gestational_age_weeks_late_anc']
-
-        # Return a gestation beyond the normal length of pregnancy. This wont be used for scheduling because women
-        # arent scheduled ANC past 42 weeks (see next function)
+    def __init__(self, name='careofwomenduringpregnancy', path=resources, **kwargs):
+        super().__init__(name=name)
+        self.define_pars(**read_pars(path / 'ResourceFile_AntenatalCare' / 'parameter_values.csv'))
+        self.update_pars(**kwargs)
+        self.define_states(
+            ss.IntArr('ac_total_anc_visits_current_pregnancy', default=0),
+            ss.FloatArr('ac_date_next_contact', label='Day of the next ANC contact'),
+            ss.BoolArr('ac_to_be_admitted'),
+            ss.BoolArr('ac_receiving_iron_folic_acid'),
+            ss.BoolArr('ac_receiving_bep_supplements'),
+            ss.BoolArr('ac_receiving_calcium_supplements'),
+            ss.BoolArr('ac_gest_htn_on_treatment'),
+            ss.CatArr('ac_gest_diab_on_treatment', ['none', 'diet_exercise', 'orals', 'insulin'], default='none'),
+            ss.BoolArr('ac_ectopic_pregnancy_treated'),
+            ss.BoolArr('ac_received_post_abortion_care'),
+            ss.BoolArr('ac_received_abx_for_prom'),
+            ss.BoolArr('ac_mag_sulph_treatment'),
+            ss.BoolArr('ac_iv_anti_htn_treatment'),
+            ss.CatArr('ac_admitted_for_immediate_delivery', ADMISSION, default='none'),
+        )
+        self.rng = ss.random(name='care_of_women')
+        self.anc_counter = {k: 0 for k in range(1, 9)}
+        self.anc = {k: ANC_HSIS[k](self) for k in range(1, 9)}
+        self.focused_anc = {k: HSI_CareOfWomenDuringPregnancy_FocusedANCVisit(self, k) for k in range(1, 9)}
+        self.induction_hsi = HSI_CareOfWomenDuringPregnancy_PresentsForInductionOfLabour(self)
+        self.antenatal_ward_hsi = HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare(self)
+        self.anaemia_hsi = HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfAnaemia(self)
+        self.gdm_hsi = HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfGestationalDiabetes(self)
+        self.pac_hsi = HSI_CareOfWomenDuringPregnancy_PostAbortionCaseManagement(self)
+        self.ectopic_hsi = HSI_CareOfWomenDuringPregnancy_TreatmentForEctopicPregnancy(self)
+        return
+
+    def init_post(self):
+        super().init_post()
+        self.update_current_parameter_dictionary(list_position=0)
+        p = self.cp
+        hs = self.sim.healthsystem
+        code = hs.get_item_code_from_item_name
+        self.items = {k: {code(name): n for name, n in v.items()} for k, v in ITEMS.items()}
+        # TLO bug (kept to match TLO): post-abortion care adds the items for each complication to the dicts it shares
+        # with every later woman, so once one woman has had sepsis (say), every woman is given sepsis care; fix: copies
+        self.pac_cons, self.pac_opt_cons = self.items['post_abortion_care_core'], self.items['post_abortion_care_optional']
+        hs.dx_manager.register_dx_test(
+            blood_pressure_measurement=DxTest(property='ps_htn_disorders', target_categories=['gest_htn', 'mild_pre_eclamp', 'severe_gest_htn', 'severe_pre_eclamp', 'eclampsia'],
+                                              sensitivity=p['sensitivity_bp_monitoring'], specificity=p['specificity_bp_monitoring']),
+            urine_dipstick_protein=DxTest(property='ps_htn_disorders', target_categories=['mild_pre_eclamp', 'severe_pre_eclamp', 'eclampsia'],
+                                          sensitivity=p['sensitivity_urine_protein_1_plus'], specificity=p['specificity_urine_protein_1_plus']),
+            point_of_care_hb_test=DxTest(property='ps_anaemia_in_pregnancy', target_categories=['mild', 'moderate', 'severe'],
+                                         sensitivity=p['sensitivity_poc_hb_test'], specificity=p['specificity_poc_hb_test']),
+            full_blood_count_hb=DxTest(property='ps_anaemia_in_pregnancy', target_categories=['mild', 'moderate', 'severe'],
+                                       sensitivity=p['sensitivity_fbc_hb_test'], specificity=p['specificity_fbc_hb_test']),
+            blood_test_glucose=DxTest(property='ps_gest_diab', target_categories=['uncontrolled'],
+                                      sensitivity=p['sensitivity_blood_test_glucose'], specificity=p['specificity_blood_test_glucose']),
+            blood_test_syphilis=DxTest(property='ps_syphilis', sensitivity=p['sensitivity_blood_test_syphilis'], specificity=p['specificity_blood_test_syphilis']))
+        epi = self.other('epi')
+        self.td_hsi = HSI_TdVaccine(epi) if epi is not None else None
+        self.regular(self.logging_event, months=12, start=pd.DateOffset(days=364))
+        return
+
+    def care_of_women_in_pregnancy_property_reset(self, uids):
+        self.ac_total_anc_visits_current_pregnancy[uids] = 0
+        self.ac_date_next_contact[uids] = np.nan
+        for name in ['ac_to_be_admitted', 'ac_receiving_iron_folic_acid', 'ac_receiving_bep_supplements', 'ac_receiving_calcium_supplements',
+                     'ac_gest_htn_on_treatment', 'ac_ectopic_pregnancy_treated', 'ac_received_post_abortion_care', 'ac_received_abx_for_prom',
+                     'ac_mag_sulph_treatment', 'ac_iv_anti_htn_treatment']:
+            self[name][uids] = False
+        self.ac_gest_diab_on_treatment[uids] = 'none'
+        self.ac_admitted_for_immediate_delivery[uids] = 'none'
+
+    def further_on_birth_care_of_women_in_pregnancy(self, mothers):
+        """ At a birth (or intrapartum stillbirth): the count of ANC visits, and the gestational age at the first """
+        mothers = mothers[self.alive(mothers)]
+        n = self.ac_total_anc_visits_current_pregnancy[mothers]
+        for k in n:
+            self.counter['anc8+' if k > self.pars.max_anc_visits else f'anc{k}'] += 1
+        if logger.isEnabledFor(logging.INFO):
+            for u, ga in zip(mothers, self.mni.ga_anc_one[mothers]):
+                logger.info(key='ga_at_anc1', data={'person_id': u, 'ga_anc_one': float(ga)}, description='A dictionary containing the number of ANC visits each woman has on birth')
+
+    def logging_event(self):
+        logger.info(key='anc_visits_which_ran', data=self.anc_counter)
+        self.anc_counter = {k: 0 for k in range(1, 9)}
+
+    def log_intervention(self, uids, name):
+        if logger.isEnabledFor(logging.INFO):
+            for u in uids:
+                logger.info(key='anc_interventions', data={'mother': u, 'intervention': name})
+
+    # --- Helpers of the ANC schedule
+
+    def ga(self, uids):
+        return self.props['ps_gestational_age_in_weeks'][uids]
+
+    def get_approx_days_of_pregnancy(self, uids):
+        """ Days left until 40 weeks (7 if fewer than 2) """
+        days = (40 - self.ga(uids)) * 7
+        return np.round(np.where(days <= 1, 7, days)).astype(int)
+
+    def determine_gestational_age_for_next_contact(self, uids):
+        """ The gestational age (weeks) of the next contact in the schedule: 20, 26, 30, 34, 36, 38, 40, then 42 for those late, else 50 """
+        p = self.cp
+        cuts = [p[f'anc_gestational_age_weeks_anc{k}'] for k in range(2, 9)] + [p['anc_gestational_age_weeks_late_anc']]
+        ga = self.ga(uids)
+        return np.array(cuts + [p['gestational_age_weeks_upper_bound']])[np.searchsorted(cuts, ga, side='right')]
+
+    def antenatal_care_scheduler(self, uids, visit, next_ga):
+        """ The next ANC contact, if the woman will attend it: always up to the fourth for those predicted to attend four, otherwise by chance """
+        p = self.cp
+        ga = self.ga(uids)
+        ok = (ga < p['anc_gestational_age_weeks_late_anc']) & (ga <= next_ga)
+        uids, next_ga, ga = uids[ok], next_ga[ok], ga[ok]
+        anc4 = self.props['ps_anc4'][uids]
+        th = p['anc_consistency_threshold']
+        if visit <= th:
+            go = anc4.copy()
+            if visit < th:
+                go[~anc4] = self.chance(uids[~anc4], p[f'prob_seek_anc{visit}'])
         else:
-            recommended_gestation_next_anc = params['gestational_age_weeks_upper_bound']
+            go = self.chance(uids, p[f'prob_seek_anc{visit}'])
+        uids = uids[go]
+        date = self.day + 7 * (next_ga[go] - ga[go]).astype(int)
+        self.sim.healthsystem.schedule(self.anc_contacts[visit], uids, topen=date, tclose=date + 7, priority=0)
+        self.ac_date_next_contact[uids] = date
 
-        return recommended_gestation_next_anc
+    @property
+    def anc_contacts(self):
+        """ The HSI of each contact, by number, in the schedule of 8 contacts, or of 4 (focused ANC, as in Malawi before 2016) """
+        return self.anc if self.ps.cp['anc_service_structure'] == 8 else self.focused_anc
 
-    def antenatal_care_scheduler(self, individual_id, visit_to_be_scheduled, recommended_gestation_next_anc):
-        """
-        This function is responsible for scheduling a woman's next ANC contact in the schedule if she chooses to seek
-        care again.  It is called by each of the ANC HSIs.
-        :param individual_id: individual_id
-        :param visit_to_be_scheduled: Number if next visit in the schedule (2-8)
-        :param recommended_gestation_next_anc: Gestational age in weeks a woman should be for the next visit in her
-        schedule
-        """
-        df = self.sim.population.props
-        params = self.current_parameters
+    def schedule_admission(self, uids):
+        uids = uids[self.ac_to_be_admitted[uids]]
+        self.log_intervention(uids, 'admission')
+        self.sim.healthsystem.schedule(self.antenatal_ward_hsi, uids, topen=self.day, tclose=self.day + 1, priority=0)
+        self.ac_to_be_admitted[uids] = False
 
-        # Prevent women returning to ANC at very late gestational age
-        if df.at[individual_id, 'ps_gestational_age_in_weeks'] >= params['anc_gestational_age_weeks_late_anc']:
+    def deliver(self, hsi, uids, **kw):
+        return check_int_deliverable(self, hsi, uids, **kw)
+
+    def deliver_doses(self, hsi, uids, item, doses, **kw):
+        """ An intervention whose quantity of one item differs by person (by days of pregnancy left) """
+        out = np.zeros(len(uids), dtype=bool)
+        for d in np.unique(doses):
+            rows = doses == d
+            out[rows] = self.deliver(hsi, uids[rows], cons={k: v * d for k, v in self.items[item].items()}, **kw)
+        return out
+
+    def first_given(self, uids, int_1, int_2):
+        """ TLO's `check_intervention_should_run_and_update_mni()`, with its shared list (see PregnancySupervisor.anc_ints) """
+        ints = self.ps.anc_ints
+        out = np.zeros(len(uids), dtype=bool)
+        for i in range(len(uids)):
+            if int_2 in ints:
+                break
+            ints.add(int_1 if int_1 not in ints else int_2)
+            out[i] = True
+        return out
+
+    # --- Interventions at ANC
+
+    def screening_interventions_delivered_at_every_contact(self, hsi, uids):
+        p, P = self.cp, self.props
+        htn_arr = P['ps_htn_disorders']
+        protein = self.deliver(hsi, uids, name='urine_dipstick', q_param=[p['prob_intervention_delivered_urine_ds']], equipment={'Urine dip Stick'},
+                               cons=self.items['urine_dipstick'], dx_test='urine_dipstick_protein')
+        htn = self.deliver(hsi, uids, name='bp_measurement', q_param=[p['prob_intervention_delivered_bp']], equipment={'Sphygmomanometer'}, dx_test='blood_pressure_measurement')
+        on_tx = self.ac_gest_htn_on_treatment[uids]
+        new = htn & ~on_tx & (htn_arr[uids] != htn_arr.code('none')) & np.isnan(self.mni.hypertension_onset[uids])
+        self.mni.store(uids[new], 'hypertension_onset', self.day)
+        severe = np.isin(htn_arr[uids], htn_arr.code(['severe_pre_eclamp', 'eclampsia']))
+        self.ac_to_be_admitted[uids[(htn | protein) & (severe | ~on_tx)]] = True
+        dep = self.other('depression')
+        if dep is not None:
+            self.log_intervention(uids, 'depression_screen')
+            dep.do_on_presentation_to_care(uids, hsi)
+
+    def iron_and_folic_acid_supplementation(self, hsi, uids):
+        p = self.cp
+        uids = uids[~self.ac_receiving_iron_folic_acid[uids]]
+        given = uids[self.deliver_doses(hsi, uids, 'iron_folic_acid', self.get_approx_days_of_pregnancy(uids) * 2, name='iron_folic_acid')]
+        self.log_intervention(given, 'iron_folic_acid')
+        adherent = given[self.chance(given, p['prob_adherent_ifa'])]
+        self.ac_receiving_iron_folic_acid[adherent] = True
+        resolved = adherent[self.chance(adherent, p['effect_of_ifa_for_resolving_anaemia'])]
+        anaemia = self.props['ps_anaemia_in_pregnancy']
+        for code, level in enumerate(anaemia.categories):
+            self.mni.store(resolved[anaemia[resolved] == code], f'{level}_anaemia_resolution', self.day)
+        anaemia[resolved] = 'none'
+
+    def balance_energy_and_protein_supplementation(self, hsi, uids):
+        uids = uids[~self.ac_receiving_bep_supplements[uids]]
+        given = self.deliver_doses(hsi, uids, 'balanced_energy_protein', self.get_approx_days_of_pregnancy(uids), name='protein_supplement')
+        these = uids[given & (self.props['li_bmi'][uids] == 1)]
+        self.ac_receiving_bep_supplements[these] = True
+        self.log_intervention(these, 'b_e_p')
+
+    def insecticide_treated_bed_net(self, hsi, uids):
+        hsi.get_consumables(uids, self.items['itn'])
+
+    def tb_screening(self, hsi, uids):
+        tb = self.other('tb')
+        if tb is not None:
+            tb.screening_hsi.schedule(uids, topen=self.day, tclose=self.day + 1, priority=0)
+
+    def tetanus_vaccination(self, hsi, uids):
+        if self.td_hsi is not None:
+            self.sim.healthsystem.schedule(self.td_hsi, uids, topen=self.day, priority=0)
+
+    def calcium_supplementation(self, hsi, uids):
+        parity = self.props['la_parity'][uids]
+        uids = uids[~self.ac_receiving_calcium_supplements[uids] & ((parity == 0) | (parity > 4))]
+        these = uids[self.deliver_doses(hsi, uids, 'calcium', self.get_approx_days_of_pregnancy(uids) * 3, name='calcium_supplement')]
+        self.ac_receiving_calcium_supplements[these] = True
+        self.log_intervention(these, 'calcium')
+
+    def point_of_care_hb_testing(self, hsi, uids):
+        uids = uids[self.first_given(uids, 'hb_1', 'hb_2')]
+        self.log_intervention(uids, 'hb_screen')
+        found = self.deliver(hsi, uids, name='hb_test', cons=self.items['hb_test'], opt_cons=self.items['blood_test_equipment'], dx_test='point_of_care_hb_test')
+        self.ac_to_be_admitted[uids[found]] = True
+
+    def albendazole_administration(self, hsi, uids):
+        if 'albend' in self.ps.anc_ints or not len(uids):
             return
-
-        # We check that women will only be scheduled for the next ANC contact in the schedule
-        if df.at[individual_id, 'ps_gestational_age_in_weeks'] > recommended_gestation_next_anc:
-            logger.info(key='error', data=f'Attempted to schedule an ANC visit for mother {individual_id} at a'
-                                          f' gestation lower than her current gestation')
-            return
-
-        # Define possible ANC HSIs
-        visit_dict = {2: HSI_CareOfWomenDuringPregnancy_SecondAntenatalCareContact(self, person_id=individual_id),
-                      3: HSI_CareOfWomenDuringPregnancy_ThirdAntenatalCareContact(self, person_id=individual_id),
-                      4: HSI_CareOfWomenDuringPregnancy_FourthAntenatalCareContact(self, person_id=individual_id),
-                      5: HSI_CareOfWomenDuringPregnancy_FifthAntenatalCareContact(self, person_id=individual_id),
-                      6: HSI_CareOfWomenDuringPregnancy_SixthAntenatalCareContact(self, person_id=individual_id),
-                      7: HSI_CareOfWomenDuringPregnancy_SeventhAntenatalCareContact(self, person_id=individual_id),
-                      8: HSI_CareOfWomenDuringPregnancy_EighthAntenatalCareContact(self, person_id=individual_id)}
-
-        if self.sim.modules['PregnancySupervisor'].current_parameters['anc_service_structure'] == 8:
-            visit = visit_dict[visit_to_be_scheduled]
-        else:
-            visit = HSI_CareOfWomenDuringPregnancy_FocusedANCVisit(self, person_id=individual_id,
-                                                                   visit_number=visit_to_be_scheduled)
-
-        def calculate_visit_date_and_schedule_visit(visit):
-            # We subtract this woman's current gestational age from the recommended gestational age for the next
-            # contact
-            weeks_due_next_visit = int(recommended_gestation_next_anc - df.at[individual_id,
-                                                                              'ps_gestational_age_in_weeks'])
-
-            # And use this value as the number of weeks until she is required to return for her next ANC
-            visit_date = self.sim.date + DateOffset(weeks=weeks_due_next_visit)
-            self.sim.modules['HealthSystem'].schedule_hsi_event(visit,
-                                                                priority=0,
-                                                                topen=visit_date,
-                                                                tclose=visit_date + DateOffset(days=7))
-
-            # We store the date of her next visit and use this date as part of a check when the ANC HSIs run
-            df.at[individual_id, 'ac_date_next_contact'] = visit_date
-
-        # If this woman has attended less than 4 visits, and is predicted to attend > 4 (as determined via the
-        # PregnancySupervisor module when ANC1 is scheduled) her subsequent ANC appointment is automatically
-        # scheduled
-        if (visit_to_be_scheduled <= params['anc_consistency_threshold']) and df.at[individual_id, 'ps_anc4']:
-            calculate_visit_date_and_schedule_visit(visit)
-
-        elif (((visit_to_be_scheduled < params['anc_consistency_threshold']) and not df.at[individual_id, 'ps_anc4']) or
-              (visit_to_be_scheduled > params['anc_consistency_threshold'])):
-            if self.rng.random_sample() < params[f'prob_seek_anc{visit_to_be_scheduled}']:
-                calculate_visit_date_and_schedule_visit(visit)
-
-    def schedule_admission(self, individual_id):
-        """
-        This function is called within each of the ANC HSIs for women who require admission due to a complication
-        detected during ANC
-        :param individual_id: individual_id
-        """
-        df = self.sim.population.props
-
-        # Check correct women have been sent for admission
-        if not df.at[individual_id, 'ac_to_be_admitted']:
-            logger.info(key='error', data=f'Mother {individual_id} was scheduled for admission despite not requiring'
-                                          f' it')
-            return
-
-        logger.info(key='anc_interventions', data={'mother': individual_id, 'intervention': 'admission'})
-
-        # Schedule the appropriate event
-        inpatient = HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare(
-            self.sim.modules['CareOfWomenDuringPregnancy'], person_id=individual_id)
-
-        self.sim.modules['HealthSystem'].schedule_hsi_event(inpatient, priority=0,
-                                                            topen=self.sim.date,
-                                                            tclose=self.sim.date + DateOffset(days=1))
-
-        # Reset the variable to prevent future scheduling errors
-        df.at[individual_id, 'ac_to_be_admitted'] = False
-
-    def call_if_maternal_emergency_assessment_cant_run(self, hsi_event):
-        """
-        This function is called if HSI_CareOfWomenDuringPregnancy_MaternalEmergencyAssessment is unable to run to ensure
-         women still experience risk of death associated with the complication they had sought treatment for (as risk of
-        death is applied following treatment within the HSI)
-        :param hsi_event: HSI event in which the function has been called:
-        """
-        df = self.sim.population.props
-        individual_id = hsi_event.target
-
-        if df.at[individual_id, 'is_pregnant'] and not df.at[individual_id, 'la_currently_in_labour']:
-            logger.debug(key='message', data=f'HSI_CareOfWomenDuringPregnancy_MaternalEmergencyAssessment: did not'
-                                             f' run for person {individual_id}')
-
-            self.sim.modules['PregnancySupervisor'].apply_risk_of_death_from_monthly_complications(individual_id)
-
-    # ================================= INTERVENTIONS DELIVERED DURING ANC ============================================
-    # The following functions contain the interventions that are delivered as part of routine ANC contacts. Functions
-    # are called from within the ANC HSIs. Which interventions are called depends on the mothers gestation and the
-    # number of visits she has attended at the time each HSI runs (see ANC HSIs)
-
-    def check_intervention_should_run_and_update_mni(self, person_id, int_1, int2):
-        """
-        This function is called to check if specific interventions within the ANC matrix should run for an individual.
-        If the individual has received the intervention the appropriate amount of times per pregnancy then the
-        intervention wont run again
-        :param person_id: individual id
-        :param int_1: first intervention (i.e. first tetanus vaccine)
-        :param int2: second intervention (i.e. second tetanus vaccine)
-        :return BOOL (should the intervention be delivered)
-        """
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        # If both of the interventions have been delivered, return false to prevent the intervention being delivered
-        # again
-        if int_1 and int2 in mni[person_id]['anc_ints']:
-            return False
-
-        # If the first intervention hasn't already been given, store within the mni, return True so the intervention is
-        # delivered
-        elif (int_1 not in mni[person_id]['anc_ints']) and (int2 not in mni[person_id]['anc_ints']):
-            mni[person_id]['anc_ints'].append(int_1)
-            return True
-
-        # If the second intervention hasn't already been given, store within the mni, return True so the intervention is
-        # delivered
-        elif (int_1 in mni[person_id]['anc_ints']) and int2 not in mni[person_id]['anc_ints']:
-            mni[person_id]['anc_ints'].append(int2)
-            return True
-
-        else:
-            # If no conditions are met return true to prevent interventions not running
-            return True
-
-    def screening_interventions_delivered_at_every_contact(self, hsi_event):
-        """
-        This function contains the screening interventions which are delivered at every ANC contact regardless of the
-        woman's gestational age and include blood pressure measurement and urine dipstick testing
-        :param hsi_event: HSI event in which the function has been called:
-        """
-        person_id = hsi_event.target
-        df = self.sim.population.props
-        params = self.current_parameters
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        proteinuria_diagnosed = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='urine_dipstick',
-            hsi_event=hsi_event,
-            q_param=[params['prob_intervention_delivered_urine_ds']],
-            equipment={'Urine dip Stick'},
-            cons=self.item_codes_preg_consumables['urine_dipstick'],
-            dx_test='urine_dipstick_protein')
-
-        hypertension_diagnosed = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='bp_measurement',
-            hsi_event=hsi_event,
-            q_param=[params['prob_intervention_delivered_bp']],
-            equipment={'Sphygmomanometer'},
-            dx_test='blood_pressure_measurement')
-
-        if hypertension_diagnosed and not df.at[person_id, 'ac_gest_htn_on_treatment'] and \
-            (df.at[person_id, 'ps_htn_disorders'] != 'none') and pd.isnull(mni[person_id]['hypertension_onset']):
-
-            # We store date of onset to calculate dalys- only women who are aware of diagnosis experience DALYs
-            # (see daly weight for hypertension)
-            pregnancy_helper_functions.store_dalys_in_mni(person_id, mni, 'hypertension_onset', self.sim.date)
-
-        # If either high blood pressure or proteinuria are detected (or both) we assume this woman needs to be admitted
-        # for further treatment following this ANC contact
-
-        # Only women who are not on treatment OR are determined to have severe disease whilst on treatment are admitted
-        if hypertension_diagnosed or proteinuria_diagnosed:
-            if (df.at[person_id, 'ps_htn_disorders'] == 'severe_pre_eclamp') or\
-                (df.at[person_id, 'ps_htn_disorders'] == 'eclampsia') or \
-               not df.at[person_id, 'ac_gest_htn_on_treatment']:
-
-                df.at[person_id, 'ac_to_be_admitted'] = True
-
-        # Here we conduct screening and initiate treatment for depression as needed
-        if 'Depression' in self.sim.modules:
-            logger.info(key='anc_interventions', data={'mother': person_id, 'intervention': 'depression_screen'})
-
-            self.sim.modules['Depression'].do_on_presentation_to_care(person_id=person_id,
-                                                                      hsi_event=hsi_event)
-
-    def iron_and_folic_acid_supplementation(self, hsi_event):
-        """This function contains the intervention iron and folic acid supplementation delivered during ANC.
-        :param hsi_event: HSI event in which the function has been called
-        """
-        df = self.sim.population.props
-        person_id = hsi_event.target
-        params = self.current_parameters
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        if not df.at[person_id, 'ac_receiving_iron_folic_acid']:
-
-            # check consumable availability - dose is total days of pregnancy x 2 tablets
-            days = self.get_approx_days_of_pregnancy(person_id)
-            updated_cons = {k: v*(days*2) for (k, v) in self.item_codes_preg_consumables['iron_folic_acid'].items()}
-
-            iron_folic_acid_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='iron_folic_acid',
-            hsi_event=hsi_event,
-            cons=updated_cons)
-
-            if iron_folic_acid_delivered:
-                logger.info(key='anc_interventions', data={'mother': person_id, 'intervention': 'iron_folic_acid'})
-
-                # Importantly, only women who will be adherent to iron will experience the benefits of the
-                # treatment effect
-                if self.rng.random_sample() < params['prob_adherent_ifa']:
-                    df.at[person_id, 'ac_receiving_iron_folic_acid'] = True
-
-                    # Women started on IFA at this stage may already be anaemic, we here apply a probability that
-                    # starting on a course of IFA will correct anaemia prior to follow up
-                    if self.rng.random_sample() < params['effect_of_ifa_for_resolving_anaemia']:
-
-                        # Store date of resolution for daly calculations
-                        pregnancy_helper_functions.store_dalys_in_mni(
-                            person_id, mni, f'{df.at[person_id, "ps_anaemia_in_pregnancy"]}_anaemia_resolution',
-                            self.sim.date)
-
-                        df.at[person_id, 'ps_anaemia_in_pregnancy'] = 'none'
-
-    def balance_energy_and_protein_supplementation(self, hsi_event):
-        """This function contains the intervention balance energy and protein supplementation delivered during ANC.
-        :param hsi_event: HSI event in which the function has been called
-        """
-        df = self.sim.population.props
-        person_id = hsi_event.target
-
-        # Check the woman is not already receiving the supplements
-        if not df.at[person_id, 'ac_receiving_bep_supplements']:
-
-            # If the consumables are available...
-            days = self.get_approx_days_of_pregnancy(person_id)
-            updated_cons = {k: v*days for (k, v) in
-                            self.item_codes_preg_consumables['balanced_energy_protein'].items()}
-
-            bep_delivered = pregnancy_helper_functions.check_int_deliverable(
-                self, int_name='protein_supplement', hsi_event=hsi_event, cons=updated_cons)
-
-            if bep_delivered and (df.at[person_id, 'li_bmi'] == 1):
-                df.at[person_id, 'ac_receiving_bep_supplements'] = True
-                logger.info(key='anc_interventions', data={'mother': person_id, 'intervention': 'b_e_p'})
-
-    def insecticide_treated_bed_net(self, hsi_event):
-        """This function simply logs a consumable request for insecticide treated bed nets. Coverage of ITN and its
-        effect is managed through the malaria module's calculation of malaria incidence.
-        :param hsi_event: HSI event in which the function has been called
-        """
-
-        hsi_event.get_consumables(item_codes=self.item_codes_preg_consumables['itn'])
-
-    def tb_screening(self, hsi_event):
-        """
-        This function schedules HSI_TbScreening which represents screening for TB. Screening is only scheduled if
-        if the TB module is registered.
-        :param hsi_event: HSI event in which the function has been called
-        """
-
-        # Currently we schedule women to the TB screening HSI in the TB module
-        if 'Tb' in self.sim.modules:
-            tb_screen = HSI_Tb_ScreeningAndRefer(
-                module=self.sim.modules['Tb'], person_id=hsi_event.target)
-
-            self.sim.modules['HealthSystem'].schedule_hsi_event(tb_screen, priority=0,
-                                                                topen=self.sim.date,
-                                                                tclose=self.sim.date + DateOffset(days=1))
-
-    def tetanus_vaccination(self, hsi_event):
-        """
-        This function contains the intervention tetanus vaccination. A booster dose of the vaccine is given to all women
-         during ANC. Effect of vaccination is managed by the EPI module and therefore here we just capture consumables
-         and number of doses
-        :param hsi_event: HSI event in which the function has been called
-        """
-        person_id = hsi_event.target
-
-        if 'Epi' in self.sim.modules:
-
-            # Define the HSI in which the vaccine is delivered
-            vaccine_hsi = HSI_TdVaccine(self.sim.modules['Epi'], person_id=person_id,
-                                        suppress_footprint=True)
-
-            self.sim.modules['HealthSystem'].schedule_hsi_event(vaccine_hsi, priority=0,
-                                                                topen=self.sim.date)
-
-    def calcium_supplementation(self, hsi_event):
-        """This function contains the intervention calcium supplementation delivered during ANC.
-        :param hsi_event: HSI event in which the function has been called
-        """
-        df = self.sim.population.props
-        person_id = hsi_event.target
-
-        # If the woman is not already receiving supplements AND has been designated as high risk for pre-eclampsia
-        # (as defined by ANC guidelines) then she will receive the interventions, conditional on consumables
-        if not df.at[person_id, 'ac_receiving_calcium_supplements'] and ((df.at[person_id, 'la_parity'] == 0)
-                                                                         or (df.at[person_id, 'la_parity'] > 4)):
-
-            days = self.get_approx_days_of_pregnancy(person_id) * 3
-            updated_cons = {k: v * days for (k, v) in
-                            self.item_codes_preg_consumables['calcium'].items()}
-
-            calcium_delivered = pregnancy_helper_functions.check_int_deliverable(
-                self, int_name='calcium_supplement', hsi_event=hsi_event, cons=updated_cons)
-
-            if calcium_delivered:
-                df.at[person_id, 'ac_receiving_calcium_supplements'] = True
-                logger.info(key='anc_interventions', data={'mother': person_id, 'intervention': 'calcium'})
-
-    def point_of_care_hb_testing(self, hsi_event):
-        """
-        This function contains the intervention point of care haemoglobin testing provided to women during ANC1/ANC6
-        to detect anaemia during pregnancy
-        :param hsi_event: HSI event in which the function has been called
-        """
-        person_id = hsi_event.target
-        df = self.sim.population.props
-
-        # If this woman has already had her Hb checked twice during pregnancy she will not receive another Hb test
-        if not self.check_intervention_should_run_and_update_mni(person_id, 'hb_1', 'hb_2'):
-            return
-
-        logger.info(key='anc_interventions', data={'mother': person_id, 'intervention': 'hb_screen'})
-
-        hb_test_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='hb_test', hsi_event=hsi_event,
-            cons=self.item_codes_preg_consumables['hb_test'],
-            opt_cons=self.item_codes_preg_consumables['blood_test_equipment'],
-            dx_test='point_of_care_hb_test')
-
-        if hb_test_delivered:
-            df.at[person_id, 'ac_to_be_admitted'] = True
-
-    def albendazole_administration(self, hsi_event):
-        """
-        This function contains the intervention albendazole administration (de-worming) and is provided to women during
-         ANC
-        :param hsi_event: HSI event in which the function has been called
-        """
-        person_id = hsi_event.target
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        # If this woman has already had deworming the intervention is not delivered again
-        if 'albend' in mni[person_id]['anc_ints']:
-            return
-
-        mni[person_id]['anc_ints'].append('albend')
-
-        # We run this function to store the associated consumables with albendazole administration. This
-        # intervention has no effect in the model due to limited evidence
-
-        # If the consumables are available and the HCW will provide the tablets, the intervention is given
-        avail = hsi_event.get_consumables(item_codes=self.item_codes_preg_consumables['albendazole'])
-
-        if avail:
-            logger.info(key='anc_interventions', data={'mother': person_id, 'intervention': 'albendazole'})
-
-    def hep_b_testing(self, hsi_event):
-        """
-        This function contains the intervention Hepatitis B testing and is provided to women during ANC. As Hepatitis
-        B is not modelled currently this intervention just maps consumables used during ANC
-        :param hsi_event: HSI event in which the function has been called
-        """
-        person_id = hsi_event.target
-        cons = self.item_codes_preg_consumables
-
-        # If this woman has already been tested for hep b twice in her pregnancy the intervention will not run
-        if not self.check_intervention_should_run_and_update_mni(person_id, 'hep_b_1', 'hep_b_2'):
-            return
-
-        # This intervention is a placeholder prior to the Hepatitis B module being coded
-        # Define the consumables
-        avail = hsi_event.get_consumables(item_codes=cons['hep_b_test'],
-                                          optional_item_codes=cons['blood_test_equipment'])
-
-        # We log all the consumables required above but we only condition the event test happening on the
-        # availability of the test itself
-        if avail:
-            logger.info(key='anc_interventions', data={'mother': person_id, 'intervention': 'hep_b'})
-
-    def syphilis_screening_and_treatment(self, hsi_event):
-        """
-        This function contains the intervention Syphilis testing and is provided to women during ANC. As Syphilis is
-        not modelled currently this intervention just maps consumables used during ANC
-        :param hsi_event: HSI event in which the function has been called
-        """
-        params = self.current_parameters
-        person_id = hsi_event.target
-        df = self.sim.population.props
-
-        # If this woman has already been screened twice for syphilis then the intervention will not run
-        if not self.check_intervention_should_run_and_update_mni(person_id, 'syph_1', 'syph_2'):
-            return
-
-        syph_test_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='syphilis_test', hsi_event=hsi_event,
-            q_param=[params['prob_intervention_delivered_syph_test']],
-            cons=self.item_codes_preg_consumables['syphilis_test'],
-            opt_cons=self.item_codes_preg_consumables['blood_test_equipment'],
-            dx_test='blood_test_syphilis')
-
-        if syph_test_delivered:
-
-            syph_treatment_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='syphilis_treatment', hsi_event=hsi_event,
-            cons=self.item_codes_preg_consumables['syphilis_treatment'],
-            opt_cons=self.item_codes_preg_consumables['blood_test_equipment'])
-
-            if syph_treatment_delivered:
-
-                # We assume that treatment is 100% effective at curing infection
-                df.at[person_id, 'ps_syphilis'] = False
-                logger.info(key='anc_interventions', data={'mother': person_id, 'intervention': 'syphilis_treat'})
-
-    def hiv_testing(self, hsi_event):
-        """
-        This function contains the scheduling for HIV testing and is provided to women during ANC.
-        :param hsi_event: HSI event in which the function has been called
-        """
-        person_id = hsi_event.target
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        # If she has already been tested for HIV she will not be tested again during ANC
-        if 'hiv' in mni[person_id]['anc_ints']:
-            return
-
-        if 'Hiv' in self.sim.modules:
-            # The decision of whether the woman gets a test is determined by the Hiv module
-            test_scheduled = self.sim.modules['Hiv'].decide_whether_hiv_test_for_mother(
-                person_id, referred_from="care_of_women_during_pregnancy")
-
-            if test_scheduled:
-                mni[person_id]['anc_ints'].append('hiv')
-
-            logger.info(key='anc_interventions', data={'mother': person_id, 'intervention': 'hiv_screen'})
-
-    def iptp_administration(self, hsi_event):
-        """
-        This function schedules HSI_MalariaIPTp for women who should receive IPTp during pregnancy (if the malaria
-        module is registered)
-        :param hsi_event: HSI event in which the function has been called
-        """
-        person_id = hsi_event.target
-
-        # If the Malaria module is registered women are scheduled to receive IPTp via this HSI event
-        if 'Malaria' in self.sim.modules:
-            self.sim.modules['HealthSystem'].schedule_hsi_event(
-                HSI_MalariaIPTp(person_id=person_id,
-                                module=self.sim.modules['Malaria']), topen=self.sim.date, tclose=None, priority=0)
-
-    def gdm_screening(self, hsi_event):
-        """This function contains intervention of gestational diabetes screening during ANC. Screening is only conducted
-         on women with pre-specified risk factors for the disease.
-        :param hsi_event: HSI event in which the function has been called
-        """
-        df = self.sim.population.props
-        params = self.current_parameters
-        person_id = hsi_event.target
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        # Women already screened will not be screened again
-        if 'gdm_screen' in mni[person_id]['anc_ints']:
-            return
-
-        # We check if this woman has any of the key risk factors, if so they are sent for additional blood tests
-        if (df.at[person_id, 'li_bmi'] >= params['bmi_min_gdm'] or df.at[person_id, 'ps_prev_gest_diab'] or
-            df.at[person_id, 'ps_prev_stillbirth']):
-
-            gdm_screening_delivered = pregnancy_helper_functions.check_int_deliverable(
-                self, int_name='gdm_test', hsi_event=hsi_event,
-                q_param=[params['prob_intervention_delivered_gdm_test']],
-                cons=self.item_codes_preg_consumables['gdm_test'],
-                opt_cons=self.item_codes_preg_consumables['blood_test_equipment'],
-                dx_test='blood_test_glucose',
-                equipment={'Glucometer'})
-
-            if gdm_screening_delivered:
-                if df.at[person_id, 'ac_gest_diab_on_treatment'] == 'none':
-
-                    # Store onset after diagnosis as daly weight is tied to diagnosis
-                    pregnancy_helper_functions.store_dalys_in_mni(person_id, mni, 'gest_diab_onset',
-                                                                  self.sim.date)
-                    df.at[person_id, 'ac_to_be_admitted'] = True
-
-    def interventions_delivered_each_visit_from_anc2(self, hsi_event):
-        """This function contains a collection of interventions that are delivered to women every time they attend ANC
-        from ANC visit 2
-        :param hsi_event: HSI event in which the function has been called
-        """
-        self.screening_interventions_delivered_at_every_contact(hsi_event=hsi_event)
-        self.iron_and_folic_acid_supplementation(hsi_event=hsi_event)
-        self.balance_energy_and_protein_supplementation(hsi_event=hsi_event)
-        self.calcium_supplementation(hsi_event=hsi_event)
-
-    def check_anc1_can_run(self, individual_id, gest_age_next_contact):
-        """
-        This function is called by the first ANC contact and runs a series of checks to determine if the HSI should run
-        on the date it has been scheduled for
-        :param individual_id: individual id
-        :param gest_age_next_contact: gestational age, in weeks, this woman is due to return for her next ANC
-        :returns True/False as to whether the event can run
-        """
-        df = self.sim.population.props
-        mother = df.loc[individual_id]
-
-        visit = HSI_CareOfWomenDuringPregnancy_FirstAntenatalCareContact(
-            self.sim.modules['CareOfWomenDuringPregnancy'],
-            person_id=individual_id)
-
-        # Calculate the difference between the current date and when anc1 was scheduled for this woman at the start of
-        # pregnancy
-        date_difference = self.sim.date - df.at[individual_id, 'ps_date_of_anc1']
-
-        # Only women who are alive, still pregnant and not in labour can attend ANC1
-        if not mother.is_alive or not mother.is_pregnant or mother.la_currently_in_labour:
-            return False
-
-        # Here we block the event from running for previously scheduled ANC1 HSIs for women who have lost a pregnancy
-        # and become pregnant again
-        if (
-            (date_difference > pd.to_timedelta(7, unit='D')) or
-            (df.at[individual_id, 'ac_total_anc_visits_current_pregnancy'] > 0) or
-            (df.at[individual_id, 'ps_gestational_age_in_weeks'] < 7)
-             ):
-            return False
-
-        # If the woman is an inpatient when ANC1 is scheduled, she will try and return at the next appropriate
-        # gestational age
-        if df.at[individual_id, 'hs_is_inpatient']:
-
-            # We assume that she will return for her first appointment at the next gestation in the schedule
-            logger.debug(key='message', data=f'mother {individual_id} is scheduled to attend ANC today but is '
-                                             f'currently an inpatient- she will be scheduled to arrive at her next '
-                                             f'visit instead no interventions will be delivered here')
-
-            weeks_due_next_visit = int(gest_age_next_contact - df.at[individual_id, 'ps_gestational_age_in_weeks'])
-            visit_date = self.sim.date + DateOffset(weeks=weeks_due_next_visit)
-
-            self.sim.modules['HealthSystem'].schedule_hsi_event(visit, priority=0,
-                                                                topen=visit_date,
-                                                                tclose=visit_date + DateOffset(days=7))
-            df.at[individual_id, 'ps_date_of_anc1'] = visit_date
-            return False
-
-        return True
-
-    def check_subsequent_anc_can_run(self, individual_id, this_visit_number, gest_age_next_contact):
-        """
-        This function is called by the subsequent ANC contacts and runs a series of checks to determine if the HSI
-        should run on the date it has been scheduled for
-        :param individual_id: individual id
-        :param this_visit_number: Number of the next ANC contact in the schedule
-        :param gest_age_next_contact: gestational age, in weeks, this woman is due to return for her next ANC
-        :returns True/False as to whether the event can run
-        """
-
-        df = self.sim.population.props
-
-        date_difference = self.sim.date - df.at[individual_id, 'ac_date_next_contact']
-
-        params = self.current_parameters
-        ga_for_anc_dict = {
-            2: params['anc_gestational_age_weeks_anc2'],
-            3: params['anc_gestational_age_weeks_anc3'],
-            4: params['anc_gestational_age_weeks_anc4'],
-            5: params['anc_gestational_age_weeks_anc5'],
-            6: params['anc_gestational_age_weeks_anc6'],
-            7: params['anc_gestational_age_weeks_anc7'],
-            8: params['anc_gestational_age_weeks_anc8']
-        }
-
-        # If women have died, are no longer pregnant, are in labour, are postnatal, are pregnant but with a gestational
-        # age lower than required for this anc visit or are 'late' to attend this visit (usually for visits scheduled in
-        # one pregnancy but running in a subsequent one) it will not run
-        if (not df.at[individual_id, 'is_alive'] or
-            not df.at[individual_id, 'is_pregnant'] or
-            df.at[individual_id, 'la_currently_in_labour'] or
-            df.at[individual_id, 'la_is_postpartum'] or
-            (df.at[individual_id, 'ps_gestational_age_in_weeks'] < ga_for_anc_dict[this_visit_number]) or
-            (date_difference > pd.to_timedelta(7, unit='D') or
-             not df.at[individual_id, 'ac_total_anc_visits_current_pregnancy'] == (this_visit_number - 1))):
-            return False
-
-        # If the woman is currently an inpatient then she will return at the next point in the contact schedule but
-        # receive the care she has missed in this visit
-        if df.at[individual_id, 'hs_is_inpatient']:
-            self.antenatal_care_scheduler(individual_id, visit_to_be_scheduled=this_visit_number,
-                                          recommended_gestation_next_anc=gest_age_next_contact)
-            return False
-
-        return True
-
-    # =============================== INTERVENTIONS DELIVERED DURING INPATIENT CARE ===================================
-    # The following functions contain code for the interventions which are called by antenatal HSIs (not including
-    # routine ANC) this includes post abortion/ectopic care and antenatal inpatient care
-
-    def full_blood_count_testing(self, hsi_event):
-        """This function contains the intervention 'full blood count testing' and represents blood testing requiring a
-        laboratory. It is called by HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare for women admitted due to
-        anaemia
-        :param hsi_event: HSI event in which the function has been called
-        :returns: result of the FBC ['none', 'mild_mod', 'severe'] (STR)
-        """
-        df = self.sim.population.props
-        person_id = hsi_event.target
-
-        full_blood_count_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='full_blood_count', hsi_event=hsi_event,
-            opt_cons=self.item_codes_preg_consumables['blood_test_equipment'],
-            equipment={'Analyser, Haematology'}, dx_test='full_blood_count_hb')
-
-        if full_blood_count_delivered and (df.at[person_id, 'ps_anaemia_in_pregnancy'] == 'none'):
-            return 'none'
-
-        # If the test correctly identifies a woman's anaemia we assume it correctly identifies its severity
-        if full_blood_count_delivered and (df.at[person_id, 'ps_anaemia_in_pregnancy'] != 'none'):
-            return df.at[person_id, 'ps_anaemia_in_pregnancy']
-
-        # We return a none value if no anaemia was detected
-        return 'none'
-
-    def antenatal_blood_transfusion(self, individual_id, hsi_event):
-        """
-        This function contains the intervention 'blood transfusion'. It is called by either
-        HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare or HSI_CareOfWomenDuringPregnancy_PostAbortionCase
-        Management for women requiring blood for either haemorrhage or severe anaemia.
-        given iron and folic acid supplements during ANC
-        :param individual_id: individual_id
-        :param hsi_event: HSI event in which the function has been called
-        """
-        df = self.sim.population.props
-        params = self.current_parameters
-        l_params = self.sim.modules['Labour'].current_parameters
-        store_dalys_in_mni = pregnancy_helper_functions.store_dalys_in_mni
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        blood_transfusion_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='blood_transfusion', hsi_event=hsi_event,
-            q_param=[l_params['prob_hcw_avail_blood_tran'], l_params['mean_hcw_competence_hp']],
-            cons=self.item_codes_preg_consumables['blood_transfusion'],
-            opt_cons=self.item_codes_preg_consumables['blood_test_equipment'],
-            equipment=hsi_event.healthcare_system.equipment.from_pkg_names('Blood Transfusion'))
-
-        if blood_transfusion_delivered:
-
-            # If the woman is receiving blood due to anaemia we apply a probability that a transfusion of 2 units
-            # RBCs will correct this woman's severe anaemia
-            if params['treatment_effect_blood_transfusion_anaemia'] > self.rng.random_sample():
-                store_dalys_in_mni(individual_id, mni, 'severe_anaemia_resolution', self.sim.date)
-                df.at[individual_id, 'ps_anaemia_in_pregnancy'] = 'none'
-
-    def initiate_maintenance_anti_hypertensive_treatment(self, individual_id, hsi_event):
-        """
-        This function contains initiation of oral antihypertensive medication for women with high blood pressure. It is
-        called by HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare for women who have been identified as having
-         high blood pressure in pregnancy but are not yet receiving treatment
-        :param individual_id: individual_id
-        :param hsi_event: HSI event in which the function has been called
-        """
-        df = self.sim.population.props
-
-        # Calculate the approximate dose for the remainder of pregnancy and check availability
-        days = self.get_approx_days_of_pregnancy(individual_id) * 4
-        updated_cons = {k: v * days for (k, v) in
-                        self.item_codes_preg_consumables['oral_antihypertensives'].items()}
-
-        oral_anti_htns_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='oral_antihypertensives', hsi_event=hsi_event, cons=updated_cons)
-
-        if oral_anti_htns_delivered:
-            df.at[individual_id, 'ac_gest_htn_on_treatment'] = True
-
-    def initiate_treatment_for_severe_hypertension(self, individual_id, hsi_event):
-        """
-        This function contains initiation of intravenous antihypertensive medication for women with severely high blood
-        pressure. It is called by HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare for women who have been
-        admitted due to severely high blood pressure (severe gestational hypertension, severe pre-eclampsia or
-        eclampsia)
-        :param individual_id: individual_id
-        :param hsi_event: HSI event in which the function has been called
-        """
-        df = self.sim.population.props
-
-        iv_anti_htns_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='iv_antihypertensives', hsi_event=hsi_event,
-            cons=self.item_codes_preg_consumables['iv_antihypertensives'],
-            opt_cons=self.item_codes_preg_consumables['iv_drug_equipment'],
-            equipment={'Drip stand', 'Infusion pump'})
-
-        if iv_anti_htns_delivered:
-
-            # We assume women treated with antihypertensives would no longer be severely hypertensive- meaning they
-            # are not at risk of death from severe gestational hypertension in the PregnancySupervisor event
-            if df.at[individual_id, 'ps_htn_disorders'] == 'severe_gest_htn':
-                df.at[individual_id, 'ps_htn_disorders'] = 'gest_htn'
-
-            # We dont assume antihypertensives convert severe pre-eclampsia/eclampsia to a more mild version of the
-            # disease (as the disease is multi-system and hypertension is only one contributing factor to mortality) but
-            # instead use this property to reduce risk of acute death from this episode of disease
-            if (df.at[individual_id, 'ps_htn_disorders'] == 'severe_pre_eclamp') or (df.at[individual_id,
-                                                                                           'ps_htn_disorders'] ==
-                                                                                     'eclampsia'):
-                df.at[individual_id, 'ac_iv_anti_htn_treatment'] = True
-
-    def treatment_for_severe_pre_eclampsia_or_eclampsia(self, individual_id, hsi_event):
-        """
-        This function contains initiation of intravenous magnesium sulphate medication for women with severely
-        pre-eclampsia/eclampsia It is called by HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare for women who
-        have been admitted with those conditions
-        :param individual_id: individual_id
-        :param hsi_event: HSI event in which the function has been called
-        """
-        df = self.sim.population.props
-        l_params = self.sim.modules['Labour'].current_parameters
-
-        mag_sulph_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='mgso4', hsi_event=hsi_event,
-            q_param=[l_params['prob_hcw_avail_anticonvulsant'], l_params['mean_hcw_competence_hp']],
-            cons=self.item_codes_preg_consumables['magnesium_sulfate'],
-            opt_cons=self.item_codes_preg_consumables['eclampsia_management_optional'],
-            equipment={'Drip stand', 'Infusion pump'})
-
-        if mag_sulph_delivered:
-            df.at[individual_id, 'ac_mag_sulph_treatment'] = True
-
-    def antibiotics_for_prom(self, individual_id, hsi_event):
-        """
-        This function contains initiation of antibiotics for women with who have been admitted following premature
-        rupture of membranes .It is called by HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare
-        :param individual_id: individual_id
-        :param hsi_event: HSI event in which the function has been called
-        """
-        df = self.sim.population.props
-        l_params = self.sim.modules['Labour'].current_parameters
-
-        abx_prom_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self, int_name='abx_for_prom', hsi_event=hsi_event,
-            q_param=[l_params['prob_hcw_avail_iv_abx'], l_params['mean_hcw_competence_hp']],
-            cons=self.item_codes_preg_consumables['abx_for_prom'],
-            opt_cons=self.item_codes_preg_consumables['iv_drug_equipment'],
-            equipment={'Drip stand', 'Infusion pump'})
-
-        if abx_prom_delivered:
-            df.at[individual_id, 'ac_received_abx_for_prom'] = True
-
-    def ectopic_pregnancy_treatment_doesnt_run(self, hsi_event):
-        """
-        This function is called within HSI_CareOfWomenDuringPregnancy_TreatmentForEctopicPregnancy if the event cannot
-        run/the intervention cannot be delivered. This ensures that women with ectopic pregnancies that haven't ruptured
-        will experience rupture and risk of death without treatment
-        :param hsi_event: HSI event in which the function has been called
-        """
-        individual_id = hsi_event.target
-        df = self.sim.population.props
-        params = self.current_parameters
-
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_TreatmentForEctopicPregnancy: did not run')
-
-        from tlo.methods.pregnancy_supervisor import EctopicPregnancyRuptureEvent
-
-        # If this event cannot run we ensure all women will eventually experience rupture due to untreated ectopic
-        if df.at[individual_id, 'ps_ectopic_pregnancy'] == 'not_ruptured':
-            self.sim.schedule_event(
-                EctopicPregnancyRuptureEvent(
-                    self.sim.modules['PregnancySupervisor'], individual_id
-                ),
-                self.sim.date + DateOffset(days=params['days_to_rupture_ectopic_untreated'])
-            )
-
-    def calculate_beddays(self, individual_id):
-        """
-        This function is called by HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare to calculate the number of
-        beddays required by a women following admission. This is determined according to the reason for her admission
-        and her gestation
-        :param individual_id: individual_id
-        :return:
-        """
-        df = self.sim.population.props
-        mother = df.loc[individual_id]
-        params = self.current_parameters
-
-        # Women with abruption, praevia or chorioamnionitis prior to 28 weeks will not be delivered until they have
-        # reached that gestation
-        if ((mother.ps_placental_abruption or
-             (mother.ps_placenta_praevia and (mother.ps_antepartum_haemorrhage == 'severe')) or
-             mother.ps_chorioamnionitis) and
-            (mother.ps_gestational_age_in_weeks < 28)):
-            beddays = int((28 * 7) - (mother.ps_gestational_age_in_weeks * 7))
-
-        # Similarly more mild bleeding or PROM without infection occuring prior to 37 weeks will not be delivered until
-        # they have reached that gestation
-        elif ((mother.ps_placenta_praevia and (mother.ps_antepartum_haemorrhage == 'mild_moderate')) or
-              (mother.ps_premature_rupture_of_membranes and not mother.ps_chorioamnionitis)) and \
-             (mother.ps_gestational_age_in_weeks < 37):
-            beddays = int((37 * 7) - (mother.ps_gestational_age_in_weeks * 7))
-
-        else:
-            beddays = params['beddays_default']
-
-        return beddays
-
-
-class HSI_CareOfWomenDuringPregnancy_FirstAntenatalCareContact(HSI_Event, IndividualScopeEventMixin):
-    """ This is the  HSI_CareOfWomenDuringPregnancy_FirstAntenatalCareContact which represents the first routine
-    antenatal care contact (ANC1). It is scheduled by the PregnancySupervisor Event for women who choose to seek
-    routine antenatal care during their pregnancy. It is recommended that this visit occur before 12 weeks gestation.
-    This event delivers the interventions to women which are part of ANC1. Additionally interventions that should be
-    offered in the early ANC contacts are provided to women who present to ANC1 later in their pregnancy. Scheduling
-    the next ANC contact in the occurs during this HSI along with admission to antenatal inpatient ward in the
-    case of complications """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.TREATMENT_ID = 'AntenatalCare_Outpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'AntenatalFirst': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.module.current_parameters
-
-        # Calculate when this woman should return for her next visit
-        gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-
-        # Check this visit can run
-        can_anc1_run = self.module.check_anc1_can_run(person_id, gest_age_next_contact)
-
-        if can_anc1_run:
-            self.module.anc_counter[1] += 1
-
-            # store GA at first visit
-            mni[person_id]['ga_anc_one'] = df.at[person_id, 'ps_gestational_age_in_weeks']
-
-            # We add a visit to a rolling total of ANC visits in this pregnancy
-            df.at[person_id, 'ac_total_anc_visits_current_pregnancy'] += 1
-
-            #  =================================== INTERVENTIONS ====================================================
-            # Add equipment used during first ANC visit not directly related to interventions
-            self.add_equipment(self.healthcare_system.equipment.from_pkg_names('ANC'))
-            self.add_equipment(
-                {'Height Pole (Stadiometer)', 'MUAC tape',
-                 'Ultrasound, combined 2/4 pole interferential with vacuum and dual frequency 1-3MHZ',
-                 'Ultrasound quality control'})
-
-            # First all women, regardless of ANC contact or gestation, undergo urine and blood pressure measurement
-            # and depression screening
-            self.module.screening_interventions_delivered_at_every_contact(hsi_event=self)
-
-            # Next, all women attending their first ANC receive the following interventions, regardless of gestational
-            # age at presentation
-            self.module.iron_and_folic_acid_supplementation(hsi_event=self)
-            self.module.balance_energy_and_protein_supplementation(hsi_event=self)
-            self.module.insecticide_treated_bed_net(hsi_event=self)
-            self.module.tb_screening(hsi_event=self)
-            self.module.hiv_testing(hsi_event=self)
-            self.module.hep_b_testing(hsi_event=self)
-            self.module.syphilis_screening_and_treatment(hsi_event=self)
-            self.module.point_of_care_hb_testing(hsi_event=self)
-            self.module.tetanus_vaccination(hsi_event=self)
-
-            # If the woman presents after 20 weeks she is provided interventions she has missed by presenting late
-            if mother.ps_gestational_age_in_weeks > params['anc_gestational_age_weeks_anc2']-1:
-                self.add_equipment({'Stethoscope, foetal, monaural, Pinard, plastic'})
-                self.module.point_of_care_hb_testing(hsi_event=self)
-                self.module.albendazole_administration(hsi_event=self)
-                self.module.iptp_administration(hsi_event=self)
-                self.module.calcium_supplementation(hsi_event=self)
-
-            # Any women presenting for ANC1 after 26 week are also required to have a GDM screen
-            if mother.ps_gestational_age_in_weeks >= params['anc_gestational_age_weeks_anc3']:
-                self.module.gdm_screening(hsi_event=self)
-
-            # Then we determine if this woman will return for her next ANC visit
-            if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc8']:
-                self.module.antenatal_care_scheduler(person_id, visit_to_be_scheduled=2,
-                                                     recommended_gestation_next_anc=gest_age_next_contact)
-
-            # If the woman has had any complications detected during ANC she is admitted for treatment to be initiated
-            if df.at[person_id, 'ac_to_be_admitted']:
-                self.module.schedule_admission(person_id)
-
-            return  # return nothing implies that the footprint used matches the EXPECTED_APPT_FOOTPRINT
-
-        else:
-            # return a blank footprint as the appointment could not run as intended
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_FirstAntenatalCareVisit: did not run')
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_FirstAntenatalCareVisit: cannot not run with '
-                                         'this configuration')
-
-
-class HSI_CareOfWomenDuringPregnancy_SecondAntenatalCareContact(HSI_Event, IndividualScopeEventMixin):
-    """This is the  HSI_CareOfWomenDuringPregnancy_SecondAntenatalCareContact which represents the second routine
-    antenatal care contact (ANC2). It is scheduled by the HSI_CareOfWomenDuringPregnancy_FirstAntenatalCareContact for
-    women who choose to seek additional ANC after their previous visit. It is recommended that this visit occur at 20
-    weeks gestation. This event delivers the interventions to women which are part of ANC2. Additionally interventions
-    that should be delivered according to a woman's gestational age and position in her ANC schedule are delivered.
-    Finally scheduling the next ANC contact in the occurs during this HSI along with admission to antenatal inpatient
-    ward in the case of complications"""
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.TREATMENT_ID = 'AntenatalCare_Outpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'ANCSubsequent': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-        params = self.module.current_parameters
-
-        # Run the check
-        gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-        can_anc_run = self.module.check_subsequent_anc_can_run(individual_id=person_id,
-                                                               this_visit_number=2,
-                                                               gest_age_next_contact=gest_age_next_contact)
-
-        if can_anc_run:
-            self.module.anc_counter[2] += 1
-            df.at[person_id, 'ac_total_anc_visits_current_pregnancy'] += 1
-
-            #  =================================== INTERVENTIONS ====================================================
-            # Add equipment used during  ANC visit not directly related to interventions
-            self.add_equipment(self.healthcare_system.equipment.from_pkg_names('ANC'))
-            self.add_equipment(
-                {'Ultrasound, combined 2/4 pole interferential with vacuum and dual frequency 1-3MHZ',
-                 'Ultrasound quality control'})
-
-            # First we administer the interventions all women will receive at this contact regardless of
-            # gestational age
-            self.module.interventions_delivered_each_visit_from_anc2(hsi_event=self)
-            self.module.tetanus_vaccination(hsi_event=self)
-
-            # And we schedule the next ANC appointment
-            if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc8']:
-                self.module.antenatal_care_scheduler(person_id, visit_to_be_scheduled=3,
-                                                     recommended_gestation_next_anc=gest_age_next_contact)
-
-            # Then we administer interventions that are due to be delivered at this woman's gestational age, which may
-            # be in addition to intervention delivered in ANC2
-            if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc3']:
-                self.module.albendazole_administration(hsi_event=self)
-                self.module.iptp_administration(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc4']:
-                self.module.iptp_administration(hsi_event=self)
-                self.module.gdm_screening(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc5']:
-                self.module.iptp_administration(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc6']:
-                self.module.iptp_administration(hsi_event=self)
-                self.module.hep_b_testing(hsi_event=self)
-                self.module.syphilis_screening_and_treatment(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc7']:
-                self.module.point_of_care_hb_testing(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc8']:
-                self.module.iptp_administration(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks >= params['anc_gestational_age_weeks_anc8']:
-                pass
-
-            if df.at[person_id, 'ac_to_be_admitted']:
-                self.module.schedule_admission(person_id)
-
-            return  # return nothing implies that the footprint used matches the EXPECTED_APPT_FOOTPRINT
-
-        else:
-            # return a blank footprint as the appointment could not run as intended
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_SecondAntenatalCareVisit: did not run')
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_SecondAntenatalCareVisit: cannot not run with '
-                                         'this configuration')
-
-
-class HSI_CareOfWomenDuringPregnancy_ThirdAntenatalCareContact(HSI_Event, IndividualScopeEventMixin):
-    """This is the  HSI_CareOfWomenDuringPregnancy_ThirdAntenatalCareContact which represents the third routine
-    antenatal care contact (ANC3). It is scheduled by the HSI_CareOfWomenDuringPregnancy_SecondAntenatalCareContact for
-    women who choose to seek additional ANC after their previous visit. It is recommended that this visit occur at 26
-    weeks gestation. This event delivers the interventions to women which are part of ANC3. Additionally interventions
-    that should be delivered according to a woman's gestational age and position in her ANC schedule are delivered.
-    Finally scheduling the next ANC contact in the occurs during this HSI along with admission to antenatal inpatient
-    ward in the case of complications"""
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.TREATMENT_ID = 'AntenatalCare_Outpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'ANCSubsequent': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-        params = self.module.current_parameters
-
-        # Run the check
-        gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-        can_anc_run = self.module.check_subsequent_anc_can_run(person_id, 3, gest_age_next_contact)
-
-        if can_anc_run:
-            self.module.anc_counter[3] += 1
-            df.at[person_id, 'ac_total_anc_visits_current_pregnancy'] += 1
-
-            #  =================================== INTERVENTIONS ====================================================
-            self.add_equipment(self.healthcare_system.equipment.from_pkg_names('ANC'))
-
-            gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-            self.module.interventions_delivered_each_visit_from_anc2(hsi_event=self)
-
-            if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc8']:
-                self.module.antenatal_care_scheduler(person_id, visit_to_be_scheduled=4,
-                                                     recommended_gestation_next_anc=gest_age_next_contact)
-
-            if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc4']:
-                self.module.iptp_administration(hsi_event=self)
-                self.module.gdm_screening(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc5']:
-                self.module.iptp_administration(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc6']:
-                self.module.iptp_administration(hsi_event=self)
-                self.module.hep_b_testing(hsi_event=self)
-                self.module.syphilis_screening_and_treatment(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc7']:
-                self.module.point_of_care_hb_testing(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc8']:
-                self.module.iptp_administration(hsi_event=self)
-
-            if df.at[person_id, 'ac_to_be_admitted']:
-                self.module.schedule_admission(person_id)
-
-            return  # return nothing implies that the footprint used matches the EXPECTED_APPT_FOOTPRINT
-
-        else:
-            # return a blank footprint as the appointment could not run as intended
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_ThirdAntenatalCareContact: did not run')
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_ThirdAntenatalCareContact: cannot not run '
-                                         'with this configuration')
-
-
-class HSI_CareOfWomenDuringPregnancy_FourthAntenatalCareContact(HSI_Event, IndividualScopeEventMixin):
-    """This is the  HSI_CareOfWomenDuringPregnancy_FourthAntenatalCareContact which represents the fourth routine
-    antenatal care contact (ANC4). It is scheduled by the HSI_CareOfWomenDuringPregnancy_ThirdAntenatalCareContact for
-    women who choose to seek additional ANC after their previous visit. It is recommended that this visit occur at 30
-    weeks gestation. This event delivers the interventions to women which are part of ANC4. Additionally interventions
-    that should be delivered according to a woman's gestational age and position in her ANC schedule are delivered.
-    Finally scheduling the next ANC contact in the occurs during this HSI along with admission to antenatal inpatient
-    ward in the case of complications"""
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.TREATMENT_ID = 'AntenatalCare_Outpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'ANCSubsequent': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-        params = self.module.current_parameters
-
-        # Run the check
-        gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-        can_anc_run = self.module.check_subsequent_anc_can_run(person_id, 4, gest_age_next_contact)
-
-        if can_anc_run:
-            self.module.anc_counter[4] += 1
-            df.at[person_id, 'ac_total_anc_visits_current_pregnancy'] += 1
-
-            #  =================================== INTERVENTIONS ====================================================
-            self.add_equipment(self.healthcare_system.equipment.from_pkg_names('ANC'))
-
-            gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-            self.module.interventions_delivered_each_visit_from_anc2(hsi_event=self)
-
-            if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc8']:
-                self.module.antenatal_care_scheduler(person_id, visit_to_be_scheduled=5,
-                                                     recommended_gestation_next_anc=gest_age_next_contact)
-
-            if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc5']:
-                self.module.iptp_administration(hsi_event=self)
-
-            elif df.at[person_id, 'ps_gestational_age_in_weeks'] < params['anc_gestational_age_weeks_anc6']:
-                self.module.iptp_administration(hsi_event=self)
-                self.module.hep_b_testing(hsi_event=self)
-                self.module.syphilis_screening_and_treatment(hsi_event=self)
-
-            elif df.at[person_id, 'ps_gestational_age_in_weeks'] < params['anc_gestational_age_weeks_anc7']:
-                self.module.point_of_care_hb_testing(hsi_event=self)
-
-            elif df.at[person_id, 'ps_gestational_age_in_weeks'] < params['anc_gestational_age_weeks_anc8']:
-                self.module.iptp_administration(hsi_event=self)
-
-            if df.at[person_id, 'ac_to_be_admitted']:
-                self.module.schedule_admission(person_id)
-
-            return  # return nothing implies that the footprint used matches the EXPECTED_APPT_FOOTPRINT
-
-        else:
-            # return a blank footprint as the appointment could not run as intended
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_FourthAntenatalCareContact: did not run')
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_FourthAntenatalCareContact: cannot not run '
-                                         'with this configuration')
-
-
-class HSI_CareOfWomenDuringPregnancy_FifthAntenatalCareContact(HSI_Event, IndividualScopeEventMixin):
-    """This is the  HSI_CareOfWomenDuringPregnancy_FifthAntenatalCareContact which represents the fifth routine
-    antenatal care contact (ANC5). It is scheduled by the HSI_CareOfWomenDuringPregnancy_FourthAntenatalCareContact for
-    women who choose to seek additional ANC after their previous visit. It is recommended that this visit occur at 34
-    weeks gestation. This event delivers the interventions to women which are part of ANC5. Additionally, interventions
-    that should be delivered according to a woman's gestational age and position in her ANC schedule are delivered.
-    Finally scheduling the next ANC contact in the occurs during this HSI along with admission to antenatal inpatient
-    ward in the case of complications"""
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.TREATMENT_ID = 'AntenatalCare_Outpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'ANCSubsequent': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-        params = self.module.current_parameters
-
-        # Run the check
-        gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-        can_anc_run = self.module.check_subsequent_anc_can_run(person_id, 5, gest_age_next_contact)
-
-        if can_anc_run:
-            self.module.anc_counter[5] += 1
-            df.at[person_id, 'ac_total_anc_visits_current_pregnancy'] += 1
-
-            #  =================================== INTERVENTIONS ===================================================
-            self.add_equipment(self.healthcare_system.equipment.from_pkg_names('ANC'))
-            self.add_equipment(
-                {'Ultrasound, combined 2/4 pole interferential with vacuum and dual frequency 1-3MHZ',
-                 'Ultrasound quality control'})
-
-            gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-            self.module.interventions_delivered_each_visit_from_anc2(hsi_event=self)
-
-            if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc8']:
-                self.module.antenatal_care_scheduler(person_id, visit_to_be_scheduled=6,
-                                                     recommended_gestation_next_anc=gest_age_next_contact)
-
-            if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc6']:
-                self.module.iptp_administration(hsi_event=self)
-                self.module.hep_b_testing(hsi_event=self)
-                self.module.syphilis_screening_and_treatment(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc7']:
-                self.module.point_of_care_hb_testing(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc8']:
-                self.module.iptp_administration(hsi_event=self)
-
-            if df.at[person_id, 'ac_to_be_admitted']:
-                self.module.schedule_admission(person_id)
-
-            return  # return nothing implies that the footprint used matches the EXPECTED_APPT_FOOTPRINT
-
-        else:
-            # return a blank footprint as the appointment could not run as intended
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_FifthAntenatalCareContact: did not run')
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_FifthAntenatalCareContact: cannot not run '
-                                         'with this configuration')
-
-
-class HSI_CareOfWomenDuringPregnancy_SixthAntenatalCareContact(HSI_Event, IndividualScopeEventMixin):
-    """This is the  HSI_CareOfWomenDuringPregnancy_SixthAntenatalCareContact which represents the sixth routine
-    antenatal care contact (ANC6). It is scheduled by the HSI_CareOfWomenDuringPregnancy_FifthAntenatalCareContact for
-    women who choose to seek additional ANC after their previous visit. It is recommended that this visit occur at 36
-    weeks gestation. This event delivers the interventions to women which are part of ANC6. Additionally, interventions
-    that should be delivered according to a woman's gestational age and position in her ANC schedule are delivered.
-    Finally scheduling the next ANC contact in the occurs during this HSI along with admission to antenatal inpatient
-    ward in the case of complications"""
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.TREATMENT_ID = 'AntenatalCare_Outpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'ANCSubsequent': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-        params = self.module.current_parameters
-
-
-        # Run the check
-        gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-        can_anc_run = self.module.check_subsequent_anc_can_run(person_id, 6, gest_age_next_contact)
-
-        if can_anc_run:
-            self.module.anc_counter[6] += 1
-            df.at[person_id, 'ac_total_anc_visits_current_pregnancy'] += 1
-
-            gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-
-            #  =================================== INTERVENTIONS ====================================================
-            self.add_equipment({'Weighing scale', 'Measuring tapes',
-                                   'Stethoscope, foetal, monaural, Pinard, plastic'})
-
-            self.module.interventions_delivered_each_visit_from_anc2(hsi_event=self)
-
-            if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc8']:
-                self.module.antenatal_care_scheduler(person_id, visit_to_be_scheduled=7,
-                                                     recommended_gestation_next_anc=gest_age_next_contact)
-
-            if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc7']:
-                self.module.point_of_care_hb_testing(hsi_event=self)
-
-            elif mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc8']:
-                self.module.iptp_administration(hsi_event=self)
-
-            if df.at[person_id, 'ac_to_be_admitted']:
-                self.module.schedule_admission(person_id)
-
-            return  # return nothing implies that the footprint used matches the EXPECTED_APPT_FOOTPRINT
-
-        else:
-            # return a blank footprint as the appointment could not run as intended
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_SixthAntenatalCareContact: did not run')
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_SixthAntenatalCareContact: cannot not run with'
-                                         'this configuration')
-
-
-class HSI_CareOfWomenDuringPregnancy_SeventhAntenatalCareContact(HSI_Event, IndividualScopeEventMixin):
-    """"This is the  HSI_CareOfWomenDuringPregnancy_SeventhAntenatalCareContact which represents the seventh routine
-    antenatal care contact (ANC7). It is scheduled by the HSI_CareOfWomenDuringPregnancy_SixthAntenatalCareContact for
-    women who choose to seek additional ANC after their previous visit. It is recommended that this visit occur at 36
-    weeks gestation. This event delivers the interventions to women which are part of ANC7. Additionally, interventions
-    that should be delivered according to a woman's gestational age and position in her ANC schedule are delivered.
-    Finally scheduling the next ANC contact in the occurs during this HSI along with admission to antenatal inpatient
-    ward in the case of complications"""
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.TREATMENT_ID = 'AntenatalCare_Outpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'ANCSubsequent': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-        params = self.module.current_parameters
-
-        # Run the check
-        gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-        can_anc_run = self.module.check_subsequent_anc_can_run(person_id, 7, gest_age_next_contact)
-
-        if can_anc_run:
-            self.module.anc_counter[7] += 1
-            df.at[person_id, 'ac_total_anc_visits_current_pregnancy'] += 1
-
-            #  =================================== INTERVENTIONS ====================================================
-            self.add_equipment(self.healthcare_system.equipment.from_pkg_names('ANC'))
-
-            gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-            self.module.interventions_delivered_each_visit_from_anc2(hsi_event=self)
-
-            if mother.ps_gestational_age_in_weeks < params['anc_gestational_age_weeks_anc8']:
-                self.module.iptp_administration(hsi_event=self)
-                self.module.antenatal_care_scheduler(person_id, visit_to_be_scheduled=8,
-                                                     recommended_gestation_next_anc=gest_age_next_contact)
-
-            if df.at[person_id, 'ac_to_be_admitted']:
-                self.module.schedule_admission(person_id)
-
-            return  # return nothing implies that the footprint used matches the EXPECTED_APPT_FOOTPRINT
-
-        else:
-            # return a blank footprint as the appointment could not run as intended
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_SeventhAntenatalCareContact: did not run')
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_SeventhAntenatalCareContact: cannot not run'
-                                         ' with this configuration')
-
-
-class HSI_CareOfWomenDuringPregnancy_EighthAntenatalCareContact(HSI_Event, IndividualScopeEventMixin):
-    """This is the  HSI_CareOfWomenDuringPregnancy_EighthAntenatalCareContact which represents the eighth routine
-    antenatal care contact (ANC8). It is scheduled by the HSI_CareOfWomenDuringPregnancy_SeventhAntenatalCareContact for
-    women who choose to seek additional ANC after their previous visit. It is recommended that this visit occur at 36
-    weeks gestation. This event delivers the interventions to women which are part of ANC8. Additionally, interventions
-    that should be delivered according to a woman's gestational age and position in her ANC schedule are delivered.
-    Finally scheduling the next ANC contact in the occurs during this HSI along with admission to antenatal inpatient
-    ward in the case of complications."""
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.TREATMENT_ID = 'AntenatalCare_Outpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'ANCSubsequent': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-
-        # Run the check
-        gest_age_next_contact = self.module.determine_gestational_age_for_next_contact(person_id)
-        can_anc_run = self.module.check_subsequent_anc_can_run(person_id, 8, gest_age_next_contact)
-
-        if can_anc_run:
-            self.module.anc_counter[8] += 1
-            df.at[person_id, 'ac_total_anc_visits_current_pregnancy'] += 1
-
-            self.add_equipment(self.healthcare_system.equipment.from_pkg_names('ANC'))
-
-            self.module.interventions_delivered_each_visit_from_anc2(hsi_event=self)
-
-            if df.at[person_id, 'ac_to_be_admitted']:
-                self.module.schedule_admission(person_id)
-
-            return  # return nothing implies that the footprint used matches the EXPECTED_APPT_FOOTPRINT
-
-        else:
-            # return a blank footprint as the appointment could not run as intended
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_EighthAntenatalCareContact: did not run')
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_EighthAntenatalCareContact: cannot not run'
-                                         ' with this configuration')
-
-
-class HSI_CareOfWomenDuringPregnancy_FocusedANCVisit(HSI_Event, IndividualScopeEventMixin):
-    """
-     This is HSI_CareOfWomenDuringPregnancy_FocusedANCVisit which is scheduled by the PregnancySupervisor if the
-     parameter 'anc_service_structure' == 4. This HSI replicates the ANC service structured used within Malawi prior
-     to 2016. We use this HSI to replicate the Focused ANC service structure (4 visits at approx 16, 22, 30, 36 weeks)
-     within some analyses as the scheduled of interventions per visit is different from the ANC8 structure. This event
-     represents all four ANC visits.
-     """
-    def __init__(self, module, person_id, visit_number):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.visit_number = visit_number
-
-        self.TREATMENT_ID = 'AntenatalCare_Outpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({('AntenatalFirst' if (self.visit_number == 1)
-                                                                  else 'ANCSubsequent'): 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-        params = self.module.parameters
-
-        # First we determine at what point in this woman's pregnancy should she return for another visit
-        if mother.ps_gestational_age_in_weeks < params['focused_anc_gestational_age_weeks_visit2']:
-            recommended_gestation_next_anc = params['focused_anc_gestational_age_weeks_visit2']
-        elif (params['focused_anc_gestational_age_weeks_visit2'] <=
-              mother.ps_gestational_age_in_weeks < params['focused_anc_gestational_age_weeks_visit3']):
-            recommended_gestation_next_anc = params['focused_anc_gestational_age_weeks_visit3']
-        elif (params['focused_anc_gestational_age_weeks_visit3'] <=
-              mother.ps_gestational_age_in_weeks < params['focused_anc_gestational_age_weeks_visit4']):
-            recommended_gestation_next_anc = params['focused_anc_gestational_age_weeks_visit4']
-        else:
-            recommended_gestation_next_anc = params['gestational_age_weeks_upper_bound']
-
-        # We calculate the difference between today's date and the date this event should run
-        if self.visit_number == 1:
-            date_difference = self.sim.date - df.at[person_id, 'ps_date_of_anc1']
-        else:
-            date_difference = self.sim.date - df.at[person_id, 'ac_date_next_contact']
-
-        # Only women who are alive, still pregnant, not in labour, less than a week 'over due' for the event, have
-        # attended less than four visits and are greater than 7 weeks pregnant will undergo the HSI
-        if (
-            not df.at[person_id, 'is_alive'] or
-            not df.at[person_id, 'is_pregnant'] or
-            df.at[person_id, 'la_currently_in_labour'] or
-            (date_difference > pd.to_timedelta(7, unit='D')) or
-            (df.at[person_id, 'ac_total_anc_visits_current_pregnancy'] >= 4) or
-            (df.at[person_id, 'ps_gestational_age_in_weeks'] < 7) or
-            self.visit_number > 4 or
-            self.visit_number != (df.at[person_id, 'ac_total_anc_visits_current_pregnancy'] + 1)
-        ):
-            # return blank footprint as the appointment did not run as intended.
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-        # Women who are inpatients at the time the HSI should run will return at the next recommended point in
-        # pregnancy
-        elif df.at[person_id, 'hs_is_inpatient'] and (df.at[person_id, 'ps_gestational_age_in_weeks'] < 37):
-            weeks_due_next_visit = int(recommended_gestation_next_anc - df.at[person_id, 'ps_gestational_age_in_weeks'])
-            visit_date = self.sim.date + DateOffset(weeks=weeks_due_next_visit)
-            self.sim.modules['HealthSystem'].schedule_hsi_event(self, priority=0,
-                                                                topen=visit_date,
-                                                                tclose=visit_date + DateOffset(days=7))
-
-            if self.visit_number == 1:
-                df.at[person_id, 'ps_date_of_anc1'] = visit_date
-            else:
-                df.at[person_id, 'ac_date_next_contact'] = visit_date
-
-            # return blank footprint as the appointment did not run as intended.
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-        else:
-            self.module.anc_counter[self.visit_number] += 1
-
-            # updated mni with GA at first visit
-            if self.visit_number == 1:
-                mni[person_id]['ga_anc_one'] = df.at[person_id, 'ps_gestational_age_in_weeks']
-
-            # We add a visit to a rolling total of ANC visits in this pregnancy used for logging
-            df.at[person_id, 'ac_total_anc_visits_current_pregnancy'] += 1
-
-            # Next interventions are delivered according to gestational age and visit number
-            self.module.screening_interventions_delivered_at_every_contact(hsi_event=self)
-            self.module.iron_and_folic_acid_supplementation(hsi_event=self)
-            self.module.iptp_administration(hsi_event=self)
-
-            if self.visit_number == 1:
-                self.module.tb_screening(hsi_event=self)
-                self.module.hiv_testing(hsi_event=self)
-                self.module.syphilis_screening_and_treatment(hsi_event=self)
-                self.module.point_of_care_hb_testing(hsi_event=self)
-                self.module.tetanus_vaccination(hsi_event=self)
-
-            elif (self.visit_number == 2) or ((mother.ps_gestational_age_in_weeks > 20) and (self.visit_number == 1)):
-                self.module.albendazole_administration(hsi_event=self)
-                self.module.tetanus_vaccination(hsi_event=self)
-
-            elif self.visit_number == 3 or ((mother.ps_gestational_age_in_weeks > 30) and (self.visit_number == 1)):
-                self.module.point_of_care_hb_testing(hsi_event=self)
-
-            # Following this the woman's next visit is scheduled (if she hasn't already attended 4 visits)
-            if self.visit_number < 4:
-
-                # update the visit number for the event scheduling
-                self.visit_number = self.visit_number + 1
-
-                # schedule the next event
-                self.module.antenatal_care_scheduler(individual_id=person_id,
-                                                     visit_to_be_scheduled=self.visit_number,
-                                                     recommended_gestation_next_anc=recommended_gestation_next_anc)
-
-            # If the woman has had any complications detected during ANC she is admitted for treatment to be initiated
-            if df.at[person_id, 'ac_to_be_admitted']:
-                self.module.schedule_admission(person_id)
-
-
-class HSI_CareOfWomenDuringPregnancy_PresentsForInductionOfLabour(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is HSI_CareOfWomenDuringPregnancy_PresentsForInductionOfLabour. It is schedule by the PregnancySupervisor Event
-    for women who present to the health system for induction as their labour has progressed longer than expected.
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.TREATMENT_ID = 'AntenatalCare_Inpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({})
-        self.BEDDAYS_FOOTPRINT = self.make_beddays_footprint({'maternity_bed': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-
-        # If the woman is no longer alive, pregnant is in labour or is an inpatient already then the event doesnt run
-        if not df.at[person_id, 'is_alive'] or not df.at[person_id, 'is_pregnant'] or \
-           df.at[person_id, 'la_currently_in_labour'] or df.at[person_id, 'hs_is_inpatient']:
-            return
-
-        # We set this admission property to show shes being admitted for induction of labour and hand her over to the
-        # labour events
-        df.at[person_id, 'ac_admitted_for_immediate_delivery'] = 'induction_now'
-        logger.debug(key='message', data=f'Mother {person_id} will move to labour ward for '
-                                         f'{df.at[person_id, "ac_admitted_for_immediate_delivery"]} today')
-
-        self.sim.schedule_event(LabourOnsetEvent(self.sim.modules['Labour'], person_id), self.sim.date)
-
-
-class HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare. This HSI can be scheduled by any of the ANC HSIs
-    for women who have been identified as having complications or by HSI_CareOfWomenDuringPregnancy_
-    MaternalEmergencyAssessment or HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientFollowUp.This HSI represents the
-    antenatal ward which would deliver care to women experiencing complications associated with their pregnancy
-    including anaemia, hypertension, gestational diabetes, antepartum haemorrhage, premature rupture of membranes or
-    chorioamnionitis. For women whom delivery is indicated as part of treatment for a complications they are scheduled
-    to the LabourOnset Event
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.TREATMENT_ID = 'AntenatalCare_Inpatient'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({})
-        self.ACCEPTED_FACILITY_LEVEL = '1b'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        params = self.module.current_parameters
-        mother = df.loc[person_id]
-        mni = self.sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-        # Define beddays, must be accessed outside of init because of parameter access
-        beddays = self.module.calculate_beddays(person_id)
-        self.BEDDAYS_FOOTPRINT = self.make_beddays_footprint({'maternity_bed': beddays})
-
-        if not mother.is_alive:
-            return
-
-        if not (mother.is_pregnant and not mother.la_currently_in_labour and not mother.hs_is_inpatient):
-            return
-
-        # store the GA at which CS will most likely be scheduled for in those for which it is indicated
-        assumed_weeks_till_delivery = params['delivery_ga_weeks_cs']
-
-        # The event represents inpatient care delivered within the antenatal ward at a health facility. Therefore
-        # it is assumed that women with a number of different complications could be sent to this HSI for treatment.
-
-        # ================================= INITIATE TREATMENT FOR ANAEMIA ========================================
-        # Women who are referred from ANC or an outpatient appointment following point of care Hb which detected
-        # anaemia first have a full blood count test to determine the severity of their anaemia
-        if mother.ps_anaemia_in_pregnancy != 'none':
-
-            # This test returns one of a number of possible outcomes as seen below...
-            fbc_result = self.module.full_blood_count_testing(self)
-            if fbc_result not in ('none', 'mild', 'moderate', 'severe'):
-                logger.info(key='error', data='FBC result error')
-
-            # If the FBC detected non severe anaemia (Hb >7) she is treated
-            if fbc_result in ('mild', 'moderate'):
-
-                # Women are started on daily iron and folic acid supplementation (if they are not already receiving
-                # supplements) as treatment for mild/moderate anaemia
-                if not mother.ac_receiving_iron_folic_acid:
-                    self.module.iron_and_folic_acid_supplementation(self)
-
-            elif fbc_result == 'severe':
-                # In the case of severe anaemia (Hb <7) then, in addition to the above treatments, this woman
-                # should receive a blood transfusion to correct her anaemia
-                self.module.antenatal_blood_transfusion(person_id, self)
-                if not mother.ac_receiving_iron_folic_acid:
-                    self.module.iron_and_folic_acid_supplementation(self)
-
-            if fbc_result in ('mild', 'moderate', 'severe'):
-                # Women treated for anaemia will need follow up to ensure the treatment has been effective. Clinical
-                # guidelines suggest follow up one month after treatment
-
-                # To avoid issues with scheduling of events we assume women who are not scheduled to return to
-                # routine ANC OR their next ANC appointment is more than a month away will be asked to routine for
-                # follow up
-                follow_up_date = self.sim.date + DateOffset(days=params['follow_up_days_anaemia'])
-                if (pd.isnull(mother.ac_date_next_contact) or
-                    ((mother.ac_date_next_contact - self.sim.date) >
-                     pd.to_timedelta(params['follow_up_days_anaemia'], unit='D'))):
-
-                    outpatient_checkup = HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfAnaemia(
-                        self.sim.modules['CareOfWomenDuringPregnancy'], person_id=person_id)
-
-                    self.sim.modules['HealthSystem'].schedule_hsi_event(outpatient_checkup, priority=0,
-                                                                        topen=follow_up_date,
-                                                                        tclose=follow_up_date + DateOffset(days=7))
-
-        # ======================== INITIATE TREATMENT FOR GESTATIONAL DIABETES (case management) ==================
-        # Women admitted with gestational diabetes are given dietary and exercise advice as first line treatment
-        if (mother.ps_gest_diab == 'uncontrolled') and (mother.ac_gest_diab_on_treatment == 'none'):
-            df.at[person_id, 'ac_gest_diab_on_treatment'] = 'diet_exercise'
-            df.at[person_id, 'ps_gest_diab'] = 'controlled'
-
-            # We then schedule GestationalDiabetesGlycaemicControlEvent which determines if this treatment will be
-            # effective in controlling this woman's blood sugar prior to her next check up
-            from tlo.methods.pregnancy_supervisor import GestationalDiabetesGlycaemicControlEvent
-            self.sim.schedule_event(GestationalDiabetesGlycaemicControlEvent(
-                self.sim.modules['PregnancySupervisor'], person_id), self.sim.date +
-                                                        DateOffset(days=params['days_to_glycaemic_control_event']))
-
-            # We then schedule this woman to return for blood sugar testing to evaluate the effectiveness of her
-            # treatment and potentially move to second line treatment
-            check_up_date = self.sim.date + DateOffset(days=params['follow_up_days_gestational_diabetes'])
-
-            outpatient_checkup = HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfGestationalDiabetes(
-                self.sim.modules['CareOfWomenDuringPregnancy'], person_id=person_id)
-            self.sim.modules['HealthSystem'].schedule_hsi_event(outpatient_checkup, priority=0,
-                                                                topen=check_up_date,
-                                                                tclose=check_up_date + DateOffset(days=3))
-
-        # =============================== INITIATE TREATMENT FOR HYPERTENSION =====================================
-        # Treatment delivered to mothers with hypertension is dependent on severity. Women admitted due to more mild
-        # hypertension are started on regular oral antihypertensives therapy (reducing risk of progression to more
-        # severe hypertension)
-
-        if mother.ps_htn_disorders in ('gest_htn', 'mild_pre_eclamp') and not mother.ac_gest_htn_on_treatment:
-            self.module.initiate_maintenance_anti_hypertensive_treatment(person_id, self)
-
-        # Women with severe gestational hypertension are also started on routine oral antihypertensives (if not
-        # already receiving- this will prevent progression once this episode of severe hypertension has been
-        # rectified)
-        elif mother.ps_htn_disorders == 'severe_gest_htn':
-            if not mother.ac_gest_htn_on_treatment:
-                self.module.initiate_maintenance_anti_hypertensive_treatment(person_id, self)
-
-            # In addition, women with more severe disease are given intravenous anti hypertensives to reduce risk
-            # of death
-            self.module.initiate_treatment_for_severe_hypertension(person_id, self)
-
-        # Treatment guidelines dictate that women with severe forms of pre-eclampsia should be admitted for delivery
-        # to reduce risk of death and pregnancy loss
-        elif mother.ps_htn_disorders in ('severe_pre_eclamp', 'eclampsia'):
-
-            # Women are started on oral antihypertensives
-            if not mother.ac_gest_htn_on_treatment:
-                self.module.initiate_maintenance_anti_hypertensive_treatment(person_id, self)
-
-            # And are given intravenous magnesium sulfate which reduces risk of death from eclampsia and reduces a
-            # woman's risk of progressing from severe pre-eclampsia to eclampsia during the intrapartum period
-            self.module.treatment_for_severe_pre_eclampsia_or_eclampsia(person_id,
-                                                                        hsi_event=self)
-            # intravenous antihypertensives are also given
-            self.module.initiate_treatment_for_severe_hypertension(person_id, self)
-
-            # Finally This property stores what type of delivery this woman is being admitted for
-            delivery_mode = ['induction_now', 'avd_now', 'caesarean_now']
-
-            # Mode of delivery is dependent on individual case severity. We use a probability weighted random draw
-            # to determine mode of delivery here
-            if mother.ps_htn_disorders == 'eclampsia':
-                df.at[person_id, 'ac_admitted_for_immediate_delivery'] = self.module.rng.choice(
-                    delivery_mode,  p=params['prob_delivery_modes_ec'])
-
-            elif mother.ps_htn_disorders == 'severe_pre_eclamp':
-                df.at[person_id, 'ac_admitted_for_immediate_delivery'] = self.module.rng.choice(
-                    delivery_mode, p=params['prob_delivery_modes_spe'])
-
-            # Log the indication for any caesarean deliveries
-            if df.at[person_id, 'ac_admitted_for_immediate_delivery'] in ('caesarean_now', 'caesarean_future'):
-                mni[person_id]['cs_indication'] = 'spe_ec'
-
-        # ========================= INITIATE TREATMENT FOR ANTEPARTUM HAEMORRHAGE =================================
-        # Treatment delivered to mothers due to haemorrhage in the antepartum period is dependent on the underlying
-        # etiology of the bleeding (in this model, whether a woman is experiencing a placental abruption or
-        # placenta praevia)
-
-        if mother.ps_antepartum_haemorrhage != 'none':
-            # ---------------------- APH SECONDARY TO PLACENTAL ABRUPTION -----------------------------------------
-            if (mother.ps_placental_abruption and
-                mother.ps_gestational_age_in_weeks >= params['delivery_weeks_placental_abruption']):
-                # Women experiencing placenta abruption at are admitted for immediate
-                # caesarean delivery due to high risk of mortality/morbidity
-                df.at[person_id, 'ac_admitted_for_immediate_delivery'] = 'caesarean_now'
-                mni[person_id]['cs_indication'] = 'an_aph_pa'
-
-            elif (mother.ps_placental_abruption and
-                  mother.ps_gestational_age_in_weeks < params['delivery_weeks_placental_abruption']):
-                df.at[person_id, 'ac_admitted_for_immediate_delivery'] = 'caesarean_future'
-                mni[person_id]['cs_indication'] = 'an_aph_pa'
-                assumed_weeks_till_delivery = params['delivery_weeks_placental_abruption']
-
-            # ---------------------- APH SECONDARY TO PLACENTA PRAEVIA -----------------------------------------
-            if mother.ps_placenta_praevia:
-                # The treatment plan for a woman with placenta praevia is dependent on both the severity of the
-                # bleed and her current gestation at the time of bleeding
-
-                if (((mother.ps_antepartum_haemorrhage == 'severe') and
-                     mother.ps_gestational_age_in_weeks >= params['delivery_weeks_placenta_praevia_severe']) or
-                    (mother.ps_gestational_age_in_weeks >= params['delivery_weeks_placenta_praevia_mild'])):
-                    # Women experiencing severe bleeding are admitted immediately for caesarean section
-                    df.at[person_id, 'ac_admitted_for_immediate_delivery'] = 'caesarean_now'
-                    mni[person_id]['cs_indication'] = 'an_aph_pp'
-
-                elif ((mother.ps_antepartum_haemorrhage == 'severe') and
-                      (mother.ps_gestational_age_in_weeks <= params['delivery_weeks_placenta_praevia_severe'])):
-                    df.at[person_id, 'ac_admitted_for_immediate_delivery'] = 'caesarean_future'
-                    mni[person_id]['cs_indication'] = 'an_aph_pp'
-                    assumed_weeks_till_delivery = params['delivery_weeks_placenta_praevia_severe']
-
-                elif ((mother.ps_antepartum_haemorrhage != 'severe') and
-                      (mother.ps_gestational_age_in_weeks < params['delivery_weeks_placenta_praevia_mild'])):
-                    df.at[person_id, 'ac_admitted_for_immediate_delivery'] = 'caesarean_future'
-                    mni[person_id]['cs_indication'] = 'an_aph_pp'
-                    assumed_weeks_till_delivery = params['delivery_weeks_placenta_praevia_mild']
-
-            if df.at[person_id, 'ac_admitted_for_immediate_delivery'] == 'none':
-                logger.info(key='error', data=f'Mother {person_id} was not admitted for delivery following APH')
-
-        # ===================================== INITIATE TREATMENT FOR PROM =======================================
-        # Treatment for women with premature rupture of membranes is dependent upon a woman's gestational age and if
-        # she also has an infection of membrane surrounding the foetus (the chorion)
-
-        if mother.ps_premature_rupture_of_membranes and not mother.ps_chorioamnionitis:
-            # If the woman has PROM but no infection, she is given prophylactic antibiotics which will reduce
-            # the risk of maternal and neonatal infection
-            self.module.antibiotics_for_prom(person_id, self)
-
-            # Guidelines suggest women over 34 weeks of gestation should be admitted for induction due to
-            # increased risk of morbidity and mortality
-            if mother.ps_gestational_age_in_weeks >= params['delivery_weeks_prom_no_infection']:
-                df.at[person_id, 'ac_admitted_for_immediate_delivery'] = 'induction_now'
-
-            # Otherwise they may stay as an inpatient until their gestation as increased prior to delivery
-            elif mother.ps_gestational_age_in_weeks < params['delivery_weeks_prom_no_infection']:
-                df.at[person_id, 'ac_admitted_for_immediate_delivery'] = 'induction_future'
-                assumed_weeks_till_delivery = params['delivery_weeks_prom_no_infection']
-
-        # ============================== INITIATE TREATMENT FOR CHORIOAMNIONITIS ==================================
-        # Women with chorioamnionitis are admitted for delivery (and will receive antibiotics in the labour module)
-        if mother.ps_chorioamnionitis:
-            if mother.ps_gestational_age_in_weeks >= params['delivery_weeks_chorioamnionitis']:
-                df.at[person_id, 'ac_admitted_for_immediate_delivery'] = 'induction_now'
-
-            elif mother.ps_gestational_age_in_weeks <= params['delivery_weeks_chorioamnionitis']:
-                df.at[person_id, 'ac_admitted_for_immediate_delivery'] = 'induction_future'
-                assumed_weeks_till_delivery = params['delivery_weeks_chorioamnionitis']
-
-        # ======================== ADMISSION FOR DELIVERY (INDUCTION) ========================================
-        # Women for whom immediate delivery is indicated are schedule to move straight to the labour model where
-        # they will have the appropriate properties set and facility delivery at a hospital scheduled (mode of
-        # delivery will match the recommended mode here)
-        if df.at[person_id, 'ac_admitted_for_immediate_delivery'] in ('avd_now', 'induction_now', 'caesarean_now'):
-            self.sim.schedule_event(LabourOnsetEvent(self.sim.modules['Labour'], person_id), self.sim.date)
-
-        # Women who require delivery BUT are not in immediate risk of morbidity/mortality will remain as
-        # inpatients until they can move to the labour model. Currently it is possible for women to go into
-        # labour whilst as an inpatient - it is assumed they are delivered via the mode recommended here
-        # (i.e induction/caesarean)
-        elif df.at[person_id, 'ac_admitted_for_immediate_delivery'] in ('avd_future', 'caesarean_future',
-                                                                        'induction_future'):
-
-            # Here we calculate how many days this woman needs to remain on the antenatal ward before she can go
-            # for delivery (assuming delivery is indicated to occur at 37 weeks)
-            if mother.ps_gestational_age_in_weeks < assumed_weeks_till_delivery:
-                days_until_safe_for_cs = int((assumed_weeks_till_delivery * 7) -
-                                             (mother.ps_gestational_age_in_weeks * 7))
-            else:
-                days_until_safe_for_cs = 1
-
-            # We schedule the LabourOnset event for this woman will be able to progress for delivery
-            admission_date = self.sim.date + DateOffset(days=days_until_safe_for_cs)
-
-            logger.debug(key='message', data=f'Mother {person_id} will move to labour ward for '
-                                             f'{df.at[person_id, "ac_admitted_for_immediate_delivery"]} on '
-                                             f'{admission_date}')
-
-            self.sim.schedule_event(LabourOnsetEvent(self.sim.modules['Labour'], person_id),
-                                    admission_date)
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare: did not run')
-        return False
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare: cannot not run'
-                                         ' with this configuration')
-
-
-class HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfAnaemia(HSI_Event, IndividualScopeEventMixin):
-    """
-    HSI_CareOfWomenDuringPregnancy_AntenatalManagementOfAnaemia. It is scheduled by HSI_CareOfWomenDuringPregnancy_
-    AntenatalWardInpatientCare for women who have developed anaemia during pregnancy. This event manages repeat blood
-    testing for women who were found to be anaemic and treated. If the woman remains anaemic she is readmitted to the
-    inpatient ward for further care.
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.TREATMENT_ID = 'AntenatalCare_FollowUp'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'Over5OPD': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-        self.ALERT_OTHER_DISEASES = []
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-
-        if not mother.is_alive or not mother.is_pregnant:
-            return
-
-        # We only run the event if the woman is not already in labour or already admitted due to something else
-        if not mother.la_currently_in_labour and not mother.hs_is_inpatient:
-
-            # Health care worker performs a full blood count
-            fbc_result = self.module.full_blood_count_testing(self)
-
-            # If she is determined to still be anaemic she is admitted for additional treatment via the inpatient event
-            if fbc_result in ('mild', 'moderate', 'severe'):
-
-                admission = HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare(
-                    self.sim.modules['CareOfWomenDuringPregnancy'], person_id=person_id)
-
-                self.sim.modules['HealthSystem'].schedule_hsi_event(admission, priority=0,
-                                                                    topen=self.sim.date,
-                                                                    tclose=self.sim.date + DateOffset(days=1))
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfAnaemia: did '
-                                         'not run')
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfAnaemia: '
-                                         'cannot not run with this configuration')
-
-
-class HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfGestationalDiabetes(HSI_Event,
-                                                                                        IndividualScopeEventMixin):
-    """
-     This is HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfGestationalDiabetes. It is scheduled by
-     HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare for women who have developed gestational diabetes during
-     pregnancy. This event manages repeat blood testing for women who were found to have GDM and treated. If the woman
-     remains hyperglycaemic she is moved to the next line treatment and scheduled to return for follow up.
-    """
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-
-        self.TREATMENT_ID = 'AntenatalCare_FollowUp'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'Over5OPD': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-        self.ALERT_OTHER_DISEASES = []
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-        params = self.module.current_parameters
-
-        from tlo.methods.pregnancy_supervisor import GestationalDiabetesGlycaemicControlEvent
-
-        if not mother.is_alive or not mother.is_pregnant:
-            return
-
-        if not mother.la_currently_in_labour and not mother.hs_is_inpatient and mother.ps_gest_diab != 'none' \
-                and (mother.ac_gest_diab_on_treatment != 'none') and (mother.ps_gestational_age_in_weeks > 21):
-
-            est_length_preg = self.module.get_approx_days_of_pregnancy(person_id)
-
-            def schedule_gdm_event_and_checkup():
-                # Schedule GestationalDiabetesGlycaemicControlEvent which determines if this new treatment will
-                # effectively control blood glucose prior to next follow up
-                self.sim.schedule_event(GestationalDiabetesGlycaemicControlEvent(
-                    self.sim.modules['PregnancySupervisor'], person_id), self.sim.date + DateOffset(days=7))
-
-                # Schedule follow-up
-                check_up_date = self.sim.date + DateOffset(days=params['follow_up_days_gestational_diabetes'])
-
-                outpatient_checkup = \
-                    HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfGestationalDiabetes(
-                        self.sim.modules['CareOfWomenDuringPregnancy'], person_id=person_id)
-                self.sim.modules['HealthSystem'].schedule_hsi_event(outpatient_checkup, priority=0,
-                                                                    topen=check_up_date,
-                                                                    tclose=check_up_date + DateOffset(days=3))
-
-            # If the treatment a woman was started on has not controlled her hyperglycemia she will be started on the
-            # next treatment
-            if mother.ps_gest_diab == 'uncontrolled':
-
-                # Women for whom diet and exercise was not effective in controlling hyperglycemia are started on oral
-                # meds
-                if mother.ac_gest_diab_on_treatment == 'diet_exercise':
-
-                    days = est_length_preg * 10
-                    updated_cons = {k: v * days for (k, v) in
-                                    self.module.item_codes_preg_consumables['oral_diabetic_treatment'].items()}
-
-                    gdm_orals_delivered = pregnancy_helper_functions.check_int_deliverable(
-                        self.module, int_name='gdm_treatment_orals', hsi_event=self,
-                        q_param=None, cons=updated_cons)
-
-                    if gdm_orals_delivered:
-                        df.at[person_id, 'ac_gest_diab_on_treatment'] = 'orals'
-
-                        # Assume new treatment is effective in controlling blood glucose on initiation
-                        df.at[person_id, 'ps_gest_diab'] = 'controlled'
-
-                        # schedule followup
-                        schedule_gdm_event_and_checkup()
-
-                # This process is repeated for mothers for whom oral medication is not effectively controlling their
-                # blood sugar- they are started on insulin
-                if mother.ac_gest_diab_on_treatment == 'orals':
-
-                    # Dose is (avg.) 0.8 units per KG per day. Average weight is an appoximation
-                    required_units_per_preg = params['avg_mother_weight_kg'] * (0.8 * est_length_preg)
-                    required_vials = np.ceil(required_units_per_preg/1000)
-
-                    updated_cons = {k: v * required_vials for (k, v) in
-                                    self.module.item_codes_preg_consumables['insulin_treatment'].items()}
-
-                    gdm_insulin_delivered = pregnancy_helper_functions.check_int_deliverable(
-                        self.module, int_name='gdm_treatment_insulin', hsi_event=self,
-                        q_param=None, cons=updated_cons)
-
-                    if gdm_insulin_delivered:
-                        df.at[person_id, 'ac_gest_diab_on_treatment'] = 'insulin'
-                        df.at[person_id, 'ps_gest_diab'] = 'controlled'
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfGestational'
-                                         'Diabetes: did '
-                                         'not run')
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfGestational'
-                                         'Diabetes: cannot not run with this configuration')
-
-
-class HSI_CareOfWomenDuringPregnancy_PostAbortionCaseManagement(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is HSI_CareOfWomenDuringPregnancy_PostAbortionCaseManagement. It is scheduled by
-    HSI_GenericEmergencyFirstApptAtFacilityLevel1 for women who have presented to hospital due to the complications of
-    either induced or spontaneous abortion. This event manages interventions delivered for women who are experiencing
-    either sepsis, haemorrhage or injury post-abortion.
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-        params = module.parameters
-
-        self.TREATMENT_ID = 'AntenatalCare_PostAbortion'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({})
-        self.ACCEPTED_FACILITY_LEVEL = '1b'  # any hospital?
-        self.BEDDAYS_FOOTPRINT = (
-            self.make_beddays_footprint({'maternity_bed': params['beddays_postabortion']}))  # todo: check with TC
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-        abortion_complications = self.sim.modules['PregnancySupervisor'].abortion_complications
-        l_params = self.sim.modules['Labour'].current_parameters
-
-        if not mother.is_alive or not abortion_complications.has_any([person_id], 'sepsis', 'haemorrhage', 'injury',
-                                                                     'other', first=True):
-            return
-
-        pac_cons = self.module.item_codes_preg_consumables['post_abortion_care_core']
-        pac_opt_cons = self.module.item_codes_preg_consumables['post_abortion_care_optional']
-
-        if abortion_complications.has_any([person_id], 'sepsis', first=True):
-            pac_cons.update(self.module.item_codes_preg_consumables['post_abortion_care_sepsis_core'])
-            pac_opt_cons.update(self.module.item_codes_preg_consumables['post_abortion_care_sepsis_optional'])
-
-        if abortion_complications.has_any([person_id], 'haemorrhage', first=True):
-            pac_cons.update(self.module.item_codes_preg_consumables['blood_transfusion'])
-            pac_opt_cons.update(self.module.item_codes_preg_consumables['iv_drug_equipment'])
-
-        if abortion_complications.has_any([person_id], 'injury', first=True):
-            pac_cons.update(self.module.item_codes_preg_consumables['post_abortion_care_shock'])
-            pac_opt_cons.update(self.module.item_codes_preg_consumables['post_abortion_care_shock_optional'])
-
-        pac_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self.module, int_name='post_abortion_care_core', hsi_event=self,
-            q_param=[l_params['prob_hcw_avail_retained_prod'], l_params['mean_hcw_competence_hp']],
-            cons=pac_cons,
-            opt_cons=pac_opt_cons,
-            equipment={'D&C set', 'Suction Curettage machine', 'Drip stand', 'Infusion pump', 'Evacuation set'})
-
-        if pac_delivered:
-            df.at[person_id, 'ac_received_post_abortion_care'] = True
-
-
-    def did_not_run(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_PostAbortionCaseManagement: did not run')
-        return False
-
-    def not_available(self):
-        logger.debug(key='message', data='HSI_CareOfWomenDuringPregnancy_PostAbortionCaseManagement: cannot not run '
-                                         'with this configuration')
-
-
-class HSI_CareOfWomenDuringPregnancy_TreatmentForEctopicPregnancy(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is HSI_CareOfWomenDuringPregnancy_TreatmentForEctopicPregnancy. It is scheduled by
-    HSI_GenericEmergencyFirstApptAtFacilityLevel1 for women who have presented to hospital due to ectopic pregnancy.
-    This event manages interventions delivered as part of the case management of ectopic pregnancy
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, CareOfWomenDuringPregnancy)
-        params = module.parameters
-
-        self.TREATMENT_ID = 'AntenatalCare_PostEctopicPregnancy'
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({'MajorSurg': 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1b'
-        self.BEDDAYS_FOOTPRINT = (
-            self.make_beddays_footprint({'maternity_bed': params['beddays_etopic_pregnancy']}))  # todo: check with TC
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        mother = df.loc[person_id]
-        l_params = self.sim.modules['Labour'].current_parameters
-
-        if not mother.is_alive or (mother.ps_ectopic_pregnancy == 'none'):
-            return
-
-        ep_surg_delivered = pregnancy_helper_functions.check_int_deliverable(
-            self.module, int_name='ectopic_pregnancy_treatment', hsi_event=self,
-            q_param=[l_params['prob_hcw_avail_surg'], l_params['mean_hcw_competence_hp']],
-            cons=self.module.item_codes_preg_consumables['ectopic_pregnancy_core'],
-            opt_cons=self.module.item_codes_preg_consumables['ectopic_pregnancy_optional'],
-            equipment={'Laparotomy Set'})
-
-        if ep_surg_delivered:
-            self.sim.modules['PregnancySupervisor'].mother_and_newborn_info[person_id]['delete_mni'] = True
-
-            # For women who have sought care after they have experienced rupture we use this treatment variable to
-            # reduce risk of death (women who present prior to rupture do not pass through the death event as we assume
-            # rupture is on the causal pathway to death - hence no treatment property)
-            if mother.ps_ectopic_pregnancy == 'ruptured':
-                df.at[person_id, 'ac_ectopic_pregnancy_treated'] = True
-
-        else:
-            # However if treatment cant be delivered for women who have not yet experienced rupture (due to lack of
-            # consumables) we schedule these women to arrive at the rupture event as they have not received treatment
-            if df.at[person_id, 'ps_ectopic_pregnancy'] == 'not_ruptured':
-                self.module.ectopic_pregnancy_treatment_doesnt_run(self)
-
-    def never_ran(self):
-        self.module.ectopic_pregnancy_treatment_doesnt_run(self)
-
-    def did_not_run(self):
-        self.module.ectopic_pregnancy_treatment_doesnt_run(self)
-        return False
-
-    def not_available(self):
-        self.module.ectopic_pregnancy_treatment_doesnt_run(self)
-
-
-class CareOfWomenDuringPregnancyLoggingEvent(RegularEvent, PopulationScopeEventMixin):
-    """This is CareOfWomenDuringPregnancyLoggingEvent. It runs yearly to capture the number of ANC visits which
-    have ran (and interventions are delivered) for women during pregnancy."""
-
-    def __init__(self, module):
-        self.repeat = 12
-        super().__init__(module, frequency=DateOffset(months=self.repeat))
-
-    def apply(self, population):
-
-        yearly_counts = self.module.anc_counter
-        logger.info(key='anc_visits_which_ran', data=yearly_counts)
-        self.module.anc_counter = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0}
+        self.ps.anc_ints.add('albend') # Only the first woman (see first_given())
+        uids = uids[:1]
+        self.log_intervention(uids[hsi.get_consumables(uids, self.items['albendazole'])], 'albendazole')
+
+    def hep_b_testing(self, hsi, uids):
+        uids = uids[self.first_given(uids, 'hep_b_1', 'hep_b_2')]
+        self.log_intervention(uids[hsi.get_consumables(uids, self.items['hep_b_test'], self.items['blood_test_equipment'])], 'hep_b')
+
+    def syphilis_screening_and_treatment(self, hsi, uids):
+        uids = uids[self.first_given(uids, 'syph_1', 'syph_2')]
+        found = uids[self.deliver(hsi, uids, name='syphilis_test', q_param=[self.cp['prob_intervention_delivered_syph_test']], cons=self.items['syphilis_test'],
+                                  opt_cons=self.items['blood_test_equipment'], dx_test='blood_test_syphilis')]
+        treated = found[self.deliver(hsi, found, name='syphilis_treatment', cons=self.items['syphilis_treatment'], opt_cons=self.items['blood_test_equipment'])]
+        self.props['ps_syphilis'][treated] = False
+        self.log_intervention(treated, 'syphilis_treat')
+
+    def hiv_testing(self, hsi, uids):
+        hiv = self.other('hiv')
+        for u in uids: # Until one is tested (see first_given())
+            if 'hiv' in self.ps.anc_ints or hiv is None:
+                return
+            if hiv.decide_whether_hiv_test_for_mother(ss.uids([u]), referred_from='care_of_women_during_pregnancy')[0]:
+                self.ps.anc_ints.add('hiv')
+            self.log_intervention([u], 'hiv_screen')
+
+    def iptp_administration(self, hsi, uids):
+        malaria = self.other('malaria')
+        if malaria is not None:
+            self.sim.healthsystem.schedule(malaria.iptp_hsi, uids, topen=self.day, priority=0)
+
+    def gdm_screening(self, hsi, uids):
+        p, P = self.cp, self.props
+        risk = (P['li_bmi'][uids] >= p['bmi_min_gdm']) | P['ps_prev_gest_diab'][uids] | P['ps_prev_stillbirth'][uids]
+        uids = uids[risk]
+        found = uids[self.deliver(hsi, uids, name='gdm_test', q_param=[p['prob_intervention_delivered_gdm_test']], cons=self.items['gdm_test'],
+                                  opt_cons=self.items['blood_test_equipment'], dx_test='blood_test_glucose', equipment={'Glucometer'})]
+        found = found[self.ac_gest_diab_on_treatment[found] == self.ac_gest_diab_on_treatment.code('none')]
+        self.mni.store(found, 'gest_diab_onset', self.day)
+        self.ac_to_be_admitted[found] = True
+
+    def interventions_delivered_each_visit_from_anc2(self, hsi, uids):
+        self.screening_interventions_delivered_at_every_contact(hsi, uids)
+        self.iron_and_folic_acid_supplementation(hsi, uids)
+        self.balance_energy_and_protein_supplementation(hsi, uids)
+        self.calcium_supplementation(hsi, uids)
+
+    # --- Inpatient care
+
+    def full_blood_count_testing(self, hsi, uids):
+        """ The anaemia a full blood count finds (codes of ps_anaemia_in_pregnancy; 0 for none) """
+        done = self.deliver(hsi, uids, name='full_blood_count', opt_cons=self.items['blood_test_equipment'], equipment={'Analyser, Haematology'}, dx_test='full_blood_count_hb')
+        return np.where(done, self.props['ps_anaemia_in_pregnancy'][uids], 0)
+
+    def antenatal_blood_transfusion(self, hsi, uids):
+        lp = self.sim.labour.cp
+        given = uids[self.deliver(hsi, uids, name='blood_transfusion', q_param=[lp['prob_hcw_avail_blood_tran'], lp['mean_hcw_competence_hp']], cons=self.items['blood_transfusion'],
+                                  opt_cons=self.items['blood_test_equipment'], equipment=equipment(self.sim.healthsystem, pkgs=['Blood Transfusion']))]
+        fixed = given[self.chance(given, self.cp['treatment_effect_blood_transfusion_anaemia'])]
+        self.mni.store(fixed, 'severe_anaemia_resolution', self.day)
+        self.props['ps_anaemia_in_pregnancy'][fixed] = 'none'
+
+    def initiate_maintenance_anti_hypertensive_treatment(self, hsi, uids):
+        given = self.deliver_doses(hsi, uids, 'oral_antihypertensives', self.get_approx_days_of_pregnancy(uids) * 4, name='oral_antihypertensives')
+        self.ac_gest_htn_on_treatment[uids[given]] = True
+
+    def initiate_treatment_for_severe_hypertension(self, hsi, uids):
+        given = uids[self.deliver(hsi, uids, name='iv_antihypertensives', cons=self.items['iv_antihypertensives'], opt_cons=self.items['iv_drug_equipment'], equipment=DRIP)]
+        htn = self.props['ps_htn_disorders']
+        htn[given[htn[given] == htn.code('severe_gest_htn')]] = 'gest_htn'
+        self.ac_iv_anti_htn_treatment[given[np.isin(htn[given], htn.code(['severe_pre_eclamp', 'eclampsia']))]] = True
+
+    def treatment_for_severe_pre_eclampsia_or_eclampsia(self, hsi, uids):
+        lp = self.sim.labour.cp
+        given = self.deliver(hsi, uids, name='mgso4', q_param=[lp['prob_hcw_avail_anticonvulsant'], lp['mean_hcw_competence_hp']], cons=self.items['magnesium_sulfate'],
+                             opt_cons=self.items['eclampsia_management_optional'], equipment=DRIP)
+        self.ac_mag_sulph_treatment[uids[given]] = True
+
+    def antibiotics_for_prom(self, hsi, uids):
+        lp = self.sim.labour.cp
+        given = self.deliver(hsi, uids, name='abx_for_prom', q_param=[lp['prob_hcw_avail_iv_abx'], lp['mean_hcw_competence_hp']], cons=self.items['abx_for_prom'],
+                             opt_cons=self.items['iv_drug_equipment'], equipment=DRIP)
+        self.ac_received_abx_for_prom[uids[given]] = True
+
+    def ectopic_pregnancy_treatment_doesnt_run(self, uids):
+        """ Untreated ectopic pregnancies that haven't ruptured will rupture """
+        e = self.props['ps_ectopic_pregnancy']
+        uids = uids[e[uids] == e.code('not_ruptured')]
+        self.schedule(self.day + self.cp['days_to_rupture_ectopic_untreated'], self.ps.ectopic_pregnancy_rupture_event, uids)
+
+    def calculate_beddays(self, uids):
+        """ Days on the antenatal ward: until 28 weeks for abruption, severe bleeding with praevia, or infection; until 37 for milder bleeding or PROM """
+        P = self.props
+        ga = self.ga(uids)
+        aph = P['ps_antepartum_haemorrhage'][uids]
+        praevia, chorio = P['ps_placenta_praevia'][uids], P['ps_chorioamnionitis'][uids]
+        a28 = (P['ps_placental_abruption'][uids] | (praevia & (aph == 2)) | chorio) & (ga < 28)
+        a37 = ((praevia & (aph == 1)) | (P['ps_premature_rupture_of_membranes'][uids] & ~chorio)) & (ga < 37)
+        return np.select([a28, a37], [(28 * 7 - ga * 7).astype(int), (37 * 7 - ga * 7).astype(int)], int(self.cp['beddays_default']))
+
+
+class HSI_CareOfWomenDuringPregnancy_AntenatalCareContact(MaternalHSI):
+    """ A routine ANC contact (the first, or one of the seven after), with its interventions, and the next contact scheduled """
+    TREATMENT_ID = 'AntenatalCare_Outpatient'
+    FACILITY_LEVEL = '1a'
+    FOOTPRINTS = [{'ANCSubsequent': 1}]
+    visit = 0
+    items, pkgs = (), ('ANC',) # The equipment used at the contact
+    from_week = None # The first of the interventions by gestational age at this contact (see BY_GA)
+
+    def run(self, uids, info):
+        m = self.module
+        p = m.cp
+        nxt = m.determine_gestational_age_for_next_contact(uids)
+        ok = self.can_run(uids, nxt)
+        out = np.where(ok, -2, -1)
+        uids, nxt = uids[ok], nxt[ok]
+        m.anc_counter[self.visit] += len(uids)
+        m.ac_total_anc_visits_current_pregnancy[uids] += 1
+        self.add_equipment(uids, equipment(self.hs, *self.items, pkgs=self.pkgs))
+        ga = m.ga(uids)
+        self.interventions(uids, ga)
+        if self.visit < 8:
+            if self.visit == 7:
+                m.iptp_administration(self, uids[ga < p['anc_gestational_age_weeks_anc8']])
+            m.antenatal_care_scheduler(uids[ga < p['anc_gestational_age_weeks_anc8']], self.visit + 1, nxt[ga < p['anc_gestational_age_weeks_anc8']])
+        if self.from_week is not None: # TLO's if/elif chain of interventions by gestational age
+            done = np.zeros(len(uids), dtype=bool)
+            for week, ints in BY_GA[BY_GA_WEEKS.index(self.from_week):]:
+                rows = ~done & (ga < p[f'anc_gestational_age_weeks_{week}'])
+                done |= rows
+                for name in ints:
+                    getattr(m, name)(self, uids[rows])
+        m.schedule_admission(uids[m.ac_to_be_admitted[uids]])
+        return out
+
+    def interventions(self, uids, ga):
+        self.module.interventions_delivered_each_visit_from_anc2(self, uids)
+
+    def can_run(self, uids, nxt):
+        """ TLO's `check_subsequent_anc_can_run()`: alive, pregnant (not in labour), at the right gestation and in order; an in-patient comes to the next contact instead """
+        m = self.module
+        P = m.props
+        diff = m.day - m.ac_date_next_contact[uids]
+        ok = m.alive(uids) & P['is_pregnant'][uids] & ~P['la_currently_in_labour'][uids] & ~P['la_is_postpartum'][uids] \
+            & (m.ga(uids) >= m.cp[f'anc_gestational_age_weeks_anc{self.visit}']) & ~(diff > 7) \
+            & (m.ac_total_anc_visits_current_pregnancy[uids] == self.visit - 1)
+        inpatient = ok & self.hs.hs_is_inpatient[uids]
+        m.antenatal_care_scheduler(uids[inpatient], self.visit, nxt[inpatient])
+        return ok & ~inpatient
+
+
+BY_GA = [('anc3', ['albendazole_administration', 'iptp_administration']), ('anc4', ['iptp_administration', 'gdm_screening']),
+         ('anc5', ['iptp_administration']), ('anc6', ['iptp_administration', 'hep_b_testing', 'syphilis_screening_and_treatment']),
+         ('anc7', ['point_of_care_hb_testing']), ('anc8', ['iptp_administration'])]
+BY_GA_WEEKS = [w for w, _ in BY_GA]
+
+
+class HSI_CareOfWomenDuringPregnancy_FirstAntenatalCareContact(HSI_CareOfWomenDuringPregnancy_AntenatalCareContact):
+    FOOTPRINTS = [{'AntenatalFirst': 1}]
+    visit = 1
+    items = ('Height Pole (Stadiometer)', 'MUAC tape', *ULTRASOUND)
+
+    def can_run(self, uids, nxt):
+        """ TLO's `check_anc1_can_run()`: alive, pregnant (not in labour), seven weeks or more, on time, and no visit yet; an in-patient comes at the next gestation in the schedule """
+        m = self.module
+        P = m.props
+        diff = m.day - P['ps_date_of_anc1'][uids]
+        ok = m.alive(uids) & P['is_pregnant'][uids] & ~P['la_currently_in_labour'][uids]
+        ok &= ~(diff > 7) & (m.ac_total_anc_visits_current_pregnancy[uids] == 0) & (m.ga(uids) >= 7)
+        inpatient = ok & self.hs.hs_is_inpatient[uids]
+        u = uids[inpatient]
+        date = m.day + 7 * (nxt[inpatient] - m.ga(u)).astype(int)
+        self.hs.schedule(self, u, topen=date, tclose=date + 7, priority=0)
+        P['ps_date_of_anc1'][u] = date
+        return ok & ~inpatient
+
+    def interventions(self, uids, ga):
+        m = self.module
+        p = m.cp
+        m.mni.ga_anc_one[uids] = ga
+        for name in ['screening_interventions_delivered_at_every_contact', 'iron_and_folic_acid_supplementation', 'balance_energy_and_protein_supplementation',
+                     'insecticide_treated_bed_net', 'tb_screening', 'hiv_testing', 'hep_b_testing', 'syphilis_screening_and_treatment',
+                     'point_of_care_hb_testing', 'tetanus_vaccination']:
+            getattr(m, name)(self, uids)
+        late = uids[ga > p['anc_gestational_age_weeks_anc2'] - 1]
+        self.add_equipment(late, {'Stethoscope, foetal, monaural, Pinard, plastic'})
+        for name in ['point_of_care_hb_testing', 'albendazole_administration', 'iptp_administration', 'calcium_supplementation']:
+            getattr(m, name)(self, late)
+        m.gdm_screening(self, uids[ga >= p['anc_gestational_age_weeks_anc3']])
+
+
+def anc_contact(visit, from_week, items=(), pkgs=('ANC',), td=False):
+    """ The class of one of the subsequent contacts (TLO has one class for each) """
+    def interventions(self, uids, ga):
+        self.module.interventions_delivered_each_visit_from_anc2(self, uids)
+        if td:
+            self.module.tetanus_vaccination(self, uids)
+    names = {2: 'Second', 3: 'Third', 4: 'Fourth', 5: 'Fifth', 6: 'Sixth', 7: 'Seventh', 8: 'Eighth'}
+    name = f'HSI_CareOfWomenDuringPregnancy_{names[visit]}AntenatalCareContact'
+    return type(name, (HSI_CareOfWomenDuringPregnancy_AntenatalCareContact,), dict(visit=visit, from_week=from_week, items=items, pkgs=pkgs, interventions=interventions))
+
+
+ANC_HSIS = {1: HSI_CareOfWomenDuringPregnancy_FirstAntenatalCareContact,
+            2: anc_contact(2, 'anc3', ULTRASOUND, td=True), 3: anc_contact(3, 'anc4'), 4: anc_contact(4, 'anc5'), 5: anc_contact(5, 'anc6', ULTRASOUND),
+            6: anc_contact(6, 'anc7', ('Weighing scale', 'Measuring tapes', 'Stethoscope, foetal, monaural, Pinard, plastic'), pkgs=()),
+            7: anc_contact(7, None), 8: anc_contact(8, None)}
+
+
+class HSI_CareOfWomenDuringPregnancy_FocusedANCVisit(MaternalHSI):
+    """ A visit in the schedule of four (focused ANC), with its interventions, and the next visit scheduled """
+    TREATMENT_ID = 'AntenatalCare_Outpatient'
+    FACILITY_LEVEL = '1a'
+
+    def __init__(self, module, visit):
+        self.visit = visit
+        self.FOOTPRINTS = [{'AntenatalFirst' if visit == 1 else 'ANCSubsequent': 1}]
+        super().__init__(module)
+
+    def run(self, uids, info):
+        m, p, P = self.module, self.module.pars, self.module.props
+        dates = P['ps_date_of_anc1'] if self.visit == 1 else m.ac_date_next_contact
+        visits = m.ac_total_anc_visits_current_pregnancy
+        cuts = [p[f'focused_anc_gestational_age_weeks_visit{k}'] for k in (2, 3, 4)]
+        ga = m.ga(uids)
+        nxt = np.array(cuts + [p.gestational_age_weeks_upper_bound])[np.searchsorted(cuts, ga, side='right')]
+        ok = m.alive(uids) & P['is_pregnant'][uids] & ~P['la_currently_in_labour'][uids] & ~(m.day - dates[uids] > 7) & (ga >= 7) \
+            & (visits[uids] < 4) & (self.visit <= 4) & (visits[uids] == self.visit - 1)
+        inpatient = ok & self.hs.hs_is_inpatient[uids] & (ga < 37) # They come at the next gestation in the schedule
+        u = uids[inpatient]
+        date = m.day + 7 * (nxt[inpatient] - ga[inpatient]).astype(int)
+        self.hs.schedule(self, u, topen=date, tclose=date + 7, priority=0)
+        dates[u] = date
+        ok &= ~inpatient
+        out = np.where(ok, -2, -1)
+        uids, ga, nxt = uids[ok], ga[ok], nxt[ok]
+        m.anc_counter[self.visit] += len(uids)
+        if self.visit == 1:
+            m.mni.ga_anc_one[uids] = ga
+        visits[uids] += 1
+        m.screening_interventions_delivered_at_every_contact(self, uids)
+        m.iron_and_folic_acid_supplementation(self, uids)
+        m.iptp_administration(self, uids)
+        ints = {1: ['tb_screening', 'hiv_testing', 'syphilis_screening_and_treatment', 'point_of_care_hb_testing', 'tetanus_vaccination'],
+                2: ['albendazole_administration', 'tetanus_vaccination'], 3: ['point_of_care_hb_testing']}
+        for name in ints.get(self.visit, []):
+            getattr(m, name)(self, uids)
+        if self.visit < 4:
+            m.antenatal_care_scheduler(uids, self.visit + 1, nxt)
+        m.schedule_admission(uids[m.ac_to_be_admitted[uids]])
+        return out
+
+
+class HSI_CareOfWomenDuringPregnancy_PresentsForInductionOfLabour(MaternalHSI):
+    TREATMENT_ID = 'AntenatalCare_Inpatient'
+    FACILITY_LEVEL = '1a'
+    FOOTPRINTS = [{}]
+    BEDDAYS_FOOTPRINT = {'maternity_bed': 1}
+
+    def run(self, uids, info):
+        m = self.module
+        P = m.props
+        uids = uids[m.alive(uids) & P['is_pregnant'][uids] & ~P['la_currently_in_labour'][uids] & ~self.hs.hs_is_inpatient[uids]]
+        m.ac_admitted_for_immediate_delivery[uids] = 'induction_now'
+        m.schedule(m.day, m.sim.labour.labour_onset_event, uids)
+
+
+class HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare(MaternalHSI):
+    """ The antenatal ward: treatment of anaemia, gestational diabetes, hypertensive disorders, bleeding, PROM and infection, and admission for delivery """
+    TREATMENT_ID = 'AntenatalCare_Inpatient'
+    FACILITY_LEVEL = '1b'
+    FOOTPRINTS = [{}]
+
+    def did_not_run(self, uids, info):
+        return np.zeros(len(uids), dtype=bool) # Not tried again
+
+    def run(self, uids, info):
+        m = self.module
+        p, P, mni = m.cp, m.props, m.mni
+        hs = self.hs
+        # TLO bug (kept to match TLO): the bed-days are set in apply(), after the health system has issued the beds
+        # (none), so they are imposed afterwards whatever is free, also for those who aren't treated; fix: set them before
+        beddays = m.calculate_beddays(uids)
+        alive = m.alive(uids)
+        go = alive & P['is_pregnant'][uids] & ~P['la_currently_in_labour'][uids] & ~hs.hs_is_inpatient[uids]
+        imposed = uids[alive]
+        uids = uids[go]
+        snap = {k: P[k][uids].copy() for k in ['ps_anaemia_in_pregnancy', 'ps_gest_diab', 'ps_htn_disorders', 'ps_antepartum_haemorrhage',
+                                               'ps_placental_abruption', 'ps_placenta_praevia', 'ps_premature_rupture_of_membranes',
+                                               'ps_chorioamnionitis', 'ac_receiving_iron_folic_acid', 'ac_gest_diab_on_treatment', 'ac_gest_htn_on_treatment',
+                                               'ac_date_next_contact']}
+        ga = m.ga(uids)
+        assumed = np.full(len(uids), float(p['delivery_ga_weeks_cs']))
+
+        # Anaemia
+        anaemic = uids[snap['ps_anaemia_in_pregnancy'] != 0]
+        fbc = m.full_blood_count_testing(self, anaemic)
+        no_ifa = ~snap['ac_receiving_iron_folic_acid'][snap['ps_anaemia_in_pregnancy'] != 0]
+        m.iron_and_folic_acid_supplementation(self, anaemic[((fbc == 1) | (fbc == 2)) & no_ifa])
+        m.antenatal_blood_transfusion(self, anaemic[fbc == 3])
+        m.iron_and_folic_acid_supplementation(self, anaemic[(fbc == 3) & no_ifa])
+        follow = p['follow_up_days_anaemia']
+        nxt = snap['ac_date_next_contact'][snap['ps_anaemia_in_pregnancy'] != 0]
+        f = anaemic[(fbc > 0) & (np.isnan(nxt) | (nxt - m.day > follow))]
+        hs.schedule(m.anaemia_hsi, f, topen=m.day + follow, tclose=m.day + follow + 7, priority=0)
+
+        # Gestational diabetes
+        gdm = uids[(snap['ps_gest_diab'] == 1) & (snap['ac_gest_diab_on_treatment'] == 0)]
+        m.ac_gest_diab_on_treatment[gdm] = 'diet_exercise'
+        P['ps_gest_diab'][gdm] = 'controlled'
+        m.schedule(m.day + p['days_to_glycaemic_control_event'], m.ps.gestational_diabetes_glycaemic_control_event, gdm)
+        check = m.day + p['follow_up_days_gestational_diabetes']
+        hs.schedule(m.gdm_hsi, gdm, topen=check, tclose=check + 3, priority=0)
+
+        # Hypertensive disorders: oral treatment, then for severe disease IV treatment (and magnesium and delivery for severe pre-eclampsia and eclampsia)
+        htn_arr = P['ps_htn_disorders']
+        htn = snap['ps_htn_disorders']
+        no_tx = ~snap['ac_gest_htn_on_treatment']
+        mild = np.isin(htn, htn_arr.code(['gest_htn', 'mild_pre_eclamp']))
+        sgh = htn == htn_arr.code('severe_gest_htn')
+        sev = np.isin(htn, htn_arr.code(['severe_pre_eclamp', 'eclampsia']))
+        m.initiate_maintenance_anti_hypertensive_treatment(self, uids[(mild | sgh | sev) & no_tx])
+        m.initiate_treatment_for_severe_hypertension(self, uids[sgh])
+        m.treatment_for_severe_pre_eclampsia_or_eclampsia(self, uids[sev])
+        m.initiate_treatment_for_severe_hypertension(self, uids[sev])
+        adm = m.ac_admitted_for_immediate_delivery
+        modes = adm.code(['induction_now', 'avd_now', 'caesarean_now'])
+        for label, key in [('eclampsia', 'prob_delivery_modes_ec'), ('severe_pre_eclamp', 'prob_delivery_modes_spe')]:
+            these = uids[htn == htn_arr.code(label)]
+            adm[these] = modes[pick(m.u(these), p[key])]
+            mni.cs_indication[these[np.isin(adm[these], adm.code(['caesarean_now', 'caesarean_future']))]] = 'spe_ec'
+
+        # Antepartum haemorrhage: caesarean now or later, by its cause and gestation
+        aph = snap['ps_antepartum_haemorrhage']
+        bleed = aph != 0
+        abruption = bleed & snap['ps_placental_abruption']
+        for rows, label, weeks in [(abruption & (ga >= p['delivery_weeks_placental_abruption']), 'caesarean_now', None),
+                                   (abruption & (ga < p['delivery_weeks_placental_abruption']), 'caesarean_future', p['delivery_weeks_placental_abruption'])]:
+            adm[uids[rows]] = label
+            mni.cs_indication[uids[rows]] = 'an_aph_pa'
+            if weeks is not None:
+                assumed[rows] = weeks
+        praevia = bleed & snap['ps_placenta_praevia']
+        severe = aph == 2
+        now = praevia & ((severe & (ga >= p['delivery_weeks_placenta_praevia_severe'])) | (ga >= p['delivery_weeks_placenta_praevia_mild']))
+        later_severe = praevia & ~now & severe & (ga <= p['delivery_weeks_placenta_praevia_severe'])
+        later_mild = praevia & ~now & ~later_severe & ~severe & (ga < p['delivery_weeks_placenta_praevia_mild'])
+        for rows, label, weeks in [(now, 'caesarean_now', None), (later_severe, 'caesarean_future', p['delivery_weeks_placenta_praevia_severe']),
+                                   (later_mild, 'caesarean_future', p['delivery_weeks_placenta_praevia_mild'])]:
+            adm[uids[rows]] = label
+            mni.cs_indication[uids[rows]] = 'an_aph_pp'
+            if weeks is not None:
+                assumed[rows] = weeks
+
+        # PROM without infection: antibiotics, and induction now or later; with infection, induction
+        prom = snap['ps_premature_rupture_of_membranes'] & ~snap['ps_chorioamnionitis']
+        m.antibiotics_for_prom(self, uids[prom])
+        wk = p['delivery_weeks_prom_no_infection']
+        adm[uids[prom & (ga >= wk)]] = 'induction_now'
+        adm[uids[prom & (ga < wk)]] = 'induction_future'
+        assumed[prom & (ga < wk)] = wk
+        chorio = snap['ps_chorioamnionitis']
+        wk = p['delivery_weeks_chorioamnionitis']
+        adm[uids[chorio & (ga >= wk)]] = 'induction_now'
+        adm[uids[chorio & (ga < wk)]] = 'induction_future'
+        assumed[chorio & (ga < wk)] = wk
+
+        # Delivery: today, or once she has reached the gestation for it
+        a = adm[uids]
+        now = np.isin(a, adm.code(['avd_now', 'induction_now', 'caesarean_now']))
+        m.schedule(m.day, m.sim.labour.labour_onset_event, uids[now])
+        later = np.isin(a, adm.code(['caesarean_future', 'induction_future']))
+        days = np.where(ga < assumed, (assumed * 7 - ga * 7).astype(int), 1)
+        m.schedule(m.day + days[later], m.sim.labour.labour_onset_event, uids[later])
+
+        days = np.zeros((len(imposed), len(hs.beds.types)), dtype=int)
+        days[:, hs.beds.types.index('maternity_bed')] = beddays[alive]
+        hs.beds.impose(imposed, days)
+        self.add_equipment(imposed, {int(c) for c in hs.in_patient_equipment})
+
+
+class HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfAnaemia(MaternalHSI):
+    TREATMENT_ID = 'AntenatalCare_FollowUp'
+    FACILITY_LEVEL = '1a'
+    FOOTPRINTS = [{'Over5OPD': 1}]
+
+    def run(self, uids, info):
+        m = self.module
+        P = m.props
+        uids = uids[m.alive(uids) & P['is_pregnant'][uids] & ~P['la_currently_in_labour'][uids] & ~self.hs.hs_is_inpatient[uids]]
+        anaemic = uids[m.full_blood_count_testing(self, uids) > 0]
+        self.hs.schedule(m.antenatal_ward_hsi, anaemic, topen=m.day, tclose=m.day + 1, priority=0)
+
+
+class HSI_CareOfWomenDuringPregnancy_AntenatalOutpatientManagementOfGestationalDiabetes(MaternalHSI):
+    TREATMENT_ID = 'AntenatalCare_FollowUp'
+    FACILITY_LEVEL = '1a'
+    FOOTPRINTS = [{'Over5OPD': 1}]
+
+    def run(self, uids, info):
+        m = self.module
+        p, P = m.cp, m.props
+        tx = m.ac_gest_diab_on_treatment
+        gdm = P['ps_gest_diab']
+        ok = m.alive(uids) & P['is_pregnant'][uids] & ~P['la_currently_in_labour'][uids] & ~self.hs.hs_is_inpatient[uids] \
+            & (gdm[uids] != gdm.code('none')) & (tx[uids] != tx.code('none')) & (m.ga(uids) > 21)
+        uids = uids[ok]
+        days = m.get_approx_days_of_pregnancy(uids)
+        uncontrolled = gdm[uids] == gdm.code('uncontrolled')
+        was = tx[uids].copy()
+        diet = uncontrolled & (was == tx.code('diet_exercise'))
+        orals = diet.copy()
+        orals[diet] = m.deliver_doses(self, uids[diet], 'oral_diabetic_treatment', days[diet] * 10, name='gdm_treatment_orals')
+        tx[uids[orals]] = 'orals'
+        gdm[uids[orals]] = 'controlled'
+        m.schedule(m.day + 7, m.ps.gestational_diabetes_glycaemic_control_event, uids[orals])
+        check = m.day + p['follow_up_days_gestational_diabetes']
+        self.hs.schedule(self, uids[orals], topen=check, tclose=check + 3, priority=0)
+        on_orals = uncontrolled & (was == tx.code('orals'))
+        vials = np.ceil(p['avg_mother_weight_kg'] * (0.8 * days[on_orals]) / 1000)
+        insulin = on_orals.copy()
+        insulin[on_orals] = m.deliver_doses(self, uids[on_orals], 'insulin_treatment', vials, name='gdm_treatment_insulin')
+        tx[uids[insulin]] = 'insulin'
+        gdm[uids[insulin]] = 'controlled'
+
+
+class HSI_CareOfWomenDuringPregnancy_PostAbortionCaseManagement(MaternalHSI):
+    TREATMENT_ID = 'AntenatalCare_PostAbortion'
+    FACILITY_LEVEL = '1b'
+    FOOTPRINTS = [{}]
+
+    def did_not_run(self, uids, info):
+        return np.zeros(len(uids), dtype=bool) # Not tried again
+
+    def beddays(self, uids, info):
+        return self.hs.beds.footprint_array({'maternity_bed': self.module.pars.beddays_postabortion})
+
+    def run(self, uids, info):
+        m = self.module
+        lp = m.sim.labour.cp
+        bits = m.props['ps_abortion_complications']
+        uids = uids[m.alive(uids) & (bits[uids] != 0)]
+        items = m.items
+        for u in uids: # One at a time: each woman's items are added to the shared dicts (see init_post())
+            b = bits[ss.uids([u])][0]
+            for bit, core, opt in [(1, 'post_abortion_care_sepsis_core', 'post_abortion_care_sepsis_optional'), (2, 'blood_transfusion', 'iv_drug_equipment'),
+                                   (4, 'post_abortion_care_shock', 'post_abortion_care_shock_optional')]:
+                if b & bit:
+                    m.pac_cons.update(items[core])
+                    m.pac_opt_cons.update(items[opt])
+            one = ss.uids([u])
+            if m.deliver(self, one, name='post_abortion_care_core', q_param=[lp['prob_hcw_avail_retained_prod'], lp['mean_hcw_competence_hp']], cons=m.pac_cons, opt_cons=m.pac_opt_cons,
+                         equipment={'D&C set', 'Suction Curettage machine', 'Drip stand', 'Infusion pump', 'Evacuation set'})[0]:
+                m.ac_received_post_abortion_care[one] = True
+
+
+class HSI_CareOfWomenDuringPregnancy_TreatmentForEctopicPregnancy(MaternalHSI):
+    TREATMENT_ID = 'AntenatalCare_PostEctopicPregnancy'
+    FACILITY_LEVEL = '1b'
+    FOOTPRINTS = [{'MajorSurg': 1}]
+
+    def did_not_run(self, uids, info):
+        self.never_ran(uids, info)
+        return np.zeros(len(uids), dtype=bool) # Not tried again
+
+    def beddays(self, uids, info):
+        return self.hs.beds.footprint_array({'maternity_bed': self.module.pars.beddays_etopic_pregnancy})
+
+    def run(self, uids, info):
+        m = self.module
+        lp = m.sim.labour.cp
+        e = m.props['ps_ectopic_pregnancy']
+        uids = uids[m.alive(uids) & (e[uids] != e.code('none'))]
+        ok = m.deliver(self, uids, name='ectopic_pregnancy_treatment', q_param=[lp['prob_hcw_avail_surg'], lp['mean_hcw_competence_hp']], cons=m.items['ectopic_pregnancy_core'],
+                       opt_cons=m.items['ectopic_pregnancy_optional'], equipment={'Laparotomy Set'})
+        treated = uids[ok]
+        m.mni.delete_mni[treated[m.mni.has[treated]]] = True
+        m.ac_ectopic_pregnancy_treated[treated[e[treated] == e.code('ruptured')]] = True
+        m.ectopic_pregnancy_treatment_doesnt_run(uids[~ok])
+
+    def never_ran(self, uids, info):
+        self.module.ectopic_pregnancy_treatment_doesnt_run(uids)
+
+
+class HSI_TdVaccine(EpiTd):
+    """ Epi's tetanus vaccine given at ANC, with no footprint of its own (TLO's `suppress_footprint=True`) """
+    FOOTPRINTS = [{}]

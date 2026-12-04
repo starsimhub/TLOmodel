@@ -87,7 +87,7 @@ def table1_description_of_hsi_events(
     # (otherwise there are many rows with similar number of appointments, especially from Schistosomiasis.)
     def reformat_col(col):
         return col.apply(pd.Series) \
-                  .applymap(lambda x: x[0], na_action='ignore') \
+                  .map(lambda x: x[0], na_action='ignore') \
                   .apply(lambda row: ', '.join(_r for _r in row.sort_values() if not pd.isnull(_r)), axis=1)
 
     h['Appointment Types'] = h['Appointment Types'].pipe(reformat_col)

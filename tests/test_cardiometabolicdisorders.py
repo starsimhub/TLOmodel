@@ -1,10 +1,9 @@
-import os
-from pathlib import Path
-
+import numpy as np
 import pandas as pd
 import pytest
+import starsim as ss
 
-from tlo import Date, Simulation
+from tlo import DAYS_IN_YEAR, Date, Simulation
 from tlo.methods import (
     cardio_metabolic_disorders,
     demography,
@@ -17,40 +16,86 @@ from tlo.methods import (
     symptommanager,
 )
 from tlo.methods.cardio_metabolic_disorders import (
-    CardioMetabolicDisordersDeathEvent,
-    CardioMetabolicDisordersEvent,
-    CardioMetabolicDisordersWeightLossEvent,
+    ALL,
+    CONDITIONS,
+    EVENTS,
     HSI_CardioMetabolicDisorders_Investigations,
     HSI_CardioMetabolicDisorders_Refill_Medication,
     HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment,
     HSI_CardioMetabolicDisorders_StartWeightLossAndMedication,
 )
-from tlo.methods.demography import AgeUpdateEvent, age_at_date
-from tlo.methods.healthsystem import HealthSystemScheduler
-from tlo.methods.hsi_generic_first_appts import (
-    HSI_GenericEmergencyFirstAppt,
-    HSI_GenericNonEmergencyFirstAppt,
-)
 
-try:
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-except NameError:
-    # running interactively
-    resourcefilepath = Path('./resources')
+start_date = Date(2010, 1, 1)
 
-output_files = dict()
+
+# --- Helpers for the port's API (TLO's tests used the population dataframe and the event queues)
+
+def set_par(sim, name, **values):
+    """ Change some values of a parameter of CardioMetabolicDisorders that is a dict (e.g. 'diabetes_onset') """
+    p = sim.modules['CardioMetabolicDisorders'].parameters
+    p[name] = {**p[name], **values}
+
+
+def scale_par(sim, name, factor):
+    """ Multiply every value of a parameter that is a dict (TLO's `p[name] *= factor`, on a Series) """
+    p = sim.modules['CardioMetabolicDisorders'].parameters
+    p[name] = {k: v * factor for k, v in p[name].items()}
+
+
+def adults(sim, min_age=20):
+    """ The people alive aged `min_age` or over """
+    uids = sim.people.alive.uids
+    return uids[sim.modules['Demography'].age_years[uids] >= min_age]
+
+
+def set_age(sim, uids, years):
+    """ Make these people these ages today """
+    dem = sim.modules['Demography']
+    dem.date_of_birth[uids] = sim.ti - np.asarray(years) * DAYS_IN_YEAR - 1
+    dem.update_ages(uids)
+
+
+def nc(sim, name):
+    """ A property of CardioMetabolicDisorders by its name (e.g. 'nc_diabetes') """
+    return sim.modules['CardioMetabolicDisorders'][name]
+
+
+def queued(sim, person_id):
+    """ The HSIs waiting to run for a person, as (HSI, facility level, info) (TLO's `find_events_for_person()`) """
+    q = sim.modules['HealthSystem'].queue.flush()
+    rows = q.uids == person_id
+    return [(q.hsis[code][0], q.hsis[code][1], info) for code, info in zip(q.hsi[rows], q.info[rows])]
+
+
+def reset_queue(sim):
+    """ Empty the queue of HSIs (TLO's `HealthSystem.reset_queue()`) """
+    q = sim.modules['HealthSystem'].queue.flush()
+    q.drop(np.ones(len(q.uids), dtype=bool))
+
+
+def start_sim_and_clear_event_queues(sim, end_date=Date(2010, 2, 1)):
+    """Make the population and initialise the simulation, without running a day, then clear the queue of HSIs"""
+    sim.initialise(end_date=end_date)
+    reset_queue(sim)
+    cmd = sim.modules['CardioMetabolicDisorders']
+    for e in EVENTS:  # And the events scheduled for individuals
+        cmd[f'ti_{e}'].raw[:] = np.nan
+    for c in CONDITIONS:
+        cmd[f'ti_death_{c}'].raw[:] = np.nan
+    cmd.weight_loss = {}
+    return sim
+
+
+def died_of(sim, cause):
+    """ Whether anyone ever has died of a cause """
+    df = sim.population.props
+    return (df.loc[~df.is_alive & ~df.date_of_birth.isna(), 'cause_of_death'] == cause).any()
 
 
 def routine_checks(sim):
     """
-    Basic checks for the module: types of columns, onset and deaths of each condition and event
+    Basic checks for the module: onset and deaths of each condition and event
     """
-
-    # Check types of columns
-    df = sim.population.props
-    orig = sim.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
-
     # check that someone has had onset of each condition
 
     df = sim.population.props
@@ -66,47 +111,37 @@ def routine_checks(sim):
     assert df.nc_ever_heart_attack.any()
 
     # check that someone dies of each condition that has a death rate associated with it
-    assert (df.cause_of_death.loc[~df.is_alive & ~df.date_of_birth.isna()] == 'diabetes').any()
-    assert (df.cause_of_death.loc[~df.is_alive & ~df.date_of_birth.isna()] == 'chronic_ischemic_hd').any()
-    assert (df.cause_of_death.loc[~df.is_alive & ~df.date_of_birth.isna()] == 'chronic_kidney_disease').any()
-    assert (df.cause_of_death.loc[~df.is_alive & ~df.date_of_birth.isna()] == 'ever_stroke').any()
-    assert (df.cause_of_death.loc[~df.is_alive & ~df.date_of_birth.isna()] == 'ever_heart_attack').any()
+    for cause in ['diabetes', 'chronic_ischemic_hd', 'chronic_kidney_disease', 'ever_stroke', 'ever_heart_attack']:
+        assert died_of(sim, cause)
 
 
-@pytest.mark.slow
+def all_modules(**hs_kwargs):
+    return [demography.Demography(),
+            enhanced_lifestyle.Lifestyle(),
+            healthsystem.HealthSystem(**hs_kwargs),
+            symptommanager.SymptomManager(),
+            healthseekingbehaviour.HealthSeekingBehaviour(),
+            healthburden.HealthBurden(),
+            simplified_births.SimplifiedBirths(),
+            depression.Depression(),
+            cardio_metabolic_disorders.CardioMetabolicDisorders()
+            ]
+
+
 def test_basic_run(seed):
     # --------------------------------------------------------------------------
     # Create and run a short but big population simulation for use in the tests
-    sim = Simulation(start_date=Date(year=2010, month=1, day=1), seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=Date(year=2010, month=1, day=1), seed=seed, log_config=dict(suppress_stdout=True))
 
     # Register the appropriate modules
-    sim.register(demography.Demography(),
-                 enhanced_lifestyle.Lifestyle(),
-                 healthsystem.HealthSystem(disable=True),
-                 symptommanager.SymptomManager(),
-                 healthseekingbehaviour.HealthSeekingBehaviour(),
-                 healthburden.HealthBurden(),
-                 simplified_births.SimplifiedBirths(),
-                 depression.Depression(),
-                 cardio_metabolic_disorders.CardioMetabolicDisorders()
-                 )
+    sim.register(*all_modules(disable=True))
 
     # Set incidence/death rates of conditions to high values to decrease run time
-
-    p = sim.modules['CardioMetabolicDisorders'].parameters
-
-    p['diabetes_onset']["baseline_annual_probability"] = 0.75
-    p['hypertension_onset']["baseline_annual_probability"] = 0.75
-    p['chronic_lower_back_pain_onset']["baseline_annual_probability"] = 0.75
-    p['chronic_kidney_disease_onset']["baseline_annual_probability"] = 0.75
-    p['chronic_ischemic_hd_onset']["baseline_annual_probability"] = 0.75
-    p['ever_stroke_onset']["baseline_annual_probability"] = 0.75
-    p['ever_heart_attack_onset']["baseline_annual_probability"] = 0.75
-    p['diabetes_death']["baseline_annual_probability"] = 0.75
-    p['chronic_kidney_disease_death']["baseline_annual_probability"] = 0.75
-    p['chronic_ischemic_hd_death']["baseline_annual_probability"] = 0.75
-    p['ever_stroke_death']["baseline_annual_probability"] = 0.75
-    p['ever_heart_attack_death']["baseline_annual_probability"] = 0.75
+    for c in ['diabetes', 'hypertension', 'chronic_lower_back_pain', 'chronic_kidney_disease', 'chronic_ischemic_hd',
+              'ever_stroke', 'ever_heart_attack']:
+        set_par(sim, f'{c}_onset', baseline_annual_probability=0.75)
+    for c in ['diabetes', 'chronic_kidney_disease', 'chronic_ischemic_hd', 'ever_stroke', 'ever_heart_attack']:
+        set_par(sim, f'{c}_death', baseline_annual_probability=0.75)
 
     sim.make_initial_population(n=5000)
     sim.simulate(end_date=Date(year=2011, month=1, day=1))
@@ -115,41 +150,26 @@ def test_basic_run(seed):
     hsi_checks(sim)
 
 
-@pytest.mark.slow
 def test_basic_run_with_high_incidence_hypertension(seed):
     """This sim makes one condition very common and the others non-existent to check basic functions for prevalence and
     death"""
 
     # Create and run a short but big population simulation for use in the tests
-    sim = Simulation(start_date=Date(year=2010, month=1, day=1), seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=Date(year=2010, month=1, day=1), seed=seed, log_config=dict(suppress_stdout=True))
 
     # Register the appropriate modules
-    sim.register(demography.Demography(),
-                 enhanced_lifestyle.Lifestyle(),
-                 healthsystem.HealthSystem(disable=True),
-                 symptommanager.SymptomManager(),
-                 healthseekingbehaviour.HealthSeekingBehaviour(),
-                 healthburden.HealthBurden(),
-                 simplified_births.SimplifiedBirths(),
-                 depression.Depression(),
-                 cardio_metabolic_disorders.CardioMetabolicDisorders()
-                 )
-    p = sim.modules['CardioMetabolicDisorders'].parameters
+    sim.register(*all_modules(disable=True))
 
     # Set incidence of hypertension very high and incidence of all other conditions to 0, set initial prevalence of
     # other conditions to 0
-
-    p['hypertension_onset']["baseline_annual_probability"] = float('inf')
-    p['chronic_ischemic_hd_onset']["baseline_annual_probability"] = float('inf')
-    p['diabetes_onset'] *= 0.0
-    p['chronic_lower_back_pain_onset'] *= 0.0
-    p['chronic_kidney_disease_onset'] *= 0.0
-    p['diabetes_initial_prev'] *= 0.0
-    p['chronic_lower_back_pain_initial_prev'] *= 0.0
-    p['chronic_kidney_disease_initial_prev'] *= 0.0
+    set_par(sim, 'hypertension_onset', baseline_annual_probability=float('inf'))
+    set_par(sim, 'chronic_ischemic_hd_onset', baseline_annual_probability=float('inf'))
+    for name in ['diabetes_onset', 'chronic_lower_back_pain_onset', 'chronic_kidney_disease_onset', 'diabetes_initial_prev',
+                 'chronic_lower_back_pain_initial_prev', 'chronic_kidney_disease_initial_prev']:
+        scale_par(sim, name, 0.0)
 
     # Increase RR of heart disease very high if individual has hypertension
-    p['chronic_ischemic_hd_onset']["rr_hypertension"] = float('inf')
+    set_par(sim, 'chronic_ischemic_hd_onset', rr_hypertension=float('inf'))
 
     sim.make_initial_population(n=2000)
     sim.simulate(end_date=Date(year=2013, month=1, day=1))
@@ -162,13 +182,11 @@ def test_basic_run_with_high_incidence_hypertension(seed):
     assert not df.nc_chronic_kidney_disease.any()
 
     # check that no one has died from conditions that were set to zero incidence
-    assert not (df.loc[~df.is_alive & ~df.date_of_birth.isna(), 'cause_of_death'] == 'diabetes').any()
-    assert not (df.loc[~df.is_alive & ~df.date_of_birth.isna(), 'cause_of_death'] == 'chronic_kidney_disease').any()
+    assert not died_of(sim, 'diabetes')
+    assert not died_of(sim, 'chronic_kidney_disease')
 
     # restrict population to individuals aged >=20 at beginning of sim
-    start_date = pd.Timestamp(year=2010, month=1, day=1)
-    df['start_date'] = pd.to_datetime(start_date)
-    df['diff_years'] = age_at_date(df.start_date, df.date_of_birth)
+    df['diff_years'] = (pd.Timestamp(start_date) - df.date_of_birth).dt.days / DAYS_IN_YEAR
     df = df[df['diff_years'] >= 20]
     df = df[df.is_alive]
 
@@ -179,69 +197,34 @@ def test_basic_run_with_high_incidence_hypertension(seed):
 
 def hsi_checks(sim):
     """
-    Basic checks for the module: types of columns, onset and deaths of each condition and event
+    Basic checks for the module: diagnosis and treatment of each condition and event
     """
 
     df = sim.population.props
 
     # check that all conditions and events have someone diagnosed
-    assert df.nc_diabetes_ever_diagnosed.any()
-    assert df.nc_hypertension_ever_diagnosed.any()
-    assert df.nc_chronic_lower_back_pain_ever_diagnosed.any()
-    assert df.nc_chronic_kidney_disease_ever_diagnosed.any()
-    assert df.nc_chronic_ischemic_hd_ever_diagnosed.any()
-    assert df.nc_ever_stroke_ever_diagnosed.any()
-    assert df.nc_ever_heart_attack_ever_diagnosed.any()
-
-    # check that diagnosis and treatment are never applied to those who have never had the condition
+    for c in ALL:
+        assert df[f'nc_{c}_ever_diagnosed'].any()
 
     # check that all conditions and events have someone on medication
-    assert df.nc_diabetes_on_medication.any()
-    assert df.nc_hypertension_on_medication.any()
-    assert df.nc_chronic_lower_back_pain_on_medication.any()
-    assert df.nc_chronic_kidney_disease_on_medication.any()
-    assert df.nc_chronic_ischemic_hd_on_medication.any()
-    assert df.nc_ever_stroke_on_medication.any()
-    assert df.nc_ever_heart_attack_on_medication.any()
+    for c in ALL:
+        assert df[f'nc_{c}_on_medication'].any()
 
     # check that those who have ever been diagnosed have a date of last test
-
-    assert pd.notnull(df.loc[df.nc_diabetes_ever_diagnosed, 'nc_diabetes_date_last_test']).all()
-    assert pd.notnull(df.loc[df.nc_hypertension_ever_diagnosed, 'nc_hypertension_date_last_test']).all()
-    assert pd.notnull(
-        df.loc[df.nc_chronic_lower_back_pain_ever_diagnosed, 'nc_chronic_lower_back_pain_date_last_test']).all()
-    assert pd.notnull(df.loc[df.nc_chronic_kidney_disease_ever_diagnosed,
-                             'nc_chronic_kidney_disease_date_last_test']).all()
-    assert pd.notnull(df.loc[df.nc_chronic_ischemic_hd_ever_diagnosed, 'nc_chronic_ischemic_hd_date_last_test']).all()
+    for c in CONDITIONS:
+        assert pd.notnull(df.loc[df[f'nc_{c}_ever_diagnosed'], f'nc_{c}_date_last_test']).all()
 
     # check that everyone receiving medication for a condition has been diagnosed
-
-    assert df.loc[df.is_alive & df.nc_diabetes_on_medication].nc_diabetes_ever_diagnosed.all()
-    assert df.loc[df.is_alive & df.nc_hypertension_on_medication].nc_hypertension_ever_diagnosed.all()
-    assert df.loc[
-        df.is_alive & df.nc_chronic_lower_back_pain_on_medication].nc_chronic_lower_back_pain_ever_diagnosed.all()
-    assert df.loc[
-        df.is_alive & df.nc_chronic_kidney_disease_on_medication].nc_chronic_kidney_disease_ever_diagnosed.all()
-    assert df.loc[
-        df.is_alive & df.nc_chronic_ischemic_hd_on_medication].nc_chronic_ischemic_hd_ever_diagnosed.all()
-    assert df.loc[df.is_alive & df.nc_ever_stroke_on_medication].nc_ever_stroke_ever_diagnosed.all()
-    assert df.loc[df.is_alive & df.nc_ever_heart_attack_on_medication].nc_ever_heart_attack_ever_diagnosed.all()
-
-
-def start_sim_and_clear_event_queues(sim):
-    """Simulate for 0 days so as to complete all the initialisation steps, but then clear the event queues"""
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-    sim.modules['HealthSystem'].reset_queue()
-    return sim
+    for c in ALL:
+        assert df.loc[df.is_alive & df[f'nc_{c}_on_medication'], f'nc_{c}_ever_diagnosed'].all()
 
 
 def test_if_health_system_cannot_run(seed):
     # Make the health-system unavailable to run any HSI event and check events to make sure no one initiates or
     # continues treatment
 
-    start_date = Date(2010, 1, 1)
     popsize = 1000
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
 
     # Register the appropriate modules
     sim.register(demography.Demography(),
@@ -259,66 +242,38 @@ def test_if_health_system_cannot_run(seed):
 
     # Get the simulation running and clear the event queues:
     sim = start_sim_and_clear_event_queues(sim)
+    cmd = sim.modules['CardioMetabolicDisorders']
+    dem = sim.modules['Demography']
 
     # person_id=0:  Adult woman with diabetes, diagnosed and ready to start medication
-    df = sim.population.props
-    df.at[0, "sex"] = "F"
-    df.at[0, "age_years"] = 60
-    df.at[0, "nc_diabetes"] = True
-    df.at[0, "nc_diabetes_on_medication"] = False
-    df.at[0, "nc_diabetes_ever_diagnosed"] = True
-
     # person_id=1:  Adult woman with diabetes, diagnosed and already on medication
-    df.at[1, "sex"] = "F"
-    df.at[1, "age_years"] = 60
-    df.at[1, "nc_diabetes"] = True
-    df.at[1, "nc_diabetes_on_medication"] = True
-    df.at[1, "nc_diabetes_ever_diagnosed"] = True
+    people = ss.uids([0, 1])
+    dem.sex[people] = 'F'
+    sim.people.female[people] = True
+    set_age(sim, people, 60)
+    cmd.nc_diabetes[people] = True
+    cmd.nc_diabetes_ever_diagnosed[people] = True
+    cmd.nc_diabetes_on_medication[people] = np.array([False, True])
 
     # schedule each person  a treatment
-    sim.modules['HealthSystem'].schedule_hsi_event(
-        HSI_CardioMetabolicDisorders_StartWeightLossAndMedication(person_id=0, module=sim.modules[
-            'CardioMetabolicDisorders'], condition='diabetes'),
-        topen=sim.date,
-        tclose=sim.date + pd.DateOffset(days=1),
-        priority=0
-    )
-    sim.modules['HealthSystem'].schedule_hsi_event(
-        HSI_CardioMetabolicDisorders_Refill_Medication(person_id=1, module=sim.modules['CardioMetabolicDisorders'],
-                                                       condition='diabetes'),
-        topen=sim.date,
-        tclose=sim.date + pd.DateOffset(days=1),
-        priority=0
-    )
+    hs = sim.modules['HealthSystem']
+    k = ALL.index('diabetes')
+    hs.schedule(cmd.start_hsi, ss.uids([0]), topen=sim.ti, tclose=sim.ti + 1, priority=0, info=k)
+    hs.schedule(cmd.refill_hsi, ss.uids([1]), topen=sim.ti, tclose=sim.ti + 1, priority=0, info=k)
 
-    # Run the HealthSystemScheduler for the days (the HSI should not be run and the never_run function should be called)
-    hss = HealthSystemScheduler(module=sim.modules['HealthSystem'])
-    for i in range(3):
-        sim.date = sim.date + pd.DateOffset(days=i)
-        hss.apply(sim.population)
+    # Run the health system for some days (the HSI should not be run and the never_run function should be called)
+    sim.run_simulation_to(to_date=start_date + pd.DateOffset(days=3))
 
     # check that neither person is on medication
-    assert not df.at[0, "nc_diabetes_on_medication"]
-    assert not df.at[1, "nc_diabetes_on_medication"]
+    assert not cmd.nc_diabetes_on_medication[people].any()
 
 
 # helper function to run the sim with the healthcare system disabled
 def make_simulation_health_system_disabled(seed):
     """Make the simulation with the healthcare system disabled
     """
-    sim = Simulation(start_date=Date(year=2010, month=1, day=1), seed=seed, resourcefilepath=resourcefilepath)
-
-    # Register the appropriate modules
-    sim.register(demography.Demography(),
-                 enhanced_lifestyle.Lifestyle(),
-                 healthsystem.HealthSystem(disable_and_reject_all=True),
-                 symptommanager.SymptomManager(),
-                 healthseekingbehaviour.HealthSeekingBehaviour(),
-                 healthburden.HealthBurden(),
-                 simplified_births.SimplifiedBirths(),
-                 depression.Depression(),
-                 cardio_metabolic_disorders.CardioMetabolicDisorders()
-                 )
+    sim = Simulation(start_date=Date(year=2010, month=1, day=1), seed=seed, log_config=dict(suppress_stdout=True))
+    sim.register(*all_modules(disable_and_reject_all=True))
     return sim
 
 
@@ -326,24 +281,11 @@ def make_simulation_health_system_disabled(seed):
 def make_simulation_health_system_functional(seed, cons_availability='all'):
     """Make the simulation with the healthcare system enabled and no cons constraints
     """
-    sim = Simulation(start_date=Date(year=2010, month=1, day=1), seed=seed, resourcefilepath=resourcefilepath)
-
-    # Register the appropriate modules
-    sim.register(demography.Demography(),
-                 enhanced_lifestyle.Lifestyle(),
-                 healthsystem.HealthSystem(disable=False, mode_appt_constraints=1,
-                                           cons_availability=cons_availability),
-                 symptommanager.SymptomManager(),
-                 healthseekingbehaviour.HealthSeekingBehaviour(),
-                 healthburden.HealthBurden(),
-                 simplified_births.SimplifiedBirths(),
-                 depression.Depression(),
-                 cardio_metabolic_disorders.CardioMetabolicDisorders()
-                 )
+    sim = Simulation(start_date=Date(year=2010, month=1, day=1), seed=seed, log_config=dict(suppress_stdout=True))
+    sim.register(*all_modules(disable=False, mode_appt_constraints=1, cons_availability=cons_availability))
     return sim
 
 
-@pytest.mark.slow
 def test_if_no_health_system_and_zero_death(seed):
     """"
     Make the health-system unavailable to run any HSI event and set death rate to zero to check that no one dies
@@ -355,27 +297,24 @@ def test_if_no_health_system_and_zero_death(seed):
     for condition in condition_list:
         # Disable the healthcare system
         sim = make_simulation_health_system_disabled(seed)
-        # make initial population
-        sim.make_initial_population(n=2000)
-        # force all individuals to have condition
-        sim.population.props.loc[
-            sim.population.props.is_alive & (sim.population.props.age_years >= 20), f"nc_{condition}"] = True
-
-        p = sim.modules['CardioMetabolicDisorders'].parameters
 
         # set annual probability of death from condition to zero
-        p[f'{condition}_death']["baseline_annual_probability"] = 0
+        set_par(sim, f'{condition}_death', baseline_annual_probability=0)
+
+        # make initial population
+        sim.make_initial_population(n=2000)
+        sim.initialise(end_date=Date(year=2011, month=1, day=1))
+
+        # force all individuals to have condition
+        nc(sim, f'nc_{condition}')[adults(sim)] = True
 
         # simulate for one year
-        sim.simulate(end_date=Date(year=2011, month=1, day=1))
+        sim.run_simulation_to(to_date=Date(year=2011, month=1, day=1))
 
         # check that no one died of condition
-        df = sim.population.props
-
-        assert not (df.loc[~df.is_alive & ~df.date_of_birth.isna(), 'cause_of_death'] == f'{condition}').any()
+        assert not died_of(sim, condition)
 
 
-@pytest.mark.slow
 def test_if_no_health_system_and_high_risk_of_death(seed):
     """"
     Make the health-system unavailable to run any HSI event and set death rate to 100% to check that everyone dies
@@ -387,29 +326,22 @@ def test_if_no_health_system_and_high_risk_of_death(seed):
     for condition in condition_list:
         # Disable the healthcare system
         sim = make_simulation_health_system_disabled(seed)
-        # make initial population
-        sim.make_initial_population(n=50)
-        # force all individuals to have condition
-        sim.population.props.loc[
-            sim.population.props.is_alive & (sim.population.props.age_years >= 20), f"nc_{condition}"] = True
-
-        p = sim.modules['CardioMetabolicDisorders'].parameters
 
         # set annual probability of death from condition to 1
-        p[f'{condition}_death']["baseline_annual_probability"] = float('inf')
-        p[f'{condition}_death']["rr_20_24"] = 1
-        p[f'{condition}_death']["rr_25_29"] = 1
-        p[f'{condition}_death']["rr_30_34"] = 1
-        p[f'{condition}_death']["rr_35_39"] = 1
-        p[f'{condition}_death']["rr_40_44"] = 1
-        p[f'{condition}_death']["rr_45_49"] = 1
-        p[f'{condition}_death']["rr_50_54"] = 1
-        p[f'{condition}_death']["rr_55_59"] = 1
-        p[f'{condition}_onset']["baseline_annual_probability"] = 0
-        p[f'{condition}_hsi']["pr_treatment_works"] = 0
+        set_par(sim, f'{condition}_death', baseline_annual_probability=float('inf'),
+                **{f'rr_{a}_{a + 4}': 1 for a in range(20, 60, 5)})
+        set_par(sim, f'{condition}_onset', baseline_annual_probability=0)
+        set_par(sim, f'{condition}_hsi', pr_treatment_works=0)
+
+        # make initial population
+        sim.make_initial_population(n=50)
+        sim.initialise(end_date=Date(year=2011, month=1, day=1))
+
+        # force all individuals to have condition
+        nc(sim, f'nc_{condition}')[adults(sim)] = True
 
         # simulate for one year
-        sim.simulate(end_date=Date(year=2011, month=1, day=1))
+        sim.run_simulation_to(to_date=Date(year=2011, month=1, day=1))
 
         # check that everyone one died
         df = sim.population.props
@@ -421,27 +353,23 @@ def test_if_no_health_system_and_high_risk_of_death(seed):
     for event in event_list:
         # Disable the healthcare system
         sim = make_simulation_health_system_disabled(seed)
-        # make initial population
-        sim.make_initial_population(n=50)
-
-        p = sim.modules['CardioMetabolicDisorders'].parameters
 
         # increase annual probability of onset and death (values > 1 to ensure probability is still greater than 1.0
         #  after accounting for protective characteristics).
-        p[f'{event}_onset']["baseline_annual_probability"] = 10_000.0
-        p[f'{event}_death']["baseline_annual_probability"] = 10_000.0
+        set_par(sim, f'{event}_onset', baseline_annual_probability=10_000.0)
+        set_par(sim, f'{event}_death', baseline_annual_probability=10_000.0)
+
+        # make initial population
+        sim.make_initial_population(n=50)
 
         # simulate for one year
         sim.simulate(end_date=Date(year=2011, month=1, day=1))
 
-        # check that no one died of condition
+        # check that everyone who had the event died of it
         df = sim.population.props
-
-        assert not (
-            df.loc[~df.date_of_birth.isna() & pd.isnull(df[f'nc_{event}']) & (df.age_years >= 20), 'is_alive']).any()
+        assert not (df.loc[~df.date_of_birth.isna() & df[f'nc_{event}'] & (df.age_years >= 20), 'is_alive']).any()
 
 
-@pytest.mark.slow
 def test_if_medication_prevents_all_death(seed):
     """"
     Make medication 100% effective to check that no one dies
@@ -451,108 +379,91 @@ def test_if_medication_prevents_all_death(seed):
     condition_list = ['diabetes', 'chronic_kidney_disease', 'chronic_ischemic_hd']
     for condition in condition_list:
         sim = make_simulation_health_system_functional(seed=seed, cons_availability='all')
-        sim.make_initial_population(n=50)
-
-        # force all individuals to have condition and be on medication
-        sim.population.props.loc[
-            sim.population.props.is_alive & (sim.population.props.age_years >= 20), f"nc_{condition}"] = True
-        sim.population.props.loc[
-            sim.population.props.is_alive & (sim.population.props.age_years >= 20),
-            f"nc_{condition}_on_medication"] = True
-        sim.population.props.loc[
-            sim.population.props.is_alive & (sim.population.props.age_years >= 20),
-            f"nc_{condition}_medication_prevents_death"] = True
 
         # set probability of treatment working to 1 and increase annual risk of death
-        p = sim.modules['CardioMetabolicDisorders'].parameters
-        p[f'{condition}_hsi']["pr_treatment_works"] = 1
-        p[f'{condition}_death']["baseline_annual_probability"] = float('inf')
+        set_par(sim, f'{condition}_hsi', pr_treatment_works=1)
+        set_par(sim, f'{condition}_death', baseline_annual_probability=float('inf'))
 
-        sim.simulate(end_date=Date(year=2011, month=1, day=1))
+        sim.make_initial_population(n=50)
+        sim.initialise(end_date=Date(year=2011, month=1, day=1))
+
+        # force all individuals to have condition and be on medication
+        for prop in [f'nc_{condition}', f'nc_{condition}_on_medication', f'nc_{condition}_medication_prevents_death']:
+            nc(sim, prop)[adults(sim)] = True
+
+        sim.run_simulation_to(to_date=Date(year=2011, month=1, day=1))
 
         # check that no one died of condition while on medication
-        df = sim.population.props
-
-        assert not (df.loc[~df.is_alive & ~df.date_of_birth.isna(), 'cause_of_death'] == f'{condition}').any()
+        assert not died_of(sim, condition)
 
     event_list = ['ever_stroke', 'ever_heart_attack']
 
     for event in event_list:
         # Create the sim with an enabled healthcare system
         sim = make_simulation_health_system_functional(seed=seed, cons_availability='all')
-        # make initial population
-        sim.make_initial_population(n=50)
-
-        p = sim.modules['CardioMetabolicDisorders'].parameters
 
         # increase annual probability of onset & probability of death ((values > 1 to ensure probability is still
         #  greater than 1.0 after accounting for protective characteristics).
-        p[f'{event}_onset']["baseline_annual_probability"] = 10_000.0
-        p[f'{event}_death']["baseline_annual_probability"] = 10_000.0
+        set_par(sim, f'{event}_onset', baseline_annual_probability=10_000.0)
+        set_par(sim, f'{event}_death', baseline_annual_probability=10_000.0)
 
         # set probability of treatment working to 1
-        p[f'{event}_hsi']["pr_treatment_works"] = 1
-        p['prob_care_provided_given_seek_emergency_care'] = 1.0
+        set_par(sim, f'{event}_hsi', pr_treatment_works=1)
+        sim.modules['CardioMetabolicDisorders'].parameters['prob_care_provided_given_seek_emergency_care'] = 1.0
+
+        # make initial population
+        sim.make_initial_population(n=50)
 
         # simulate for one year
         sim.simulate(end_date=Date(year=2011, month=1, day=1))
 
         # check that no one died of event
-        df = sim.population.props
-        assert not (df.loc[~df.is_alive & ~df.date_of_birth.isna(), 'cause_of_death'] == f'{event}').any()
+        assert not died_of(sim, event)
 
 
-@pytest.mark.slow
 def test_symptoms(seed):
     """"
     Test that if symptoms are onset with 100% probability, all persons with condition have symptoms
     """
 
     # Create and run a short simulation for use in the tests
-    sim = Simulation(start_date=Date(year=2010, month=1, day=1), seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=Date(year=2010, month=1, day=1), seed=seed, log_config=dict(suppress_stdout=True))
 
     # Register the appropriate modules
-    sim.register(demography.Demography(),
-                 enhanced_lifestyle.Lifestyle(),
-                 healthsystem.HealthSystem(disable=True),
-                 symptommanager.SymptomManager(),
-                 healthseekingbehaviour.HealthSeekingBehaviour(),
-                 healthburden.HealthBurden(),
-                 simplified_births.SimplifiedBirths(),
-                 depression.Depression(),
-                 cardio_metabolic_disorders.CardioMetabolicDisorders()
-                 )
-    p = sim.modules['CardioMetabolicDisorders'].parameters
+    sim.register(*all_modules(disable=True))
 
-    # Set incidence of hypertension very high and incidence of all other conditions to 0, set initial prevalence of
-    # other conditions to 0
-    p['diabetes_onset']["baseline_annual_probability"] = 10_000.0
-    p['diabetes_symptoms']['diabetes_symptoms'] = 10_000.0
-    p['chronic_ischemic_hd_onset']["baseline_annual_probability"] = 10_000.0
-    p['chronic_ischemic_hd_symptoms']['chronic_ischemic_hd_symptoms'] = 10_000.0
-    p['chronic_lower_back_pain_onset']["baseline_annual_probability"] = 10_000.0
-    p['chronic_lower_back_pain_symptoms']['chronic_lower_back_pain_symptoms'] = 10_000.0
-    p['chronic_kidney_disease_onset']["baseline_annual_probability"] = 10_000.0
-    p['chronic_kidney_disease_symptoms']['chronic_kidney_disease_symptoms'] = 10_000.0
+    for c in ['diabetes', 'chronic_ischemic_hd', 'chronic_lower_back_pain', 'chronic_kidney_disease']:
+        set_par(sim, f'{c}_onset', baseline_annual_probability=10_000.0)
+        set_par(sim, f'{c}_symptoms', **{f'{c}_symptoms': 10_000.0})
 
     sim.make_initial_population(n=100)
     sim.simulate(end_date=Date(year=2011, month=1, day=1))
 
     df = sim.population.props
     df = df[df.is_alive]
-    who_has_diabetes = df[df['nc_diabetes']].index.to_list()
-    who_has_diabetes_symptoms = sim.modules['SymptomManager'].who_has('diabetes_symptoms')
-    who_has_chronic_ischemic_hd = df[df['nc_chronic_ischemic_hd']].index.to_list()
-    who_has_chronic_ischemic_hd_symptoms = sim.modules['SymptomManager'].who_has('chronic_ischemic_hd_symptoms')
-    who_has_chronic_lower_back_pain = df[df['nc_chronic_lower_back_pain']].index.to_list()
-    who_has_chronic_lower_back_pain_symptoms = sim.modules['SymptomManager'].who_has('chronic_lower_back_pain_symptoms')
-    who_has_chronic_kidney_disease = df[df['nc_chronic_kidney_disease']].index.to_list()
-    who_has_chronic_kidney_disease_symptoms = sim.modules['SymptomManager'].who_has('chronic_kidney_disease_symptoms')
+    sm = sim.modules['SymptomManager']
+    for c in ['diabetes', 'chronic_ischemic_hd', 'chronic_lower_back_pain', 'chronic_kidney_disease']:
+        assert df[df[f'nc_{c}']].index.to_list() == list(sm.who_has(f'{c}_symptoms'))
 
-    assert who_has_diabetes == who_has_diabetes_symptoms
-    assert who_has_chronic_ischemic_hd == who_has_chronic_ischemic_hd_symptoms
-    assert who_has_chronic_lower_back_pain == who_has_chronic_lower_back_pain_symptoms
-    assert who_has_chronic_kidney_disease == who_has_chronic_kidney_disease_symptoms
+
+def make_person_with_condition(seed, condition, diagnosed=False, cons_availability='all'):
+    """ A simulation (initialised, with an empty queue) in which person 0 has the condition, isn't on medication, and is
+    overweight """
+    sim = make_simulation_health_system_functional(seed=seed, cons_availability=cons_availability)
+    sim.make_initial_population(n=50)
+    sim = start_sim_and_clear_event_queues(sim)
+    person = ss.uids([0])
+    nc(sim, f'nc_{condition}')[person] = True
+    nc(sim, f'nc_{condition}_ever_diagnosed')[person] = diagnosed
+    nc(sim, f'nc_{condition}_on_medication')[person] = False
+    sim.modules['Lifestyle'].li_bmi[person] = 4
+    return sim, person
+
+
+def run_hsi(sim, person_id, hsi_type):
+    """ Run, for a person, the HSIs of a type waiting for them (TLO's `hsi_event.apply()`) """
+    for hsi, _, info in [x for x in queued(sim, person_id) if isinstance(x[0], hsi_type)]:
+        hsi.apply(ss.uids([person_id]), np.array([info]))
 
 
 def test_hsi_investigation_not_following_symptoms(seed):
@@ -563,42 +474,24 @@ def test_hsi_investigation_not_following_symptoms(seed):
     condition_list = ['diabetes', 'hypertension', 'chronic_lower_back_pain', 'chronic_kidney_disease',
                       'chronic_ischemic_hd']
     for condition in condition_list:
-        # Create the sim with an enabled healthcare system
-        sim = make_simulation_health_system_functional(seed=seed)
-
-        # make initial population
-        sim.make_initial_population(n=50)
-
-        # simulate for zero days
-        sim = start_sim_and_clear_event_queues(sim)
-
-        df = sim.population.props
-
         # Get target person and make them have condition but not be diagnosed yet, and high enough BMI for them to
         # receive weight loss treatment
-        person_id = 0
-        df.at[person_id, f"nc_{condition}"] = True
-        df.at[person_id, f"nc_{condition}_ever_diagnosed"] = False
-        df.at[person_id, f"nc_{condition}_on_medication"] = False
-        df.at[person_id, 'li_bmi'] = 4
+        sim, person = make_person_with_condition(seed, condition)
+        cmd = sim.modules['CardioMetabolicDisorders']
 
-        # Run the InvestigationNotFollowingSymptoms event
-        t = HSI_CardioMetabolicDisorders_Investigations(module=sim.modules[
-            'CardioMetabolicDisorders'], person_id=person_id, conditions_to_investigate=[f'{condition}'])
-        t.apply(person_id=person_id, squeeze_factor=0.0)
+        # Run the Investigations HSI for the condition
+        cmd.investigations_hsi.apply(person, np.array([1 << CONDITIONS.index(condition)]))
 
         # Check that there is StartWeightLossAndMedication event scheduled
-        date_event, event = [
-            ev for ev in sim.modules['HealthSystem'].find_events_for_person(person_id) if
-            isinstance(ev[1], cardio_metabolic_disorders.HSI_CardioMetabolicDisorders_StartWeightLossAndMedication)
-        ][0]
+        starts = [x for x in queued(sim, 0) if isinstance(x[0], HSI_CardioMetabolicDisorders_StartWeightLossAndMedication)]
+        assert [info for _, _, info in starts] == [ALL.index(condition)]
 
         # Run the event:
-        event.apply(person_id=person_id, squeeze_factor=0.0)
+        run_hsi(sim, 0, HSI_CardioMetabolicDisorders_StartWeightLossAndMedication)
 
         # Check that the person has now experienced weight loss treatment (except for CKD)
         if condition != 'chronic_kidney_disease':
-            assert df.at[person_id, "nc_ever_weight_loss_treatment"]
+            assert cmd.nc_ever_weight_loss_treatment[person].all()
 
 
 def test_hsi_investigation_following_symptoms(seed):
@@ -609,49 +502,25 @@ def test_hsi_investigation_following_symptoms(seed):
     # hypertension).
     condition_list = ['diabetes', 'chronic_lower_back_pain', 'chronic_kidney_disease', 'chronic_ischemic_hd']
     for condition in condition_list:
-        # Create the sim with an enabled healthcare system
-        sim = make_simulation_health_system_functional(seed=seed)
-
-        # make initial population
-        sim.make_initial_population(n=50)
-
-        # simulate for zero days
-        sim = start_sim_and_clear_event_queues(sim)
-
-        df = sim.population.props
-
         # Get target person and make them have condition, be symptomatic, but not be diagnosed yet, and high enough
         # BMI for them to receive weight loss treatment
-        person_id = 0
-        df.at[person_id, f"nc_{condition}"] = True
-        df.at[person_id, f"nc_{condition}_ever_diagnosed"] = False
-        df.at[person_id, f"nc_{condition}_on_medication"] = False
-        df.at[person_id, 'li_bmi'] = 4
+        sim, person = make_person_with_condition(seed, condition)
+        cmd = sim.modules['CardioMetabolicDisorders']
+        sim.modules['SymptomManager'].change_symptom(person, f'{condition}_symptoms', '+', cmd)
 
-        sim.modules['SymptomManager'].change_symptom(
-            person_id=person_id,
-            symptom_string=f'{condition}_symptoms',
-            disease_module=sim.modules['CardioMetabolicDisorders'],
-            add_or_remove='+'
-        )
-
-        # Run the `HSI_CardioMetabolicDisorders_Investigations` event
-        t = HSI_CardioMetabolicDisorders_Investigations(module=sim.modules[
-            'CardioMetabolicDisorders'], person_id=person_id, conditions_to_investigate=[f'{condition}'])
-        t.apply(person_id=person_id, squeeze_factor=0.0)
+        # Run the Investigations HSI for the condition (bit 5: with a symptom)
+        cmd.investigations_hsi.apply(person, np.array([(1 << CONDITIONS.index(condition)) | (1 << 5)]))
 
         # Check that there is StartWeightLossAndMedication event scheduled
-        date_event, event = [
-            ev for ev in sim.modules['HealthSystem'].find_events_for_person(person_id) if
-            isinstance(ev[1], cardio_metabolic_disorders.HSI_CardioMetabolicDisorders_StartWeightLossAndMedication)
-        ][0]
+        starts = [x for x in queued(sim, 0) if isinstance(x[0], HSI_CardioMetabolicDisorders_StartWeightLossAndMedication)]
+        assert ALL.index(condition) in [info for _, _, info in starts]
 
         # Run the event:
-        event.apply(person_id=person_id, squeeze_factor=0.0)
+        run_hsi(sim, 0, HSI_CardioMetabolicDisorders_StartWeightLossAndMedication)
 
         # Check that the person has now experienced weight loss treatment (except for CKD)
         if condition != 'chronic_kidney_disease':
-            assert df.at[person_id, "nc_ever_weight_loss_treatment"]
+            assert cmd.nc_ever_weight_loss_treatment[person].all()
 
 
 def test_hsi_weight_loss_and_medication(seed):
@@ -661,58 +530,37 @@ def test_hsi_weight_loss_and_medication(seed):
     # Make a list of all conditions and events to run this test for
     condition_list = ['diabetes', 'chronic_lower_back_pain', 'chronic_kidney_disease', 'chronic_ischemic_hd']
     for condition in condition_list:
-        # Create the sim with an enabled healthcare system
-        sim = make_simulation_health_system_functional(seed=seed)
-
-        # make initial population
-        sim.make_initial_population(n=50)
+        # Get target person and make them have condition and diagnosed but not on medication yet
+        sim, person = make_person_with_condition(seed, condition, diagnosed=True)
+        cmd = sim.modules['CardioMetabolicDisorders']
 
         # set probability of weight loss working to 1
-        p = sim.modules['CardioMetabolicDisorders'].parameters
-        p["pr_bmi_reduction"] = 1
+        cmd.parameters["pr_bmi_reduction"] = 1
 
-        # simulate for zero days
-        sim = start_sim_and_clear_event_queues(sim)
-
-        df = sim.population.props
-
-        # Get target person and make them have condition and diagnosed but not on medication yet
-        person_id = 0
-        df.at[person_id, f"nc_{condition}"] = True
-        df.at[person_id, f"nc_{condition}_ever_diagnosed"] = True
-        df.at[person_id, f"nc_{condition}_on_medication"] = False
-        df.at[person_id, "li_bmi"] = 4
-
-        # Run the StartWeightLossAndMedication event
-        t = HSI_CardioMetabolicDisorders_StartWeightLossAndMedication(module=sim.modules[
-            'CardioMetabolicDisorders'], person_id=person_id, condition=f'{condition}')
-        t.apply(person_id=person_id, squeeze_factor=0.0)
+        # Run the StartWeightLossAndMedication HSI
+        cmd.start_hsi.apply(person, np.array([ALL.index(condition)]))
 
         # Check that the individual has received weight loss treatment, is now on medication, and that there is a
         # Refill_Medication event scheduled
-
-        assert df.at[person_id, f"nc_{condition}_on_medication"]
-        assert isinstance(sim.modules['HealthSystem'].HSI_EVENT_QUEUE[0].hsi_event,
-                          HSI_CardioMetabolicDisorders_Refill_Medication)
+        assert nc(sim, f'nc_{condition}_on_medication')[person].all()
+        assert isinstance(queued(sim, 0)[0][0], HSI_CardioMetabolicDisorders_Refill_Medication)
 
         if condition != 'chronic_kidney_disease':  # those with CKD are not recommended to lose weight
             # Check that the individual has received weight loss treatment
-            assert df.at[person_id, 'nc_ever_weight_loss_treatment']
-            # Check that the individual has a CardioMetabolicDisordersWeightLossEvent scheduled
-            events_for_this_person = sim.find_events_for_person(person_id)
-            assert 1 == len(events_for_this_person)
-            next_event_date, next_event_obj = events_for_this_person[0]
-            assert isinstance(next_event_obj, cardio_metabolic_disorders.CardioMetabolicDisordersWeightLossEvent)
-            assert next_event_date >= sim.date
+            assert cmd.nc_ever_weight_loss_treatment[person].all()
+            # Check that the individual has a weight loss event (TLO's CardioMetabolicDisordersWeightLossEvent) scheduled
+            scheduled = [(day, uids) for day, groups in cmd.weight_loss.items() for uids in groups if 0 in uids]
+            assert 1 == len(scheduled)
+            next_event_day, _ = scheduled[0]
+            assert next_event_day >= sim.ti
 
-            # Run the WeightLossEvent
-            t = CardioMetabolicDisordersWeightLossEvent(module=sim.modules['CardioMetabolicDisorders'],
-                                                        person_id=person_id)
-            t.apply(person_id=person_id)
+            # Run the weight loss event today
+            cmd.weight_loss = {sim.ti: [person]}
+            cmd.do_events()
 
             # Check that individual's BMI has reduced by 1 and they are flagged as having experienced weight loss
-            assert df.at[person_id, "li_bmi"] == 3
-            assert df.at[person_id, "nc_weight_loss_worked"]
+            assert (sim.modules['Lifestyle'].li_bmi[person] == sim.modules['Lifestyle'].li_bmi.code(3)).all()
+            assert cmd.nc_weight_loss_worked[person].all()
 
 
 def test_hsi_emergency_events(seed):
@@ -725,47 +573,35 @@ def test_hsi_emergency_events(seed):
         # Create the sim with an enabled healthcare system
         sim = make_simulation_health_system_functional(seed=seed)
 
+        # change treatment parameter to always work
+        set_par(sim, f'{event}_hsi', pr_treatment_works=1)
+        sim.modules['CardioMetabolicDisorders'].parameters['prob_care_provided_given_seek_emergency_care'] = 1.0
+
         # make initial population
         sim.make_initial_population(n=50)
-
-        # change treatment parameter to always work
-        p = sim.modules['CardioMetabolicDisorders'].parameters
-        p[f'{event}_hsi']["pr_treatment_works"] = 1
-        p['prob_care_provided_given_seek_emergency_care'] = 1.0
-
-        # simulate for zero days
         sim = start_sim_and_clear_event_queues(sim)
-
-        df = sim.population.props
+        cmd = sim.modules['CardioMetabolicDisorders']
 
         # Get target person and make them have condition and diagnosed but not on medication yet
-        person_id = 0
-        df.at[person_id, f"nc_{event}"] = True
-        df.at[person_id, f"nc_{event}_ever_diagnosed"] = True
-        df.at[person_id, f"nc_{event}_on_medication"] = False
-        df.at[person_id, f'nc_{event}_scheduled_date_death'] = sim.date + pd.DateOffset(days=7)
+        person = ss.uids([0])
+        nc(sim, f'nc_{event}')[person] = True
+        nc(sim, f'nc_{event}_ever_diagnosed')[person] = True
+        nc(sim, f'nc_{event}_on_medication')[person] = False
+        nc(sim, f'nc_{event}_scheduled_date_death')[person] = sim.ti + 7
 
         # Make them have symptoms of event
-        sim.modules['SymptomManager'].change_symptom(
-            person_id=person_id,
-            symptom_string=f'{event}_damage',
-            disease_module=sim.modules['CardioMetabolicDisorders'],
-            add_or_remove='+'
-        )
+        sim.modules['SymptomManager'].change_symptom(person, f'{event}_damage', '+', cmd)
 
-        # Run the SeeksEmergencyCareAndGetsTreatment event
-        t = HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment(module=sim.modules[
-            'CardioMetabolicDisorders'], person_id=person_id, events_to_investigate=[f'{event}'])
-        t.apply(person_id=person_id, squeeze_factor=0.0)
+        # Run the SeeksEmergencyCareAndGetsTreatment HSI for the event
+        cmd.emergency_hsi.apply(person, np.array([1 << EVENTS.index(event)]))
 
         # Check that the individual is now diagnosed, on medication, there is a StartMedication event scheduled, and
         # symptoms have been removed
-        assert df.at[person_id, f'nc_{event}_date_diagnosis'] == sim.date
-        assert df.at[person_id, f'nc_{event}_on_medication']
-        assert pd.isnull(df.at[person_id, f'nc_{event}_scheduled_date_death'])
-        assert isinstance(sim.modules['HealthSystem'].HSI_EVENT_QUEUE[0].hsi_event,
-                          HSI_CardioMetabolicDisorders_StartWeightLossAndMedication)
-        assert f"{event}_damage" not in sim.modules['SymptomManager'].has_what(person_id=person_id)
+        assert (nc(sim, f'nc_{event}_date_diagnosis')[person] == sim.ti).all()
+        assert nc(sim, f'nc_{event}_on_medication')[person].all()
+        assert np.isnan(nc(sim, f'nc_{event}_scheduled_date_death')[person]).all()
+        assert (cmd.start_hsi, '1b', ALL.index(event)) in queued(sim, 0)
+        assert not sim.modules['SymptomManager'].has(person, f'{event}_damage').any()
 
 
 def test_no_availability_of_consumables_for_conditions(seed):
@@ -774,30 +610,15 @@ def test_no_availability_of_consumables_for_conditions(seed):
     # Make a list of all conditions and events to run this test for
     condition_list = ['diabetes', 'chronic_lower_back_pain', 'chronic_kidney_disease', 'chronic_ischemic_hd']
     for condition in condition_list:
-        # Create the sim with an enabled healthcare system but no consumables
-        sim = make_simulation_health_system_functional(seed=seed, cons_availability='none')
+        # Create the sim with an enabled healthcare system but no consumables; the person is diagnosed and on medication
+        sim, person = make_person_with_condition(seed, condition, diagnosed=True, cons_availability='none')
+        nc(sim, f'nc_{condition}_on_medication')[person] = True
 
-        # make initial population
-        sim.make_initial_population(n=50)
-
-        # simulate for zero days
-        sim = start_sim_and_clear_event_queues(sim)
-
-        df = sim.population.props
-
-        # Get target person and make them have condition, diagnosed and on medication
-        person_id = 0
-        df.at[person_id, f"nc_{condition}"] = True
-        df.at[person_id, f"nc_{condition}_ever_diagnosed"] = True
-        df.at[person_id, f"nc_{condition}_on_medication"] = True
-
-        # Run the Refill_Medication event
-        t = HSI_CardioMetabolicDisorders_Refill_Medication(module=sim.modules['CardioMetabolicDisorders'],
-                                                           person_id=person_id, condition=f'{condition}')
-        t.apply(person_id=person_id, squeeze_factor=0.0)
+        # Run the Refill_Medication HSI
+        sim.modules['CardioMetabolicDisorders'].refill_hsi.apply(person, np.array([ALL.index(condition)]))
 
         # Check that the individual has dropped off of medication due to lack of consumables
-        assert not df.at[person_id, f"nc_{condition}_on_medication"]
+        assert not nc(sim, f'nc_{condition}_on_medication')[person].any()
 
 
 def test_no_availability_of_consumables_for_events(seed):
@@ -810,61 +631,49 @@ def test_no_availability_of_consumables_for_events(seed):
         sim = make_simulation_health_system_functional(seed=seed, cons_availability='none')
 
         # Make probability of death 100%
-        p = sim.modules['CardioMetabolicDisorders'].parameters
-        p[f'{event}_death']["baseline_annual_probability"] = 10_000.0
+        set_par(sim, f'{event}_death', baseline_annual_probability=10_000.0)
         # (Use very high value to ensure that risk will be >1 for all individuals (this is the intercept term to a
         # linear model).
 
         # make initial population
         sim.make_initial_population(n=100)
-
-        # simulate for zero days
         sim = start_sim_and_clear_event_queues(sim)
+        cmd = sim.modules['CardioMetabolicDisorders']
 
-        df = sim.population.props
-
-        # Get target person and make them have condition, diagnosed and on medication
-        person_id = 0
-        df.at[person_id, f"nc_{event}"] = False
-        df.at[person_id, f"nc_{event}_ever_diagnosed"] = False
-        df.at[person_id, f"nc_{event}_on_medication"] = False
+        # Get target person and make them not have the event, nor be diagnosed or on medication
+        person = ss.uids([0])
+        nc(sim, f'nc_{event}')[person] = False
+        nc(sim, f'nc_{event}_ever_diagnosed')[person] = False
+        nc(sim, f'nc_{event}_on_medication')[person] = False
 
         # Set age and BMI of target to ensure high probability of death
-        df.at[person_id, "date_of_birth"] = sim.date - pd.DateOffset(years=70)
-        df.at[person_id, "age_years"] = 70
-        df.at[person_id, "li_bmi"] = 4
+        set_age(sim, person, 70)
+        sim.modules['Lifestyle'].li_bmi[person] = 4
 
-        # Run the CardioMetabolicDisordersEvent event
-        t = CardioMetabolicDisordersEvent(module=sim.modules['CardioMetabolicDisorders'],
-                                          person_id=person_id, event=event)
-        t.apply(person_id=person_id)
+        # Run the event (TLO's CardioMetabolicDisordersEvent) for the person today
+        cmd[f'ti_{event}'][person] = sim.ti
+        cmd.do_events()
 
-        events_for_this_person = sim.find_events_for_person(person_id)
-        assert 1 == len(events_for_this_person)
-        next_event_date, next_event_obj = events_for_this_person[0]
-        assert isinstance(next_event_obj, cardio_metabolic_disorders.CardioMetabolicDisordersDeathEvent)
-        assert next_event_date >= sim.date
+        # A death is scheduled (TLO's CardioMetabolicDisordersDeathEvent), and nothing else
+        next_event_day = nc(sim, f'nc_{event}_scheduled_date_death')[person][0]
+        assert next_event_day >= sim.ti
+        assert np.isnan([cmd[f'ti_{e}'][person][0] for e in EVENTS]).all()
 
-        # Run the SeeksEmergencyCareAndGetsTreatment event on this person
-        t = HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment(module=sim.modules[
-            'CardioMetabolicDisorders'], person_id=person_id, events_to_investigate=[f'{event}'])
-        t.apply(person_id=person_id, squeeze_factor=0.0)
+        # Run the SeeksEmergencyCareAndGetsTreatment HSI for this person
+        cmd.emergency_hsi.apply(person, np.array([1 << EVENTS.index(event)]))
 
         # Check that the individual is not on medication due to lack of consumables, and that there is a scheduled date
-        # of death still and DeathEvent  is still in queue
-        assert not df.at[person_id, f'nc_{event}_on_medication']
-        assert df.at[person_id, f'nc_{event}_scheduled_date_death'] == next_event_date
+        # of death still
+        assert not nc(sim, f'nc_{event}_on_medication')[person].any()
+        assert nc(sim, f'nc_{event}_scheduled_date_death')[person][0] == next_event_day
 
-        # change date of death to today's date to run DeathEvent
-        df.at[person_id, f'nc_{event}_scheduled_date_death'] = sim.date
+        # change date of death to today's date, and run the day (with its deaths)
+        nc(sim, f'nc_{event}_scheduled_date_death')[person] = sim.ti
+        sim.run_simulation_to(to_date=start_date + pd.DateOffset(days=1))
 
-        # Run the DeathEvent on this person
-        t = CardioMetabolicDisordersDeathEvent(module=sim.modules['CardioMetabolicDisorders'], person_id=person_id,
-                                               originating_cause=f'{event}')
-        t.apply(person_id=person_id)
-
-        assert not df.at[person_id, 'is_alive']
-        assert df.at[person_id, 'cause_of_death'] == f'{event}'
+        df = sim.population.props
+        assert not df.at[0, 'is_alive']
+        assert df.at[0, 'cause_of_death'] == f'{event}'
 
 
 def test_logging_works_for_person_older_than_100(seed):
@@ -873,26 +682,18 @@ def test_logging_works_for_person_older_than_100(seed):
 
     sim = make_simulation_health_system_functional(seed=seed)
     sim.make_initial_population(n=100)
-    sim.simulate(end_date=sim.start_date)
+    sim.initialise(end_date=Date(2010, 2, 1))
 
     cdm = sim.modules['CardioMetabolicDisorders']
-    age_update_event = AgeUpdateEvent(
-        module=sim.modules['Demography'],
-        age_range_lookup=sim.modules['Demography'].AGE_RANGE_LOOKUP
-    )
-
-    event = cdm.events[0]
-    person_id = 0
+    event = EVENTS[0]
+    person = ss.uids([0])
 
     for age in (80.0, 90.0, 100.0, 110.0, 120.0, 121.0):
-
         # Make one person that age
-        df = sim.population.props
-        df.at[person_id, 'date_of_birth'] = sim.date - pd.DateOffset(days=age * 365)
-        age_update_event.run()
+        set_age(sim, person, age)
 
         # Call the tracker
-        cdm.trackers['prevalent_event'].add(event, {df.at[person_id, 'age_range']: 1})
+        cdm.track('prevalent_event', event, person)
 
 
 def test_hsi_following_presentation_at_generic_non_emergency_hsi(seed):
@@ -903,67 +704,62 @@ def test_hsi_following_presentation_at_generic_non_emergency_hsi(seed):
      """
     sim = make_simulation_health_system_functional(seed=seed)
     sim.make_initial_population(n=100)
-    sim.simulate(end_date=sim.start_date)
+    sim = start_sim_and_clear_event_queues(sim)
 
     cmd = sim.modules['CardioMetabolicDisorders']
+    sm = sim.modules['SymptomManager']
 
     # Remove symptoms from everyone
-    df = sim.population.props
-    df.loc[df.is_alive, df.columns[df.columns.str.startswith('sy_')]] = 0
+    for s in sm.symptoms:
+        sm.state(s)[sim.people.alive.uids] = 0
 
-    # Onset person 0 with the conditions and the symptoms for all conditions
+    # Onset person 0 with the conditions and the symptoms for all conditions, and make them old enough to be assessed
     # (N.B. The person will have hypertension but there is no symptom for hypertension.)
-    df.loc[0, [f'nc_{condition}' for condition in cmd.conditions]] = True
-    sim.modules['SymptomManager'].change_symptom(
-        person_id=0,
-        disease_module=cmd,
-        add_or_remove="+",
-        symptom_string=cmd.symptoms,
-    )
+    person = ss.uids([0])
+    set_age(sim, person, 50)
+    for condition in CONDITIONS:
+        nc(sim, f'nc_{condition}')[person] = True
+    sm.change_symptom(person, [f'{c}_symptoms' for c in CONDITIONS if c != 'hypertension'], '+', cmd)
 
     # Make the probability of testing for persons without the symptom 1.0.
-    for condition in cmd.conditions:
+    for condition in CONDITIONS:
         cmd.parameters[f'{condition}_hsi']['pr_assessed_other_symptoms'] = 1.0
 
     # Run a generic non-emergency HSI for person id 0
-    hsi_generic = HSI_GenericNonEmergencyFirstAppt(module=sim.modules['HealthSeekingBehaviour'], person_id=0)
-    hsi_generic.run(squeeze_factor=0.0)
+    hsb = sim.modules['HealthSeekingBehaviour']
+    hsb.non_emergency.apply(person, np.zeros(1, dtype=int))
 
     # Examine HSI scheduled for that person
-    evs_after_hsi_generic = sim.modules['HealthSystem'].find_events_for_person(0)
-    sim.modules['HealthSystem'].reset_queue()
+    evs_after_hsi_generic = queued(sim, 0)
+    reset_queue(sim)
 
     # There should be only ONE instance of `HSI_CardioMetabolicDisorders_Investigations` for that person that will
     # look at multiple conditions
     assert 1 == len(evs_after_hsi_generic)
-    assert isinstance(evs_after_hsi_generic[0][1], HSI_CardioMetabolicDisorders_Investigations)
-
-    hsi_investigations = evs_after_hsi_generic[0][1]
-    assert set(hsi_investigations.conditions_to_investigate) == set(cmd.conditions)
+    hsi, level, info = evs_after_hsi_generic[0]
+    assert isinstance(hsi, HSI_CardioMetabolicDisorders_Investigations)
+    assert {c for i, c in enumerate(CONDITIONS) if (info >> i) & 1} == set(CONDITIONS)
 
     # Run the single instance of `HSI_CardioMetabolicDisorders_Investigations`
-    hsi_investigations.run(squeeze_factor=0.0)
+    hsi.apply(person, np.array([info]))
 
     # Check that multiple HSI scheduled for that person
-    evs_after_hsi_investigations = [x[1] for x in sim.modules['HealthSystem'].find_events_for_person(0)]
-
     conditions_being_treated = []
-    for ev in evs_after_hsi_investigations:
-        assert isinstance(ev, HSI_CardioMetabolicDisorders_StartWeightLossAndMedication)
-        conditions_being_treated.append(ev.condition)
+    for hsi, _, info in queued(sim, 0):
+        assert isinstance(hsi, HSI_CardioMetabolicDisorders_StartWeightLossAndMedication)
+        conditions_being_treated.append(ALL[info])
 
     assert len(conditions_being_treated) == len(set(conditions_being_treated))  # Check no duplicates
-    assert set(conditions_being_treated) == set(cmd.conditions)
+    assert set(conditions_being_treated) == set(CONDITIONS)
 
     # Check that a persons without symptoms does not have investigation HSI scheduled for them
 
     # Make the probability of testing for persons without the symptom to be 0.
-    for condition in cmd.conditions:
+    for condition in CONDITIONS:
         cmd.parameters[f'{condition}_hsi']['pr_assessed_other_symptoms'] = 0.0
 
-    hsi_generic = HSI_GenericNonEmergencyFirstAppt(module=sim.modules['HealthSeekingBehaviour'], person_id=1)
-    hsi_generic.run(squeeze_factor=0.0)
-    assert [] == sim.modules['HealthSystem'].find_events_for_person(1)
+    hsb.non_emergency.apply(ss.uids([1]), np.zeros(1, dtype=int))
+    assert [] == queued(sim, 1)
 
 
 def test_hsi_following_presentation_at_generic_emergency_hsi(seed):
@@ -974,44 +770,40 @@ def test_hsi_following_presentation_at_generic_emergency_hsi(seed):
      """
     sim = make_simulation_health_system_functional(seed=seed)
     sim.make_initial_population(n=100)
-    sim.simulate(end_date=sim.start_date)
+    sim = start_sim_and_clear_event_queues(sim)
 
     cmd = sim.modules['CardioMetabolicDisorders']
+    sm = sim.modules['SymptomManager']
 
     # Remove symptoms from everyone
-    df = sim.population.props
-    df.loc[df.is_alive, df.columns[df.columns.str.startswith('sy_')]] = 0
+    for s in sm.symptoms:
+        sm.state(s)[sim.people.alive.uids] = 0
 
     # Onset person 0 with symptom for damage following the event
-    df.loc[0, [f'nc_{ev}' for ev in cmd.events]] = True
-    df.loc[0, [f'nc_{ev}_date_last_event' for ev in cmd.events]] = sim.date
-    sim.modules['SymptomManager'].change_symptom(
-        person_id=0,
-        disease_module=cmd,
-        add_or_remove="+",
-        symptom_string=[f"{ev}_damage" for ev in cmd.events],
-    )
+    person = ss.uids([0])
+    for ev in EVENTS:
+        nc(sim, f'nc_{ev}')[person] = True
+        nc(sim, f'nc_{ev}_date_last_event')[person] = sim.ti
+    sm.change_symptom(person, [f'{ev}_damage' for ev in EVENTS], '+', cmd)
 
-    # Run a generic non-emergency HSI for person id 0
-    hsi_generic = HSI_GenericEmergencyFirstAppt(module=sim.modules['HealthSeekingBehaviour'], person_id=0)
-    hsi_generic.run(squeeze_factor=0.0)
+    # Run a generic emergency HSI for person id 0
+    hsb = sim.modules['HealthSeekingBehaviour']
+    hsb.emergency.apply(person, np.zeros(1, dtype=int))
 
     # Examine HSI scheduled for that person
-    evs_after_hsi_generic = sim.modules['HealthSystem'].find_events_for_person(0)
-    sim.modules['HealthSystem'].reset_queue()
+    evs_after_hsi_generic = queued(sim, 0)
+    reset_queue(sim)
 
     # There should be only ONE instance of `HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment` for that
     # person that will look at multiple conditions
     assert 1 == len(evs_after_hsi_generic)
-    assert isinstance(evs_after_hsi_generic[0][1], HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment)
-
-    hsi_seeks_care_and_treatment = evs_after_hsi_generic[0][1]
-    assert set(hsi_seeks_care_and_treatment.events_to_investigate) == set(cmd.events)
+    hsi, level, info = evs_after_hsi_generic[0]
+    assert isinstance(hsi, HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment)
+    assert {e for i, e in enumerate(EVENTS) if (info >> i) & 1} == set(EVENTS)
 
     # Run the single instance of `HSI_CardioMetabolicDisorders_SeeksEmergencyCareAndGetsTreatment`
-    hsi_seeks_care_and_treatment.run(squeeze_factor=0.0)
+    hsi.apply(person, np.array([info]))
 
     # Check that a persons without symptoms does not have investigation HSI scheduled for them
-    hsi_generic = HSI_GenericEmergencyFirstAppt(module=sim.modules['HealthSeekingBehaviour'], person_id=1)
-    hsi_generic.run(squeeze_factor=0.0)
-    assert [] == sim.modules['HealthSystem'].find_events_for_person(1)
+    hsb.emergency.apply(ss.uids([1]), np.zeros(1, dtype=int))
+    assert [] == queued(sim, 1)

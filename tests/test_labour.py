@@ -1,10 +1,9 @@
-import os
-from pathlib import Path
+import functools
 
-import pandas as pd
-import pytest
+import numpy as np
+import starsim as ss
 
-from tlo import Date, Simulation
+from tlo import Date, Simulation, logging
 from tlo.analysis.utils import parse_log_file
 from tlo.methods import (
     care_of_women_during_pregnancy,
@@ -22,51 +21,9 @@ from tlo.methods import (
     pregnancy_supervisor,
     symptommanager,
 )
+from tlo.methods.healthseekingbehaviour import HSI_GenericEmergencyFirstAppt
 
 start_date = Date(2010, 1, 1)
-
-# The resource files
-try:
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-except NameError:
-    # running interactively
-    resourcefilepath = 'resources'
-
-
-def check_dtypes(simulation):
-    # check types of columns
-    df = simulation.population.props
-    orig = simulation.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
-
-
-def run_sim_for_0_days_get_mother_id(sim):
-    """Make the initial population of a simulation and return an id number for a woman used within tests"""
-    sim.make_initial_population(n=100)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
-    df = sim.population.props
-    women_repro = df.loc[df.is_alive & (df.sex == 'F') & (df.age_years > 14) & (df.age_years < 50)]
-    mother_id = women_repro.index[0]
-    return mother_id
-
-
-def find_and_return_hsi_events_list(sim, individual_id):
-    """Returns HSI event list for an individual"""
-    health_system = sim.modules['HealthSystem']
-    hsi_events = health_system.find_events_for_person(person_id=individual_id)
-    hsi_events = [e.__class__ for d, e in hsi_events]
-    return hsi_events
-
-
-def set_pregnancy_characteristics(sim, mother_id):
-    """Set key pregnancy characteristics in order for events to run correctly"""
-    df = sim.population.props
-    df.at[mother_id, 'is_pregnant'] = True
-    df.at[mother_id, 'la_due_date_current_pregnancy'] = sim.date
-    df.at[mother_id, 'date_of_last_pregnancy'] = sim.date - pd.DateOffset(weeks=38)
-    df.at[mother_id, 'ps_gestational_age_in_weeks'] = 40
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], mother_id)
 
 
 def register_modules(sim):
@@ -78,33 +35,96 @@ def register_modules(sim):
                  enhanced_lifestyle.Lifestyle(),
                  healthburden.HealthBurden(),
                  symptommanager.SymptomManager(),
-                 healthsystem.HealthSystem(service_availability=['*'],
-                                           cons_availability='all'),  # went set disable=true, cant check HSI queue
+                 healthsystem.HealthSystem(service_availability=['*'], cons_availability='all'),
                  newborn_outcomes.NewbornOutcomes(),
                  pregnancy_supervisor.PregnancySupervisor(),
                  care_of_women_during_pregnancy.CareOfWomenDuringPregnancy(),
                  labour.Labour(),
                  postnatal_supervisor.PostnatalSupervisor(),
                  healthseekingbehaviour.HealthSeekingBehaviour(),
-
                  hiv.DummyHivModule(),
                  )
 
 
-@pytest.mark.slow
+def get_sim(seed, n=100):
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True, custom_levels={'*': logging.WARNING}))
+    register_modules(sim)
+    sim.make_initial_population(n=n)
+    sim.initialise(end_date=Date(2011, 1, 1))
+    sim.pregnancysupervisor.scale_all_models()  # As before the first maternal event
+    return sim
+
+
+def get_mother_ids(sim):
+    """The women of reproductive age"""
+    d = sim.demography
+    alive = sim.people.alive.uids
+    return alive[sim.people.female[alive] & (d.age_years[alive] > 14) & (d.age_years[alive] < 50)]
+
+
+def run_sim_for_0_days_get_mother_id(sim):
+    """An id number for a woman used within tests"""
+    return ss.uids([get_mother_ids(sim)[0]])
+
+
+def set_pregnancy_characteristics(sim, mother_id):
+    """Set key pregnancy characteristics in order for events to run correctly"""
+    sim.contraception.is_pregnant[mother_id] = True
+    sim.labour.la_due_date_current_pregnancy[mother_id] = sim.ti
+    sim.contraception.date_of_last_pregnancy[mother_id] = sim.ti - 38 * 7
+    sim.pregnancysupervisor.ps_gestational_age_in_weeks[mother_id] = 40
+    sim.pregnancysupervisor.mni.reset(mother_id)
+
+
+def const(v):
+    return lambda m, uids, **kw: np.full(len(uids), float(v))
+
+
+def find_and_return_events_list(sim, individual_id):
+    """The names of the maternal events scheduled for a person"""
+    out = []
+    for day, _, _, fn, uids in sim.maternal_events.heap:
+        if uids is not None and int(individual_id[0]) in uids:
+            f = fn.func if isinstance(fn, functools.partial) else fn
+            out.append(f.__name__)
+    return out
+
+
+def find_and_return_hsi_events_list(sim, individual_id):
+    """The HSIs (and their topen) in the queue for a person"""
+    q = sim.healthsystem.queue
+    q.flush()
+    return [(q.hsis[h][0], t) for u, h, t in zip(q.uids, q.hsi, q.topen) if u == int(individual_id[0])]
+
+
+def hsi_types(sim, individual_id):
+    return [type(h) for h, _ in find_and_return_hsi_events_list(sim, individual_id)]
+
+
+def clear_queues(sim):
+    sim.maternal_events.heap.clear()
+    q = sim.healthsystem.queue
+    q.flush()
+    q.drop(np.ones(len(q.uids), dtype=bool))
+
+
+def run_hsi(hsi, uids, level=None):
+    hsi.level = level or hsi.FACILITY_LEVEL
+    out = hsi.apply(ss.uids(uids), np.zeros(len(uids), dtype=np.int64))
+    hsi.level = hsi.FACILITY_LEVEL
+    return out
+
+
 def test_run_no_constraints(tmpdir, seed):
     """This test runs a simulation with a functioning health system with full service availability and no set
     constraints"""
-    sim = Simulation(start_date=start_date, seed=seed, log_config={"filename": "log", "directory": tmpdir},
-                     resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config={"filename": "log", "directory": tmpdir,
+                                                                   'suppress_stdout': True})
 
     register_modules(sim)
     sim.make_initial_population(n=1000)
     sim.simulate(end_date=Date(2015, 1, 1))
-    check_dtypes(sim)
 
-    # TODO: THE LOGGER NEEDS TO BE SET TO DEBUG FOR LABOUR OTHERWISE ITS NOT GOING TO PICK UP ANY ERRORS
-    #  (im also not sure that parse_log_file is extracting it properly)
     # check that no errors have been logged during the simulation run
     output = parse_log_file(sim.log_filepath)
     assert 'error' not in output['tlo.methods.labour']
@@ -113,250 +133,197 @@ def test_run_no_constraints(tmpdir, seed):
 def test_event_scheduling_for_labour_onset_and_home_birth_no_care_seeking(seed):
     """This test checks that women who choose to give birth at home will correctly deliver at home and the scheduling
     events if she chooses not to seek care following a complication"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-
+    sim = get_sim(seed)
     mother_id = run_sim_for_0_days_get_mother_id(sim)
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
-    params = sim.modules['Labour'].current_parameters
+    mni = sim.pregnancysupervisor.mni
+    params = sim.labour.cp
 
     # Set pregnancy characteristics that will allow the labour events to run
     set_pregnancy_characteristics(sim, mother_id)
-    mni[mother_id]['test_run'] = True
 
-    params['test_care_seeking_probs'] = [1, 0, 0]
-    params['odds_will_attend_pnc'] = 0.0
+    # Force a home birth (TLO's test_care_seeking_probs = [1, 0, 0])
+    sim.labour.la_linear_models['probability_delivery_at_home'] = const(1.0)
+    sim.labour.la_linear_models['probability_delivery_health_centre'] = const(0.0)
+    params['probability_delivery_hospital'] = 0.0
+    sim.labour.la_linear_models['postnatal_check'] = const(0.0)
     params['cfr_pp_sepsis'] = 0.0
-    params['cfr_pp_eclampsia'] = 0.0
+    params['cfr_eclampsia'] = 0.0
     params['cfr_severe_pre_eclamp'] = 0.0
     params['cfr_pp_pph'] = 0.0
 
-    # define and run labour onset event
-    labour_onset = labour.LabourOnsetEvent(individual_id=mother_id, module=sim.modules['Labour'])
-    labour_onset.apply(mother_id)
-    assert (mni[mother_id]['labour_state'] == 'term_labour')
-    assert (mni[mother_id]['delivery_setting'] == 'home_birth')
+    # run labour onset
+    sim.labour.labour_onset_event(mother_id)
+    assert mni.labour_state[mother_id[0]] == 'term_labour'
+    assert mni.delivery_setting[mother_id[0]] == 'home_birth'
 
     # Check that the correct events are scheduled for this woman whose labour has started
-    events = sim.find_events_for_person(person_id=mother_id)
-    events = [e.__class__ for d, e in events]
-
-    assert labour.BirthAndPostnatalOutcomesEvent in events
-    assert labour.LabourDeathAndStillBirthEvent in events
-    assert labour.LabourAtHomeEvent in events
+    events = find_and_return_events_list(sim, mother_id)
+    assert 'birth_and_postnatal_outcomes_event' in events
+    assert 'labour_death_and_still_birth_event' in events
+    assert 'labour_at_home_event' in events
 
     # Check she will not attend for facility delivery
-    hsi_events = find_and_return_hsi_events_list(sim, mother_id)
-    assert labour.HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour not in hsi_events
+    assert labour.HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour not in hsi_types(sim, mother_id)
 
-    # run birth event as this event manages scheduling of postpartum events (home birth and death events have their own
-    # tests)
-    sim.date = sim.date + pd.DateOffset(days=5)
-    sim.event_queue.queue.clear()
+    # run birth event as this event manages scheduling of postpartum events
+    clear_queues(sim)
 
-    # Set care seeking odds to 0 (as changes event sequence if women seek care- tested later)
+    # Set care seeking odds to 0
     params['prob_careseeking_for_complication'] = 0.0
+    params['prob_careseeking_for_complication_pn'] = 0.0
 
-    # Stop possibility of care seeking if she has developed a complication
-    mni[mother_id]['squeeze_to_high_for_hsi_pp'] = True
-
-    birth_event = labour.BirthAndPostnatalOutcomesEvent(mother_id=mother_id, module=sim.modules['Labour'])
-    birth_event.apply(mother_id)
+    sim.labour.birth_and_postnatal_outcomes_event(mother_id)
 
     # And finally check the first event of the postnatal module is correctly scheduled and no PNC is scheduled
-    events = sim.find_events_for_person(person_id=mother_id)
-    events = [e.__class__ for d, e in events]  # todo: this could crash if the mother dies
-    assert postnatal_supervisor.PostnatalWeekOneMaternalEvent in events
-
-    hsi_events = find_and_return_hsi_events_list(sim, mother_id)
-    assert labour.HSI_Labour_ReceivesPostnatalCheck not in hsi_events
+    assert 'postnatal_week_one_maternal_event' in find_and_return_events_list(sim, mother_id)
+    assert labour.HSI_Labour_ReceivesPostnatalCheck not in hsi_types(sim, mother_id)
 
 
 def test_event_scheduling_for_care_seeking_during_home_birth(seed):
     """This test checks that women who choose to give birth at home will correctly deliver at home and the scheduling
     events if shes chooses to seek care following a complication"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-
+    sim = get_sim(seed)
     mother_id = run_sim_for_0_days_get_mother_id(sim)
     set_pregnancy_characteristics(sim, mother_id)
+    mni = sim.pregnancysupervisor.mni
+    params = sim.labour.cp
 
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
-    params = sim.modules['Labour'].current_parameters
-
-    # Define and run the labour event
-    labour_onset = labour.LabourOnsetEvent(individual_id=mother_id, module=sim.modules['Labour'])
-    labour_onset.apply(mother_id)
+    # Run the labour onset
+    sim.labour.labour_onset_event(mother_id)
 
     # Clear the event queues
-    sim.event_queue.queue.clear()
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
+    clear_queues(sim)
 
     # Force the woman to experience some complications and force that she will seek care
-    mni[mother_id]['delivery_setting'] = 'home_birth'
-
+    mni.delivery_setting[mother_id] = 'home_birth'
     params['prob_obstruction_cpd'] = 1.0
     params['prob_careseeking_for_complication'] = 1.0
 
     # Run the intrapartum home birth event
-    home_birth = labour.LabourAtHomeEvent(individual_id=mother_id, module=sim.modules['Labour'])
-    home_birth.apply(mother_id)
+    sim.labour.labour_at_home_event(mother_id)
 
     # check the correct variables are stored in the mni
-    assert sim.population.props.at[mother_id, 'la_obstructed_labour']
-    assert mni[mother_id]['sought_care_for_complication']
-    assert (mni[mother_id]['sought_care_labour_phase'] == 'intrapartum')
+    assert sim.labour.la_obstructed_labour[mother_id[0]]
+    assert mni.sought_care_for_complication[mother_id[0]]
+    assert mni.sought_care_labour_phase[mother_id[0]] == 'intrapartum'
 
-    # Check that the woman will correctly seek care through HSI_GenericEmergencyFirstApptAtFacilityLevel1
-    from tlo.methods.hsi_generic_first_appts import HSI_GenericEmergencyFirstAppt
-    hsi_events = find_and_return_hsi_events_list(sim, mother_id)
-    assert HSI_GenericEmergencyFirstAppt in hsi_events
+    # Check that the woman will correctly seek care through HSI_GenericEmergencyFirstAppt
+    assert HSI_GenericEmergencyFirstAppt in hsi_types(sim, mother_id)
 
     # Now run the event
-    emergency_appt = HSI_GenericEmergencyFirstAppt(person_id=mother_id,
-                                                   module=sim.modules['Labour'])
-    emergency_appt.apply(person_id=mother_id, squeeze_factor=0.0)
+    run_hsi(sim.labour.emergency_hsi, mother_id)
 
     # Check she has been correctly identified as being in labour and is sent to the labour ward
-    hsi_events = find_and_return_hsi_events_list(sim, mother_id)
-    assert labour.HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour in hsi_events
+    assert labour.HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour in hsi_types(sim, mother_id)
 
     # Clear the queues
-    sim.event_queue.queue.clear()
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
+    clear_queues(sim)
 
     # update key variables
-    mni[mother_id]['sought_care_for_complication'] = False
-    mni[mother_id]['sought_care_labour_phase'] = 'none'
-    sim.date = sim.date + pd.DateOffset(days=5)
+    mni.sought_care_for_complication[mother_id] = False
+    mni.sought_care_labour_phase[mother_id] = 'none'
 
     # force a complication and care seeking
     params['prob_pph_uterine_atony'] = 1.0
     params['prob_careseeking_for_complication_pn'] = 1.0
 
     # run postpartum home event
-    home_birth_pp = labour.BirthAndPostnatalOutcomesEvent(mother_id=mother_id, module=sim.modules['Labour'])
-    home_birth_pp.apply(mother_id)
-
-    hsi_events = find_and_return_hsi_events_list(sim, mother_id)
-    assert labour.HSI_Labour_ReceivesPostnatalCheck in hsi_events
+    sim.labour.birth_and_postnatal_outcomes_event(mother_id)
+    assert labour.HSI_Labour_ReceivesPostnatalCheck in hsi_types(sim, mother_id)
 
 
 def test_event_scheduling_for_labour_onset_and_facility_delivery(seed):
     """This test checks that women who choose to give birth at a facility will correctly seek care and the scheduling
     of the events is correct"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-
+    sim = get_sim(seed)
     mother_id = run_sim_for_0_days_get_mother_id(sim)
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
-    params = sim.modules['Labour'].current_parameters
+    mni = sim.pregnancysupervisor.mni
 
     # Set pregnancy characteristics that will allow the labour events to run
     set_pregnancy_characteristics(sim, mother_id)
 
-    # force this woman to decide to deliver at a health centre
-    mni[mother_id]['test_run'] = True
-    params['test_care_seeking_probs'] = [0, 1, 0]
+    # force this woman to decide to deliver at a health centre (TLO's test_care_seeking_probs = [0, 1, 0])
+    sim.labour.la_linear_models['probability_delivery_at_home'] = const(0.0)
+    sim.labour.la_linear_models['probability_delivery_health_centre'] = const(1.0)
+    sim.labour.cp['probability_delivery_hospital'] = 0.0
 
     # run the labour onset event, check the correct mni variables are updated
-    labour_onset = labour.LabourOnsetEvent(individual_id=mother_id, module=sim.modules['Labour'])
-    labour_onset.apply(mother_id)
-    assert (mni[mother_id]['labour_state'] == 'term_labour')
-    assert (mni[mother_id]['delivery_setting'] == 'health_centre')
+    sim.labour.labour_onset_event(mother_id)
+    assert mni.labour_state[mother_id[0]] == 'term_labour'
+    assert mni.delivery_setting[mother_id[0]] == 'health_centre'
 
     # check birth and death events scheduled
-    events = sim.find_events_for_person(person_id=mother_id)
-    events = [e.__class__ for d, e in events]
-    assert labour.BirthAndPostnatalOutcomesEvent in events
-    assert labour.LabourDeathAndStillBirthEvent in events
+    events = find_and_return_events_list(sim, mother_id)
+    assert 'birth_and_postnatal_outcomes_event' in events
+    assert 'labour_death_and_still_birth_event' in events
 
     # now check the woman has correctly been scheduled the labour HSI
-    date_event, event = [
-            ev for ev in sim.modules['HealthSystem'].find_events_for_person(mother_id) if
-            isinstance(ev[1], labour.HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour)
-        ][0]
-    assert date_event == sim.date
+    topen = [t for h, t in find_and_return_hsi_events_list(sim, mother_id)
+             if isinstance(h, labour.HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour)][0]
+    assert topen == sim.ti
 
 
 def test_event_scheduling_for_admissions_from_antenatal_inpatient_ward_for_caesarean_section(seed):
     """This test checks that women who have been admitted from antenatal care to delivery via caesarean have the correct
      care and event scheduled"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-
+    sim = get_sim(seed)
     mother_id = run_sim_for_0_days_get_mother_id(sim)
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
+    mni = sim.pregnancysupervisor.mni
 
     # Set pregnancy characteristics that will allow the labour events to run
     set_pregnancy_characteristics(sim, mother_id)
 
     # Set the property that shows shes been admitted from AN care
-    df = sim.population.props
-    df.at[mother_id, 'ac_admitted_for_immediate_delivery'] = 'caesarean_now'
+    sim.careofwomenduringpregnancy.ac_admitted_for_immediate_delivery[mother_id] = 'caesarean_now'
 
     # set key parameters
-    params = sim.modules['Labour'].current_parameters
+    params = sim.labour.cp
     params['mean_hcw_competence_hc'] = 1.0
     params['mean_hcw_competence_hp'] = 1.0
     params['prob_hcw_avail_surg'] = 1.0
 
     # Run the labour onset, check she will correctly deliver at a hospital level facility
-    labour_onset = labour.LabourOnsetEvent(individual_id=mother_id, module=sim.modules['Labour'])
-    labour_onset.apply(mother_id)
-    assert (mni[mother_id]['labour_state'] == 'term_labour')
-    assert mni[mother_id]['delivery_setting'] == 'hospital'
+    sim.labour.labour_onset_event(mother_id)
+    assert mni.labour_state[mother_id[0]] == 'term_labour'
+    assert mni.delivery_setting[mother_id[0]] == 'hospital'
 
     # Check the first HSI is scheduled
-    date_event, event = [
-        ev for ev in sim.modules['HealthSystem'].find_events_for_person(mother_id) if
-        isinstance(ev[1], labour.HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour)
-    ][0]
-    assert date_event == sim.date
+    topen = [t for h, t in find_and_return_hsi_events_list(sim, mother_id)
+             if isinstance(h, labour.HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour)][0]
+    assert topen == sim.ti
 
     # Run the first HSI
-    updated_id = int(mother_id)
-    labour_hsi = labour.HSI_Labour_ReceivesSkilledBirthAttendanceDuringLabour(
-        person_id=updated_id, module=sim.modules['Labour'], facility_level_of_this_hsi=2)
-    labour_hsi.apply(person_id=updated_id, squeeze_factor=0.0)
+    run_hsi(sim.labour.sba_hsi, mother_id, level='2')
 
     # Check she has correctly been sent to the next HSI where the caesarean occurs
-    date_event, event = [
-        ev for ev in sim.modules['HealthSystem'].find_events_for_person(mother_id) if
-        isinstance(ev[1], labour.HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare)
-    ][0]
-    assert date_event == sim.date
+    topen = [t for h, t in find_and_return_hsi_events_list(sim, mother_id)
+             if isinstance(h, labour.HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare)][0]
+    assert topen == sim.ti
 
     # Run the caesarean HSI
-    cs_hsi = labour.HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare(
-        person_id=updated_id, module=sim.modules['Labour'], timing='intrapartum', facility_level_of_this_hsi='1b')
-    cs_hsi.apply(person_id=updated_id, squeeze_factor=0.0)
+    run_hsi(sim.labour.cemonc['intrapartum'], mother_id, level='1b')
 
     # Check key variables are updated
-    assert (mni[mother_id]['mode_of_delivery'] == 'caesarean_section')
-    assert mni[mother_id]['amtsl_given']
-    assert df.at[mother_id, 'la_previous_cs_delivery']
+    assert mni.mode_of_delivery[mother_id[0]] == 'caesarean_section'
+    assert mni.amtsl_given[mother_id[0]]
+    assert sim.labour.la_previous_cs_delivery[mother_id[0]]
 
-    # Move date forward and run the birth event
-    sim.date = sim.date + pd.DateOffset(days=5)
-    birth_event = labour.BirthAndPostnatalOutcomesEvent(mother_id=mother_id, module=sim.modules['Labour'])
-    birth_event.apply(mother_id)
+    # Run the birth event
+    sim.labour.birth_and_postnatal_outcomes_event(mother_id)
+    assert sim.labour.la_is_postpartum[mother_id[0]]
+
 
 def test_application_of_risk_of_complications_in_intrapartum_and_postpartum_phases(seed):
     """This test checks that risk of complication in the intrapartum and postpartum phase are applied to women as
     expected """
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-
+    sim = get_sim(seed)
     mother_id = run_sim_for_0_days_get_mother_id(sim)
     set_pregnancy_characteristics(sim, mother_id)
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
-
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], mother_id)
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['Labour'], mother_id)
+    mni = sim.pregnancysupervisor.mni
+    la = sim.labour
 
     # Force all complications and preceding complications to occur
-    params = sim.modules['Labour'].current_parameters
+    params = la.cp
     params['prob_obstruction_cpd'] = 1.0
     params['prob_obstruction_malpos_malpres'] = 1.0
     params['prob_placental_abruption_during_labour'] = 1.0
@@ -367,16 +334,17 @@ def test_application_of_risk_of_complications_in_intrapartum_and_postpartum_phas
     # Call the function responsible to applying risk of complications
     for complication in ['obstruction_cpd', 'obstruction_malpos_malpres',
                          'placental_abruption', 'antepartum_haem', 'sepsis_chorioamnionitis', 'uterine_rupture']:
-        sim.modules['Labour'].set_intrapartum_complications(mother_id, complication=complication)
+        la.set_intrapartum_complications(mother_id, complication=complication)
 
     # Check that this mother is experiencing all complications as she should
-    assert sim.population.props.at[mother_id, 'la_obstructed_labour']
-    assert mni[mother_id]['cpd']
-    assert sim.population.props.at[mother_id, 'la_placental_abruption']
-    assert (sim.population.props.at[mother_id, 'la_antepartum_haem'] != 'none')
-    assert sim.population.props.at[mother_id, 'la_sepsis']
-    assert mni[mother_id]['chorio_in_preg']
-    assert sim.population.props.at[mother_id, 'la_uterine_rupture']
+    m = mother_id[0]
+    assert la.la_obstructed_labour[m]
+    assert mni.cpd[m]
+    assert la.la_placental_abruption[m]
+    assert la.la_antepartum_haem[m] != la.la_antepartum_haem.code('none')
+    assert la.la_sepsis[m]
+    assert mni.chorio_in_preg[m]
+    assert la.la_uterine_rupture[m]
 
     # Now repeat this process checking the application of risk of complications in the immediate postpartum period
     params['prob_sepsis_endometritis'] = 1.0
@@ -389,131 +357,105 @@ def test_application_of_risk_of_complications_in_intrapartum_and_postpartum_phas
 
     for complication in ['sepsis_endometritis', 'sepsis_urinary_tract', 'sepsis_skin_soft_tissue',
                          'pph_uterine_atony', 'pph_retained_placenta', 'pph_other']:
-        sim.modules['Labour'].set_postpartum_complications(mother_id, complication=complication)
+        la.set_postpartum_complications(mother_id, complication=complication)
 
-    assert sim.population.props.at[mother_id, 'la_sepsis_pp']
-    assert mni[mother_id]['endo_pp']
-    assert sim.population.props.at[mother_id, 'la_postpartum_haem']
-    assert mni[mother_id]['uterine_atony']
-    assert mni[mother_id]['retained_placenta']
-
-# todo: test hypertension logic in labour
+    assert la.la_sepsis_pp[m]
+    assert mni.endo_pp[m]
+    assert la.la_postpartum_haem[m]
+    assert mni.uterine_atony[m]
+    assert mni.retained_placenta[m]
 
 
 def test_logic_within_death_and_still_birth_events(seed):
     """This test checks that risk of death and stillbirth during labour are applied as expected"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-
-    mother_id = run_sim_for_0_days_get_mother_id(sim)
-    df = sim.population.props
+    sim = get_sim(seed)
+    mothers = get_mother_ids(sim)
+    mother_id = ss.uids([mothers[0]])
+    la, ps, P = sim.labour, sim.pregnancysupervisor, sim.labour.props
+    mni = ps.mni
 
     # set the intercept values for the death LMs to 1 to force death to occur
-    params = sim.modules['Labour'].current_parameters
+    params = la.cp
     params['cfr_sepsis'] = 1.0
     params['cfr_eclampsia'] = 1.0
     params['cfr_severe_pre_eclamp'] = 1.0
     params['cfr_aph'] = 1.0
     params['cfr_uterine_rupture'] = 1.0
-    params['cfr_severe_pre_eclamp'] = 1.0
     params['cfr_pp_pph'] = 1.0
 
-    df.at[mother_id, 'is_pregnant'] = True
-
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], mother_id)
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['Labour'], mother_id)
+    sim.contraception.is_pregnant[mother_id] = True
+    mni.reset(mother_id)
 
     # set some complications to cause death
-    df.at[mother_id, 'la_sepsis'] = True
-    df.at[mother_id, 'la_antepartum_haem'] = 'severe'
-    df.at[mother_id, 'la_uterine_rupture'] = True
-    df.at[mother_id, 'ps_htn_disorders'] = 'eclampsia'
+    la.la_sepsis[mother_id] = True
+    la.la_antepartum_haem[mother_id] = 'severe'
+    la.la_uterine_rupture[mother_id] = True
+    ps.ps_htn_disorders[mother_id] = 'eclampsia'
 
-    causes = pregnancy_helper_functions.check_for_risk_of_death_from_cause_maternal(sim.modules['Labour'], mother_id,
-                                                                                    timing='intrapartum')
+    causes = pregnancy_helper_functions.check_for_risk_of_death_from_cause_maternal(la, mother_id, timing='intrapartum')
 
     # ensure they are correctly captured in the death event
-    assert causes
+    assert causes[0] is not None
 
-    # Rest variables to now test the postpartum application of risk
-    df.at[mother_id, 'is_pregnant'] = False
-    df.at[mother_id, 'la_sepsis_pp'] = True
-    df.at[mother_id, 'la_postpartum_haem'] = True
-    df.at[mother_id, 'pn_htn_disorders'] = 'severe_pre_eclamp'
-    sim.modules['PregnancySupervisor'].mother_and_newborn_info[mother_id]['new_onset_spe'] = True
+    # Reset variables to now test the postpartum application of risk
+    sim.contraception.is_pregnant[mother_id] = False
+    la.la_sepsis_pp[mother_id] = True
+    la.la_postpartum_haem[mother_id] = True
+    P['pn_htn_disorders'][mother_id] = 'severe_pre_eclamp'
+    mni.new_onset_spe[mother_id] = True
 
-    causes = pregnancy_helper_functions.check_for_risk_of_death_from_cause_maternal(sim.modules['Labour'], mother_id,
-                                                                                    timing='postnatal')
-
-    assert causes
+    causes = pregnancy_helper_functions.check_for_risk_of_death_from_cause_maternal(la, mother_id, timing='postnatal')
+    assert causes[0] is not None
 
     # Now we test the event as a whole...
-    # set variables that allow the event to run
     set_pregnancy_characteristics(sim, mother_id)
-    sim.modules['Labour'].women_in_labour.append(mother_id)
-    df.at[mother_id, 'la_currently_in_labour'] = True
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['Labour'], mother_id)
+    la.women_in_labour.has[mother_id] = True
+    la.la_currently_in_labour[mother_id] = True
 
-    sim.date = sim.date + pd.DateOffset(days=4)
-
-    # define and run death event
-    death_event = labour.LabourDeathAndStillBirthEvent(individual_id=mother_id, module=sim.modules['Labour'])
-    death_event.apply(mother_id)
+    # run death event
+    la.labour_death_and_still_birth_event(mother_id)
 
     # Check the mother has died
-    assert not df.at[mother_id, 'is_alive']
+    assert not la.alive(mother_id)[0]
 
-    # clear the event queue and reset is_alive
-    df.at[mother_id, 'is_alive'] = True
-    df.at[mother_id, 'is_pregnant'] = True
-
-    sim.event_queue.queue.clear()
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], mother_id)
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['Labour'], mother_id)
+    # Use a second woman (the first can't be brought back to life), with the same complications
+    mother_id = ss.uids([mothers[1]])
+    set_pregnancy_characteristics(sim, mother_id)
+    la.women_in_labour.has[mother_id] = True
+    la.la_currently_in_labour[mother_id] = True
+    la.la_sepsis[mother_id] = True
+    la.la_antepartum_haem[mother_id] = 'severe'
+    la.la_uterine_rupture[mother_id] = True
+    ps.ps_htn_disorders[mother_id] = 'eclampsia'
 
     # set risk of death to 0 but set risk of stillbirth to 1
-    params['cfr_sepsis'] = 0.0
-    params['cfr_eclampsia'] = 0.0
-    params['cfr_severe_pre_eclamp'] = 0.0
-    params['cfr_aph'] = 0.0
-    params['cfr_uterine_rupture'] = 0.0
-    params['cfr_severe_pre_eclamp'] = 0.0
-    params['cfr_pp_pph'] = 0.0
+    for k in ['cfr_sepsis', 'cfr_pp_sepsis', 'cfr_eclampsia', 'cfr_severe_pre_eclamp', 'cfr_aph', 'cfr_uterine_rupture',
+              'cfr_pp_pph']:
+        params[k] = 0.0
     params['prob_ip_still_birth'] = 1.0
 
     # run the event again and check the correct variables have been updated to signify stillbirth
-    death_event.apply(mother_id)
-    assert df.at[mother_id, 'la_intrapartum_still_birth']
-    assert df.at[mother_id, 'ps_prev_stillbirth']
-    assert not df.at[mother_id, 'is_pregnant']
-
-    # todo: seperate test for the BirthPostnatal event?
+    la.labour_death_and_still_birth_event(mother_id)
+    m = mother_id[0]
+    assert la.alive(mother_id)[0]
+    assert la.la_intrapartum_still_birth[m]
+    assert ps.ps_prev_stillbirth[m]
+    assert not sim.contraception.is_pregnant[m]
 
 
 def test_bemonc_treatments_are_delivered_correctly_with_no_cons_or_quality_constraints_via_functions(seed):
     """This test checks that interventions delivered during the primary delivery HSI are correctly administered and
     effect death/outcome in the way that is expected """
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-
-    sim.make_initial_population(n=100)
-
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
-    df = sim.population.props
-
-    women_repro = df.loc[df.is_alive & (df.sex == 'F') & (df.age_years > 14) & (df.age_years < 50)]
-    mother_id = int(women_repro.index[0])
-    df.at[mother_id, 'is_pregnant'] = True
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], mother_id)
-    pregnancy_helper_functions.update_mni_dictionary(sim.modules['Labour'], mother_id)
-
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
-    df = sim.population.props
+    sim = get_sim(seed)
+    mother_id = run_sim_for_0_days_get_mother_id(sim)
+    m = mother_id[0]
+    la, ps = sim.labour, sim.pregnancysupervisor
+    mni = ps.mni
+    sim.contraception.is_pregnant[mother_id] = True
+    mni.reset(mother_id)
 
     # set key parameters
-    params = sim.modules['Labour'].current_parameters
+    params = la.cp
     params['mean_hcw_competence_hc'] = 1.0
     params['mean_hcw_competence_hp'] = 1.0
     params['prob_hcw_avail_iv_abx'] = 1.0
@@ -522,226 +464,140 @@ def test_bemonc_treatments_are_delivered_correctly_with_no_cons_or_quality_const
     params['prob_hcw_avail_avd'] = 1.0
     params['prob_hcw_avail_man_r_placenta'] = 1.0
 
-    # create a dummy hsi event that the treatment functions will call
-    from tlo.events import IndividualScopeEventMixin
-    from tlo.methods.hsi_event import HSI_Event
-
-    class HSI_Dummy(HSI_Event, IndividualScopeEventMixin):
-        def __init__(self, module, person_id):
-            super().__init__(module, person_id=person_id)
-
-            self.TREATMENT_ID = 'Dummy'
-            self.EXPECTED_APPT_FOOTPRINT = sim.modules['HealthSystem'].get_blank_appt_footprint()
-            self.ACCEPTED_FACILITY_LEVEL = '0'
-            self.ALERT_OTHER_DISEASES = []
-
-        def apply(self, person_id, squeeze_factor):
-            pass
-
-    hsi_event = HSI_Dummy(module=sim.modules['Labour'], person_id=mother_id)
+    # an HSI that the treatment functions will call
+    hsi_event = la.sba_hsi
 
     # Set woman to have severe pre-eclampsia, run function and check that treatment (mgso4) is delivered
-    df.at[mother_id, 'ps_htn_disorders'] = 'severe_pre_eclamp'
-    sim.modules['PregnancySupervisor'].mother_and_newborn_info[mother_id]['new_onset_spe'] = True
+    ps.ps_htn_disorders[mother_id] = 'severe_pre_eclamp'
+    mni.new_onset_spe[mother_id] = True
 
-    sim.modules['Labour'].assessment_and_treatment_of_severe_pre_eclampsia_mgso4(
-        hsi_event=hsi_event, labour_stage='ip')
-    assert df.at[mother_id, 'la_severe_pre_eclampsia_treatment']
+    la.assessment_and_treatment_of_severe_pre_eclampsia_mgso4(hsi_event, mother_id, 'ip')
+    assert la.la_severe_pre_eclampsia_treatment[m]
 
     # Now check she also would receive antihypertensives
-    sim.modules['Labour'].assessment_and_treatment_of_hypertension(hsi_event=hsi_event, labour_stage='ip')
-    assert df.at[mother_id, 'la_maternal_hypertension_treatment']
+    la.assessment_and_treatment_of_hypertension(hsi_event, mother_id, 'ip')
+    assert la.la_maternal_hypertension_treatment[m]
 
     # Set disease status to eclampsia and run the appropriate intervention function, check treatment delivered
-    df.at[mother_id, 'ps_htn_disorders'] = 'eclampsia'
-    sim.modules['Labour'].assessment_and_treatment_of_eclampsia(
-        hsi_event=hsi_event, labour_stage='ip')
-    assert df.at[mother_id, 'la_eclampsia_treatment']
+    ps.ps_htn_disorders[mother_id] = 'eclampsia'
+    la.assessment_and_treatment_of_eclampsia(hsi_event, mother_id, 'ip')
+    assert la.la_eclampsia_treatment[m]
 
     # Set woman to be in obstructed labour due to CPD
-    df.at[mother_id, 'la_obstructed_labour'] = True
-    sim.modules['PregnancySupervisor'].mother_and_newborn_info[mother_id]['cpd'] = True
+    la.la_obstructed_labour[mother_id] = True
+    mni.cpd[mother_id] = True
 
     # Run the event and check she has correctly been referred for caesarean
-    sim.modules['Labour'].assessment_for_assisted_vaginal_delivery(hsi_event=hsi_event, indication='ol')
-    assert mni[mother_id]['referred_for_cs']
+    la.assessment_for_assisted_vaginal_delivery(hsi_event, mother_id, indication='ol')
+    assert mni.referred_for_cs[m]
 
-    # Remove CPD as a cause and set probability of AVD being successful to 1, call the function and check she has
-    # undergone instrumental delivery
-    sim.modules['PregnancySupervisor'].mother_and_newborn_info[mother_id]['cpd'] = False
+    # Remove CPD as a cause and set probability of AVD being successful to 1
+    mni.cpd[mother_id] = False
     params['prob_successful_assisted_vaginal_delivery'] = 1.0
-    sim.modules['Labour'].assessment_for_assisted_vaginal_delivery(hsi_event=hsi_event, indication='ol')
-    assert (mni[mother_id]['mode_of_delivery'] == 'instrumental')
+    la.assessment_for_assisted_vaginal_delivery(hsi_event, mother_id, indication='ol')
+    assert mni.mode_of_delivery[m] == 'instrumental'
 
     # Next set the women to have sepsis and check she is treated
-    df.at[mother_id, 'la_sepsis'] = True
-    sim.modules['Labour'].assessment_and_treatment_of_maternal_sepsis(hsi_event=hsi_event, labour_stage='ip')
-    assert df.at[mother_id, 'la_sepsis_treatment']
+    la.la_sepsis[mother_id] = True
+    la.assessment_and_treatment_of_maternal_sepsis(hsi_event, mother_id, 'ip')
+    assert la.la_sepsis_treatment[m]
 
-    # Next set the woman to having a severe antepartum haemorrhage, check she will correctly be referred for blood and
-    # a caesarean section
-    df.at[mother_id, 'la_antepartum_haem'] = 'severe'
-    sim.modules['Labour'].assessment_and_plan_for_antepartum_haemorrhage(hsi_event=hsi_event)
-    assert mni[mother_id]['referred_for_cs']
-    assert mni[mother_id]['referred_for_blood']
+    # Severe antepartum haemorrhage: referred for blood and a caesarean section
+    la.la_antepartum_haem[mother_id] = 'severe'
+    la.assessment_and_plan_for_antepartum_haemorrhage(hsi_event, mother_id)
+    assert mni.referred_for_cs[m]
+    assert mni.referred_for_blood[m]
 
     # Reset those properties
-    mni[mother_id]['referred_for_cs'] = False
-    mni[mother_id]['referred_for_blood'] = False
+    mni.referred_for_cs[mother_id] = False
+    mni.referred_for_blood[mother_id] = False
 
     # Now check a woman with uterine rupture is correctly referred for surgery, caesarean and blood
-    df.at[mother_id, 'la_uterine_rupture'] = True
-    sim.modules['Labour'].assessment_for_referral_uterine_rupture(hsi_event=hsi_event)
-    assert mni[mother_id]['referred_for_cs']
-    assert mni[mother_id]['referred_for_blood']
-    assert mni[mother_id]['referred_for_surgery']
+    la.la_uterine_rupture[mother_id] = True
+    la.assessment_for_referral_uterine_rupture(hsi_event, mother_id)
+    assert mni.referred_for_cs[m]
+    assert mni.referred_for_blood[m]
+    assert mni.referred_for_surgery[m]
 
-    # reset those properties
-    mni[mother_id]['referred_for_cs'] = False
-    mni[mother_id]['referred_for_blood'] = False
-    mni[mother_id]['referred_for_surgery'] = False
-
-    # # Finally check treatment for postpartum haem. Set probablity that uterotonics will stop bleeding to 1
-    # df.at[mother_id, 'la_postpartum_haem'] = True
-    # mni[mother_id]['uterine_atony'] = True
-    # params['prob_haemostatis_uterotonics'] = 1.0
-    #
-    # # Run the event and check that the woman is referred for blood but not surgery. And that treatment is stored in
-    # # bitset property
-    # sim.modules['Labour'].assessment_and_treatment_of_pph_uterine_atony(hsi_event=hsi_event)
-    # assert not mni[mother_id]['referred_for_blood']
-    # assert not mni[mother_id]['referred_for_surgery']
-    #
-    # # Reset those properties and set the probability of successful medical management to 0
-    # params['prob_haemostatis_uterotonics'] = 0.0
-    # df.at[mother_id, 'la_postpartum_haem'] = True
-    #
-    # # Call treatment function and check she has correctly been referred for surgical management and blood
-    # sim.modules['Labour'].assessment_and_treatment_of_pph_uterine_atony(hsi_event=hsi_event)
-    # assert mni[mother_id]['referred_for_blood']
-    # assert mni[mother_id]['referred_for_surgery']
-    #
-    # # Rest those variables
-    # mni[mother_id]['referred_for_blood'] = False
-    # mni[mother_id]['referred_for_surgery'] = False
-    #
-    # # set retained placenta variable
-    # mni[mother_id]['retained_placenta'] = True
-    #
-    # # Now assume the bleed is due to retained placenta, set probablity of bedside removal to 1 and call function
-    # params['prob_successful_manual_removal_placenta'] = 1.0
-    # sim.modules['Labour'].assessment_and_treatment_of_pph_retained_placenta(hsi_event=hsi_event)
-    # assert not mni[mother_id]['referred_for_blood']
-    # assert not mni[mother_id]['referred_for_surgery']
-    #
-    # params['prob_successful_manual_removal_placenta'] = 0.0
-    # mni[mother_id]['retained_placenta'] = True
-    # df.at[mother_id, 'la_postpartum_haem'] = True
-    #
-    # # Now check that surgery is correctly scheduled as manual removal has failed
-    # sim.modules['Labour'].assessment_and_treatment_of_pph_retained_placenta(hsi_event=hsi_event)
-    # assert mni[mother_id]['referred_for_blood']
-    # assert mni[mother_id]['referred_for_surgery']
 
 def test_cemonc_event_and_treatments_are_delivered_correct_with_no_cons_or_quality_constraints(seed):
     """This test checks that interventions delivered during the CEmONC HSI are correctly administered and
     effect death/outcome in the way that is expected """
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-
+    sim = get_sim(seed)
     mother_id = run_sim_for_0_days_get_mother_id(sim)
-    updated_id = int(mother_id)
+    m = mother_id[0]
     set_pregnancy_characteristics(sim, mother_id)
-
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
-    df = sim.population.props
+    la = sim.labour
+    mni = sim.pregnancysupervisor.mni
 
     # set key parameters
-    params = sim.modules['Labour'].current_parameters
+    params = la.cp
     params['mean_hcw_competence_hc'] = 1.0
     params['mean_hcw_competence_hp'] = 1.0
     params['prob_hcw_avail_surg'] = 1.0
     params['prob_hcw_avail_blood_tran'] = 1.0
 
     # Run labour onset event to update additional variables
-    labour_onset = labour.LabourOnsetEvent(individual_id=mother_id, module=sim.modules['Labour'])
-    labour_onset.apply(mother_id)
+    la.labour_onset_event(mother_id)
 
-    # Define the events (timing variable define when sheduling as this event can be called during or after labour)
-    ip_cemonc_event = labour.HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare(
-        person_id=updated_id, module=sim.modules['Labour'], timing='intrapartum', facility_level_of_this_hsi='1b')
-    pp_cemonc_event = labour.HSI_Labour_ReceivesComprehensiveEmergencyObstetricCare(
-        person_id=updated_id, module=sim.modules['Labour'],  timing='postpartum', facility_level_of_this_hsi='1b')
+    ip_cemonc_event = la.cemonc['intrapartum']
+    pp_cemonc_event = la.cemonc['postpartum']
 
     # Test uterine rupture surgery
-    # Set variables showing woman has been referred to surgery due to uterine rupture
-    mni[mother_id]['referred_for_surgery'] = True
-    mni[mother_id]['referred_for_cs'] = True
-    df.at[mother_id, 'la_uterine_rupture'] = True
+    mni.referred_for_surgery[mother_id] = True
+    mni.referred_for_cs[mother_id] = True
+    la.la_uterine_rupture[mother_id] = True
 
     # Force success rate of surgery to 1
     params['success_rate_uterine_repair'] = 1.0
 
     # Run the surgery and check the treatment has been delivered
-    ip_cemonc_event.apply(person_id=updated_id, squeeze_factor=0.0)
-    assert df.at[mother_id, 'la_uterine_rupture_treatment']
-    assert not df.at[mother_id, 'la_has_had_hysterectomy']
+    run_hsi(ip_cemonc_event, mother_id, level='1b')
+    assert la.la_uterine_rupture_treatment[m]
+    assert not la.la_has_had_hysterectomy[m]
 
-    # Now set the success rate of repair to 0 and run the event again, check this time the woman has undergone
-    # hysterectomy
+    # Now set the success rate of repair to 0 and run the event again: hysterectomy
     params['success_rate_uterine_repair'] = 0.0
-    ip_cemonc_event.apply(person_id=updated_id, squeeze_factor=0.0)
-    assert df.at[mother_id, 'la_has_had_hysterectomy']
+    run_hsi(ip_cemonc_event, mother_id, level='1b')
+    assert la.la_has_had_hysterectomy[m]
 
     # Test blood transfusion
-    # Use the mni property to signify this woman needs a blood transfusion and run the event
-    df.at[mother_id, 'la_uterine_rupture'] = False
-    df.at[mother_id, 'la_has_had_hysterectomy'] = False
-
-    mni[mother_id]['referred_for_blood'] = True
-    ip_cemonc_event.apply(person_id=updated_id, squeeze_factor=0.0)
+    la.la_uterine_rupture[mother_id] = False
+    la.la_has_had_hysterectomy[mother_id] = False
+    mni.referred_for_blood[mother_id] = True
+    run_hsi(ip_cemonc_event, mother_id, level='1b')
 
     # Check the transfusion is delivered
-    assert mni[mother_id]['received_blood_transfusion']
+    assert mni.received_blood_transfusion[m]
 
-    # rest the property
-    mni[mother_id]['referred_for_blood'] = False
+    # reset the property
+    mni.referred_for_blood[mother_id] = False
 
     # Test PPH surgery - uterine atony
-    # Set PPH to true and the underlying cause to being uterine atony
-    df.at[mother_id, 'la_postpartum_haem'] = True
-    df.at[mother_id, 'la_is_postpartum'] = True
-    mni[mother_id]['referred_for_surgery'] = True
-    mni[mother_id]['uterine_atony'] = True
-
-    df.at[mother_id, 'la_date_most_recent_delivery'] = sim.date + pd.DateOffset(days=4)
+    la.la_postpartum_haem[mother_id] = True
+    la.la_is_postpartum[mother_id] = True
+    mni.referred_for_surgery[mother_id] = True
+    mni.uterine_atony[mother_id] = True
+    la.la_date_most_recent_delivery[mother_id] = sim.ti
 
     # force surgery to be successful
     params['success_rate_pph_surgery'] = 1.0
 
     # run event, check the women underwent successful surgery and didnt have a hysterectomy
-    pp_cemonc_event.apply(person_id=updated_id, squeeze_factor=0.0)
-    # cant check this is set because it gets reset in the death function called at the end of this event
-    # assert sim.modules['Labour'].pph_treatment.has_all(mother_id, 'surgery')
-    assert not sim.modules['Labour'].pph_treatment.has_all(mother_id, 'hysterectomy')
-    assert not df.at[mother_id, 'la_has_had_hysterectomy']
+    run_hsi(pp_cemonc_event, mother_id, level='1b')
+    assert not (la.la_postpartum_haem_treatment[m] & labour.PPH_TREATMENT['hysterectomy'])
+    assert not la.la_has_had_hysterectomy[m]
 
     # clear queues and add woman back onto labour list
-    sim.event_queue.queue.clear()
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
-    sim.modules['Labour'].women_in_labour.append(mother_id)
-
-    # reset comp variables
-    df.at[mother_id, 'la_currently_in_labour'] = True
-    df.at[mother_id, 'la_postpartum_haem'] = True
+    clear_queues(sim)
+    la.women_in_labour.has[mother_id] = True
+    la.la_currently_in_labour[mother_id] = True
+    la.la_postpartum_haem[mother_id] = True
+    mni.referred_for_surgery[mother_id] = True
 
     # now set surgery success to 0 and check that hysterectomy occurred
     params['success_rate_pph_surgery'] = 0.0
-    sim.modules['Labour'].pph_treatment.unset(mother_id, 'surgery')
-    pp_cemonc_event.apply(person_id=updated_id, squeeze_factor=0.0)
+    la.la_postpartum_haem_treatment[mother_id] = 0
+    run_hsi(pp_cemonc_event, mother_id, level='1b')
 
-    assert df.at[mother_id, 'la_has_had_hysterectomy']
-
-# todo: test squeeze factor logic
-# todo: further CEmONC testing
-# todo: test consumables constraints block interventions
+    assert la.la_has_had_hysterectomy[m]

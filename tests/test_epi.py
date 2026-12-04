@@ -1,13 +1,10 @@
-import os
-from pathlib import Path
-
+import numpy as np
 import pandas as pd
 import pytest
-from pandas import DateOffset
+import starsim as ss
 
 from tlo import Date, Module, Simulation, logging
 from tlo.analysis.utils import parse_log_file
-from tlo.events import PopulationScopeEventMixin, RegularEvent
 from tlo.methods import (
     demography,
     enhanced_lifestyle,
@@ -24,19 +21,6 @@ start_date = Date(2010, 1, 1)
 end_date = Date(2021, 1, 1)
 popsize = 500
 
-try:
-    resourcefilepath = Path(os.path.dirname(__file__)) / "../resources"
-except NameError:
-    # running interactively
-    resourcefilepath = "resources"
-
-
-def check_dtypes(simulation):
-    # check types of columns
-    df = simulation.population.props
-    orig = simulation.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
-
 
 # check epi module does schedule hsi events
 @pytest.mark.slow
@@ -48,7 +32,7 @@ def test_epi_scheduling_hsi_events(tmpdir, seed):
         'custom_levels': {"*": logging.FATAL, "tlo.methods.epi": logging.INFO}
     }
 
-    sim = Simulation(start_date=start_date, seed=seed, log_config=log_config, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=log_config)
 
     sim.register(
         demography.Demography(),
@@ -63,7 +47,6 @@ def test_epi_scheduling_hsi_events(tmpdir, seed):
 
     sim.make_initial_population(n=popsize)
     sim.simulate(end_date=end_date)
-    check_dtypes(sim)
 
     # read the results
     output = parse_log_file(sim.log_filepath)
@@ -93,41 +76,23 @@ def test_epi_scheduling_hsi_events(tmpdir, seed):
 def test_all_doses_properties(seed):
     """check alignment between "number of doses" properties and "all_doses" properties"""
 
-    # Make Dummy class and event to check alignment of the properties:
-    class DummyModule(Module):
+    # A module that checks, every day, the alignment of the properties
+    class CheckProperties(Module):
+        INIT_DEPENDENCIES = {'Epi'}
 
-        def read_parameters(self, data_folder):
-            pass
-
-        def initialise_population(self, population):
-            pass
-
-        def initialise_simulation(self, sim):
-            self.sim.schedule_event(
-                CheckProperties(self.sim.modules['Epi']),
-                self.sim.date
-            )
-
-        def on_birth(self, mother, child):
-            pass
-
-    class CheckProperties(RegularEvent, PopulationScopeEventMixin):
-        def __init__(self, module):
-            super().__init__(module, frequency=DateOffset(days=1))
-
-        def apply(self, population):
+        def step(self):
             """This checks that there is an alignment between the properties for the number of doses received of each
             vaccine and the all_doses_received properties
             """
-            df = self.sim.population.props
-            for _vacc, _max in self.module.all_doses.items():
-                properties_aligned = (
-                    df.loc[df.is_alive, f"va_{_vacc}_all_doses"] == (df.loc[df.is_alive, f"va_{_vacc}"] >= _max)
-                ).all()
+            ep = self.sim.epi
+            alive = self.sim.people.alive.uids
+            for _vacc, _max in epi.ALL_DOSES.items():
+                properties_aligned = (ep[f"va_{_vacc}_all_doses"][alive] == (ep[f"va_{_vacc}"][alive] >= _max)).all()
                 assert properties_aligned, f"On {self.sim.date} and for vaccine {_vacc}, there is a mismatch between" \
                                            f" the all-doses and number-of-doses."
+            self.n_checks = getattr(self, 'n_checks', 0) + 1
 
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed)
     sim.register(
         demography.Demography(),
         simplified_births.SimplifiedBirths(),
@@ -135,12 +100,12 @@ def test_all_doses_properties(seed):
         healthsystem.HealthSystem(disable=True),
         epi.Epi(),
         symptommanager.SymptomManager(),
-        DummyModule()
+        CheckProperties()
     )
 
     sim.make_initial_population(n=popsize)
     sim.simulate(end_date=end_date)
-    check_dtypes(sim)
+    assert sim.checkproperties.n_checks > 3650
 
 
 # check distribution of facility levels for vaccines
@@ -153,7 +118,7 @@ def test_facility_level_distribution(tmpdir, seed):
                           "tlo.methods.healthsystem.summary": logging.INFO}
     }
 
-    sim = Simulation(start_date=start_date, seed=seed, log_config=log_config, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=log_config)
 
     sim.register(
         demography.Demography(),
@@ -178,7 +143,6 @@ def test_facility_level_distribution(tmpdir, seed):
 
     sim.make_initial_population(n=popsize)
     sim.simulate(end_date=Date(2014, 1, 1))
-    check_dtypes(sim)
 
     # check we can read the results
     output = parse_log_file(sim.log_filepath)
@@ -203,6 +167,7 @@ def test_facility_level_distribution(tmpdir, seed):
 
     # assert all epi appts that have occurred are at level 2
     assert epi_levels.level2.sum() == epi_levels.sum().sum()
+    assert epi_levels.level2.sum() > 0
 
     assert epi_levels.level3.sum() == 0
     assert epi_levels.level4.sum() == 0
@@ -217,7 +182,7 @@ def test_hsi_epi_footprint(seed):
     """
 
     popsize = 10
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed)
 
     # Register the appropriate modules
     sim.register(demography.Demography(),
@@ -231,35 +196,37 @@ def test_hsi_epi_footprint(seed):
 
     # set up initial population
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
-    df = sim.population.props
+    sim.initialise(end_date=start_date + pd.DateOffset(days=1))
+    ep = sim.epi
 
     # Get target person and eligible for a childhood vaccine
-    person_id = 0
-    df.at[person_id, "age_years"] = 0
+    person = ss.uids([0])
+    sim.demography.age_years[person] = 0
+    ep.va_bcg[person] = 0
+    ep.va_rota[person] = 0
 
     # Run the BCG vaccine event
-    t = HSI_BcgVaccine(module=sim.modules['Epi'], person_id=person_id)
-    t.apply(person_id=person_id, squeeze_factor=0.0)
+    t = ep.hsis['HSI_BcgVaccine']
+    t.apply(person, np.zeros(1, dtype=int))
 
-    # Check the footprint returned by this event
-    assert t.EXPECTED_APPT_FOOTPRINT.get('EPI') == 0.5
+    # Check the footprint of this event
+    assert t.FOOTPRINTS[0].get('EPI') == 0.5
 
     # Run the Rotavirus vaccine event
-    t = HSI_RotaVaccine(module=sim.modules['Epi'], person_id=person_id)
-    t.apply(person_id=person_id, squeeze_factor=0.0)
+    t = ep.hsis['HSI_RotaVaccine']
+    t.apply(person, np.zeros(1, dtype=int))
 
-    # Check the footprint returned by this event
-    assert t.EXPECTED_APPT_FOOTPRINT.get('EPI') == 0.5
+    # Check the footprint of this event
+    assert t.FOOTPRINTS[0].get('EPI') == 0.5
 
     # Run the HPV vaccine event - this should have one full EPI appt as footprint
     # Get target person and eligible for a childhood vaccine
-    person_id = 1
-    df.at[person_id, "age_years"] = 9
+    person = ss.uids([1])
+    sim.demography.age_years[person] = 9
+    ep.va_hpv[person] = 0
 
-    t = HSI_HpvVaccine(module=sim.modules['Epi'], person_id=person_id)
-    t.apply(person_id=person_id, squeeze_factor=0.0)
+    t = ep.hsis['HSI_HpvVaccine']
+    t.apply(person, np.zeros(1, dtype=int))
 
-    # Check the footprint returned by this event
-    assert t.EXPECTED_APPT_FOOTPRINT.get('EPI') == 1
+    # Check the footprint of this event
+    assert t.FOOTPRINTS[0].get('EPI') == 1

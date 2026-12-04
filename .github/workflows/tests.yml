@@ -78,7 +78,7 @@ jobs:
           tox --version
       - name: Test with tox
         run: |
-          tox -v -e py311 -- pytest --show-capture=no -vv "${{ matrix.file }}" --junit-xml="${{ matrix.file }}.results.xml"
+          tox -v -e py312 -- pytest --show-capture=no -vv "${{ matrix.file }}" --junit-xml="${{ matrix.file }}.results.xml"
       - name: Generate test report
         if: always()
         uses: pmeier/pytest-results-action@fdc7f18d9934e38aca411ca9557e6577bd25ca9c

@@ -146,7 +146,7 @@ class CopdCalibrations:
         # Get the number of person each year in each category of lung function (irrespective of sex/age/smokingstatus)
         # average within the year
         prev = self.construct_dfs()['copd_prevalence']
-        prev = (prev.groupby(axis=1, by=prev.columns.droplevel([0, 1, 2])).sum()
+        prev = (prev.T.groupby(by=prev.columns.droplevel([0, 1, 2])).sum().T
                 .groupby(axis=0, by=prev.index.year).mean())
         prev['none'] = prev['0']
         prev['mild'] = prev['1'] + prev['2']

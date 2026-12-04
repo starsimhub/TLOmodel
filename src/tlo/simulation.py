@@ -1,556 +1,249 @@
-"""The main simulation controller."""
-
-from __future__ import annotations
-
+"""The simulation: a Starsim sim that steps daily, running each day's events in the order of their dates of scheduling."""
 import datetime
-import heapq
+from collections import Counter
 import time
-from collections import Counter, OrderedDict
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from types import SimpleNamespace
 
+import dill
 import numpy as np
+import pandas as pd
+import starsim as ss
 
-try:
-    import dill
-
-    DILL_AVAILABLE = True
-except ImportError:
-    DILL_AVAILABLE = False
-
-from tlo import Date, Population, logging
-from tlo.dependencies import (
-    check_dependencies_present,
-    initialise_missing_dependencies,
-    topologically_sort_modules,
-)
-from tlo.events import Event, IndividualScopeEventMixin
-from tlo.notify import notifier
-from tlo.progressbar import ProgressBar
-
-if TYPE_CHECKING:
-    from tlo.core import Module
-    from tlo.logging.core import LogLevel
+from tlo import logging
+from tlo.core import PARAM_LABELS, Module, resources
+from tlo.lm import props_df
+from tlo.dependencies import check_dependencies_present, initialise_missing_dependencies, topologically_sort_modules
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 
-class SimulationPreviouslyInitialisedError(Exception):
-    """Exception raised when trying to initialise an already initialised simulation."""
+class Modules(list):
+    """ The modules of a simulation, in order, which can also be looked up by class name (e.g. `sim.modules['Hiv']`) """
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            for m in self:
+                if type(m).__name__ == key:
+                    return m
+            raise KeyError(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key):
+        return key in self.keys() if isinstance(key, str) else super().__contains__(key)
+
+    def keys(self):
+        return [type(m).__name__ for m in self]
+
+    def values(self):
+        return list(self)
+
+    def items(self):
+        return list(zip(self.keys(), self))
 
 
-class SimulationNotInitialisedError(Exception):
-    """Exception raised when trying to run simulation before initialising."""
-
-
-class Simulation:
-    """The main control centre for a simulation.
-
-    This class contains the core simulation logic and event queue, and holds references
-    to all the information required to run a complete simulation: the population,
-    disease modules, etc.
-
-    Key attributes include:
-
-    :ivar date: The current simulation date.
-    :ivar modules: A dictionary of the disease modules used in this simulation, keyed
-       by the module name.
-    :ivar population: The population being simulated.
-    :ivar rng: The simulation-level random number generator.
-
-    .. note::
-       Individual modules also have their own random number generator with independent
-       state.
+class Simulation(ss.Sim):
     """
+    A simulation: register modules, make the initial population, then simulate
 
-    def __init__(
-        self,
-        *,
-        start_date: Date,
-        seed: Optional[int] = None,
-        log_config: Optional[dict] = None,
-        show_progress_bar: bool = False,
-        resourcefilepath: Optional[str | Path] = None,
-    ):
-        """Create a new simulation.
+    The Starsim sim is made by `initialise()`, once the modules, population size and end date are all known.
 
-        :param start_date: The date the simulation begins; must be given as
-            a keyword parameter for clarity.
-        :param seed: The seed for random number generator. class will create one if not
-            supplied
-        :param log_config: Dictionary specifying logging configuration for this
-            simulation. Can have entries: `filename` - prefix for log file name, final
-            file name will have a date time appended, if not present default is to not
-            output log to a file; `directory` - path to output directory to write log
-            file to, default if not specified is to output to the `outputs` folder;
-            `custom_levels` - dictionary to set logging levels, '*' can be used as a key
-            for all registered modules; `suppress_stdout` -  if `True`, suppresses
-            logging to standard output stream (default is `False`).
-        :param show_progress_bar: Whether to show a progress bar instead of the logger
-            output during the simulation.
-        :param resourcefilepath: Path to resource files folder. Assign ``None` if no
-            path is provided.
+    Args:
+        start_date (Date): the first day
+        seed (int): the random seed (default: a random one)
+        log_config (dict): `filename` (a prefix; the file is `<directory>/<filename>__<time>.log`; default no file),
+            `directory` (default './outputs'), `custom_levels` (e.g. `{'*': logging.WARNING}`), `suppress_stdout`
+        show_progress_bar (bool): show the run's progress instead of the logs
+        resourcefilepath (Path): the resource files, which must be those in the repository (for others, give `path=` to each module)
 
-        .. note::
-           The `custom_levels` entry in `log_config` argument can be used to disable
-           logging on all disease modules by setting a high level to `*`, and then
-           enabling logging on one module of interest by setting a low level, for
-           example ``{'*': logging.CRITICAL 'tlo.methods.hiv': logging.INFO}``.
+    Example::
 
-        """
-        # simulation
-        self.date = self.start_date = start_date
-        self.modules = OrderedDict()
-        self.event_queue = EventQueue()
+        sim = Simulation(start_date=Date(2010, 1, 1), seed=1)
+        sim.register(*fullmodel())
+        sim.make_initial_population(n=10_000)
+        sim.simulate(end_date=Date(2015, 1, 1))
+    """
+    def __init__(self, *, start_date, seed=None, log_config=None, show_progress_bar=False, resourcefilepath=None):
+        if resourcefilepath is not None and Path(resourcefilepath).resolve() != resources:
+            raise ValueError(f'Modules read their resource files from {resources}, not {resourcefilepath}: to use others, give path= to each module')
+        self.start_date = pd.Timestamp(start_date)
+        self.resourcefilepath = resources
         self.end_date = None
-        self.output_file = None
-        self.population: Optional[Population] = None
+        self.seed = np.random.randint(2**31 - 1) if seed is None else int(seed) % 2**32 # As NumPy needs; TLO's seeds can be larger
         self.show_progress_bar = show_progress_bar
-        self.resourcefilepath = Path(resourcefilepath)
-
-        # logging
-        if log_config is None:
-            log_config = {}
-        self._custom_log_levels = None
-        self._log_filepath = self._configure_logging(**log_config)
-
-        # clear notifier listeners from any previous simulation in this process
-        notifier.clear_listeners()
-
-        # random number generator
-        seed_from = "auto" if seed is None else "user"
-        self._seed = seed
-        self._seed_seq = np.random.SeedSequence(seed)
-        logger.info(
-            key="info",
-            data=f"Simulation RNG {seed_from} entropy = {self._seed_seq.entropy}",
-        )
-        self.rng = np.random.RandomState(np.random.MT19937(self._seed_seq))
-
-        if resourcefilepath is not None:
-            self.resourcefilepath = Path(resourcefilepath)
-            assert self.resourcefilepath.exists(), \
-                f"The provided resourcefilepath does not exist: {self.resourcefilepath}"
-        else:
-            self.resourcefilepath = None
-
-        # Whether simulation has been initialised
-        self._initialised = False
-
-        # To allow for graceful termination
-        self._terminate = False
-
-    def _configure_logging(
-        self,
-        filename: Optional[str] = None,
-        directory: Path | str = "./outputs",
-        custom_levels: Optional[dict[str, LogLevel]] = None,
-        suppress_stdout: bool = False
-    ):
-        """Configure logging of simulation outputs.
-
-        Can write log output to a file in addition the default of `stdout`. Mnimum
-        custom levels for each logger can be specified for filtering out messages.
-
-        :param filename: Prefix for log file name, final file name will have a date time
-            appended.
-        :param directory: Path to output directory, default value is the outputs folder.
-        :param custom_levels: Dictionary to set logging levels, '*' can be used as a key
-            for all registered modules. This is likely to be used to disable logging on
-            all disease modules by setting a high level, and then enable one of interest
-            by setting a low level, for example
-            ``{'*': logging.CRITICAL 'tlo.methods.hiv': logging.INFO}``.
-        :param suppress_stdout: If `True`, suppresses logging to standard output stream
-            (default is `False`).
-
-        :return: Path of the log file if a filename has been given.
-        """
-        # clear logging environment
-        # if using progress bar we do not print log messages to stdout to avoid
-        # clashes between progress bar and log output
-        logging.initialise(
-            add_stdout_handler=not (self.show_progress_bar or suppress_stdout),
-            simulation_date_getter=lambda: self.date.isoformat(),
-        )
-
-        if custom_levels:
-            # if modules have already been registered
-            if self.modules:
-                logging.set_logging_levels(custom_levels)
-            else:
-                # save the configuration and apply in the `register` phase
-                self._custom_log_levels = custom_levels
-
-        if filename and directory:
-            timestamp = datetime.datetime.now().strftime("%Y-%m-%dT%H%M%S")
-            log_path = Path(directory) / f"{filename}__{timestamp}.log"
-            self.output_file = logging.set_output_file(log_path)
-            logger.info(key='info', data=f'Log output: {log_path}')
-            return log_path
-
-        return None
+        self.registered = [] # The modules, until initialise()
+        self.pop_size = None
+        self.initialized = False
+        self.log_filepath = self.configure_logging(**(log_config or {}))
 
     @property
-    def log_filepath(self) -> Path:
-        """The path to the log file, if one has been set."""
-        return self._log_filepath
+    def modules(self):
+        return Modules(super().modules if 'custom' in self.__dict__ else self.registered)
 
-    def register(
-        self,
-        *modules: Module,
-        sort_modules: bool = True,
-        check_all_dependencies: bool = True,
-        auto_register_dependencies: bool = False,
-    ) -> None:
-        """Register one or more disease modules with the simulation.
+    def register(self, *modules, sort_modules=True, check_all_dependencies=True, auto_register_dependencies=False):
+        """
+        Add modules to the simulation
 
-        :param modules: The disease module(s) to use as part of this simulation.
-            Multiple modules may be given as separate arguments to one call.
-        :param sort_modules: Whether to topologically sort the modules so that any
-            initialisation dependencies (specified by the ``INIT_DEPENDENCIES``
-            attribute) of a module are initialised before the module itself is. A
-            :py:exc:`.ModuleDependencyError` exception will be raised if there are
-            missing initialisation dependencies or circular initialisation dependencies
-            between modules that cannot be resolved. If this flag is set to ``True``
-            there is also a requirement that at most one instance of each module is
-            registered and :py:exc:`.MultipleModuleInstanceError` will be raised if this
-            is not the case.
-        :param check_all_dependencies: Whether to check if all of each module's declared
-            dependencies (that is, the union of the ``INIT_DEPENDENCIES`` and
-            ``ADDITIONAL_DEPENDENCIES`` attributes) have been included in the set of
-            modules to be registered. A :py:exc:`.ModuleDependencyError` exception will
-            be raised if there are missing dependencies.
-        :param auto_register_dependencies: Whether to register missing module dependencies
-            or not. If this argument is set to True, all module dependencies will be
-            automatically registered.
+        Args:
+            modules (Module): the modules
+            sort_modules (bool): put each after those it depends on
+            check_all_dependencies (bool): raise an error if any module's dependencies are missing
+            auto_register_dependencies (bool): add any missing dependencies, with their default settings
         """
         if auto_register_dependencies:
-            modules = [
-                *modules,
-                *initialise_missing_dependencies(modules)
-            ]
-
+            modules = [*modules, *initialise_missing_dependencies(modules)]
         if sort_modules:
             modules = list(topologically_sort_modules(modules))
         if check_all_dependencies:
             check_dependencies_present(modules)
-        # Iterate over modules and per-module seed sequences spawned from simulation
-        # level seed sequence
-        for module, seed_seq in zip(modules, self._seed_seq.spawn(len(modules))):
-            assert (
-                module.name not in self.modules
-            ), f"A module named {module.name} has already been registered"
+        for m in modules:
+            assert type(m).__name__ not in self.modules, f'A module named {type(m).__name__} has already been registered'
+            self.registered.append(m)
+        if self._custom_levels: # Once the modules, and so their loggers, are known
+            logging.set_logging_levels(self._custom_levels)
 
-            # Seed the RNG for the registered module using spawned seed sequence
-            logger.info(
-                key="info",
-                data=(
-                    f"{module.name} RNG auto (entropy, spawn key) = "
-                    f"({seed_seq.entropy}, {seed_seq.spawn_key[0]})"
-                ),
-            )
-            module.rng = np.random.RandomState(np.random.MT19937(seed_seq))
+    def make_initial_population(self, *, n):
+        """ Set the size of the initial population (made by `initialise()`) """
+        self.pop_size = n
 
-            self.modules[module.name] = module
-            module.sim = self
+    def initialise(self, *, end_date):
+        """ Make the sim and its population, to run up to but not including `end_date` """
+        from tlo.methods.demography import AgeUpdate
+        if self.initialized:
+            raise RuntimeError('The simulation is already initialised')
+        if self.pop_size is None:
+            raise RuntimeError('Call make_initial_population() before initialise() or simulate()')
+        self.end_date = pd.Timestamp(end_date)
+        for m in self.registered:
+            m.before_initialise(self)
+        modules = [m.with_overrides() for m in self.registered] # With any parameters changed since they were made
+        if 'Demography' in self.modules:
+            modules.append(AgeUpdate(name='ageupdate')) # See run_day()
+        self.registered = [] # They belong to the sim from here
+        # Starsim takes a step from its stop date too, so that is the last day simulated, the day before end_date
+        stop = max(self.end_date - pd.Timedelta(days=1), self.start_date)
+        super().__init__(modules=modules, n_agents=self.pop_size, start=self.start_date, stop=stop, dt=ss.days(1), rand_seed=self.seed,
+                         aging=False, verbose=0.1 if self.show_progress_bar else 0, copy_inputs=False)
+        self.init()
 
-            module.read_parameters(self.resourcefilepath)
-
-        if self._custom_log_levels:
-            logging.set_logging_levels(self._custom_log_levels)
-
-    def make_initial_population(self, *, n: int) -> None:
-        """Create the initial population to simulate.
-
-        :param n: The number of individuals to create; must be given as
-            a keyword parameter for clarity.
-        """
-        start = time.time()
-
-        # Collect information from all modules, that is required the population dataframe
-        for module in self.modules.values():
-            module.pre_initialise_population()
-
-        # Make the initial population
-        properties = {
-            name: prop
-            for module in self.modules.values()
-            for name, prop in module.PROPERTIES.items()
-        }
-        self.population = Population(properties, n)
-        for module in self.modules.values():
-            start1 = time.time()
-            module.initialise_population(self.population)
-            logger.debug(
-                key="debug",
-                data=f"{module.name}.initialise_population() {time.time() - start1} s",
-            )
-
-        end = time.time()
-        logger.info(key="info", data=f"make_initial_population() {end - start} s")
-
-    def initialise(self, *, end_date: Date) -> None:
-        """Initialise all modules in simulation.
-        :param end_date: Date to end simulation on - accessible to modules to allow
-            initialising data structures which may depend (in size for example) on the
-            date range being simulated.
-        """
-        if self._initialised:
-            msg = "initialise method should only be called once"
-            raise SimulationPreviouslyInitialisedError(msg)
-        self.date = self.start_date
-        self.end_date = end_date  # store the end_date so that others can reference it
-
-        for module in self.modules.values():
-            module.initialise_simulation(self)
-        self._initialised = True
-
-        # Since CollectEventChains listeners are added to notified upon module initialisation,
-        # this can only be dispatched here.
-        # Otherwise, would have to add listener outside of CollectEventChains initialisation
-
-        # Dispatch notification that pop has been initialised
-        notifier.dispatch("simulation.post-initialise")
-
-    def finalise(self, wall_clock_time: Optional[float] = None) -> None:
-        """Finalise all modules in simulation and close logging file if open.
-
-        :param wall_clock_time: Optional argument specifying total time taken to
-            simulate, to be written out to log before closing.
-        """
-        for module_name, module in self.modules.items():
-            module.on_simulation_end()
-            if hasattr(module, "PARAMETERS"):
-                # collect the module's parameter labels
-                labels = [p.metadata.get("param_label", "not_init_via_load_param") for p in module.PARAMETERS.values()]
-                labels = Counter(labels)
-                for label, count in labels.items():
-                    logger.info(key="parameter_stats", data={"module": module_name, "label": label, "count": count})
-
-        if wall_clock_time is not None:
-            logger.info(key="info", data=f"simulate() {wall_clock_time} s")
-        self.close_output_file()
-
-    def close_output_file(self) -> None:
-        """Close logging file if open."""
-        if self.output_file:
-            # From Python logging.shutdown
-            try:
-                self.output_file.acquire()
-                self.output_file.flush()
-                self.output_file.close()
-            except (OSError, ValueError):
-                pass
-            finally:
-                self.output_file.release()
-                self.output_file = None
-
-    def _initialise_progress_bar(self, end_date: Date) -> ProgressBar:
-        num_simulated_days = (end_date - self.date).days
-        progress_bar = ProgressBar(
-            num_simulated_days, "Simulation progress", unit="day"
-        )
-        progress_bar.start()
-        return progress_bar
-
-    def _update_progress_bar(self, progress_bar: ProgressBar, date: Date) -> None:
-        simulation_day = (date - self.start_date).days
-        stats_dict = {
-            "date": str(date.date()),
-            "dataframe size": str(len(self.population.props)),
-            "queued events": str(len(self.event_queue)),
-        }
-        if "HealthSystem" in self.modules:
-            stats_dict["queued HSI events"] = str(
-                len(self.modules["HealthSystem"].HSI_EVENT_QUEUE)
-            )
-        progress_bar.update(simulation_day, stats_dict=stats_dict)
-
-    def run_simulation_to(self, *, to_date: Date) -> None:
-        """Run simulation up to a specified date.
-
-        Unlike :py:meth:`simulate` this method does not initialise or finalise
-        simulation and the date simulated to can be any date before or equal to
-        simulation end date.
-
-        :param to_date: Date to simulate up to but not including - must be before or
-            equal to simulation end date specified in call to :py:meth:`initialise`.
-        """
-        if not self._initialised:
-            msg = "Simulation must be initialised before calling run_simulation_to"
-            raise SimulationNotInitialisedError(msg)
+    def run_simulation_to(self, *, to_date):
+        """ Run up to but not including a date (the end date finishes the run) """
+        if not self.initialized:
+            raise RuntimeError('Call initialise() before run_simulation_to()')
+        to_date = pd.Timestamp(to_date)
         if to_date > self.end_date:
-            msg = f"to_date {to_date} after simulation end date {self.end_date}"
-            raise ValueError(msg)
-        if self.show_progress_bar:
-            progress_bar = self._initialise_progress_bar(to_date)
-        while (
-            len(self.event_queue) > 0 and self.event_queue.date_of_next_event < to_date and not self._terminate
-        ):
-            event, date = self.event_queue.pop_next_event_and_date()
-            if self.show_progress_bar:
-                self._update_progress_bar(progress_bar, date)
-            self.fire_single_event(event, date)
-        self.date = to_date
+            raise ValueError(f'{to_date} is after the end date, {self.end_date}')
+        if self.end_date <= self.start_date: # Nothing to run (Starsim's run would take the first step)
+            self.finalize()
+        elif to_date == self.end_date:
+            self.run()
+        elif to_date > self.start_date:
+            self.run(until=ss.date(to_date - pd.Timedelta(days=1)))
 
-        if self.show_progress_bar:
-            progress_bar.stop()
-
-    def simulate(self, *, end_date: Date) -> None:
-        """Simulate until the given end date
-
-        :param end_date: When to stop simulating. Only events strictly before this
-            date will be allowed to occur. Must be given as a keyword parameter for
-            clarity.
-        """
+    def simulate(self, *, end_date):
+        """ Initialise, then run up to but not including `end_date` """
         start = time.time()
         self.initialise(end_date=end_date)
         self.run_simulation_to(to_date=end_date)
-        self.finalise(time.time() - start)
-
-    def schedule_event(self, event: Event, date: Date) -> None:
-        """Schedule an event to happen on the given future date.
-
-        :param event: The event to schedule.
-        :param date: wWen the event should happen.
-        """
-        assert date >= self.date, "Cannot schedule events in the past"
-
-        assert "TREATMENT_ID" not in dir(
-            event
-        ), "This looks like an HSI event. It should be handed to the healthsystem scheduler"
-        assert (
-            event.__str__().find("HSI_") < 0
-        ), "This looks like an HSI event. It should be handed to the healthsystem scheduler"
-        assert isinstance(event, Event)
-
-        self.event_queue.schedule(event=event, date=date)
-
-    def fire_single_event(self, event: Event, date: Date) -> None:
-        """Fires the event once for the given date
-
-        :param event: :py:class:`Event` to fire.
-        :param date: The date of the event.
-        """
-        self.date = date
-        event.run()
-
-    def do_birth(self, mother_id: int) -> int:
-        """Create a new child person.
-
-        We create a new person in the population and then call the `on_birth` method in
-        all modules to initialise the child's properties.
-
-        :param mother_id: Row index label of the maternal parent.
-        :return: Row index label of the new child.
-        """
-        child_id = self.population.do_birth()
-        for module in self.modules.values():
-            module.on_birth(mother_id, child_id)
-
-        # Dispatch notification that birth is about to occur
-        notifier.dispatch("simulation.post-do_birth", data={'child_id': child_id})
-
-        return child_id
-
-
-    def find_events_for_person(self, person_id: int) -> list[tuple[Date, Event]]:
-        """Find the events in the queue for a particular person.
-
-        :param person_id: The row index of the person of interest.
-        :return: List of tuples `(date_of_event, event)` for that `person_id` in the
-            queue.
-
-        .. note::
-           This is for debugging and testing only. Not for use in real simulations as it
-           is slow.
-        """
-        person_events = []
-
-        for date, _, _, event in self.event_queue.queue:
-            if isinstance(event, IndividualScopeEventMixin):
-                if event.target == person_id:
-                    person_events.append((date, event))
-
-        return person_events
-
-    def save_to_pickle(self, pickle_path: Path) -> None:
-        """Save simulation state to a pickle file using :py:mod:`dill`.
-
-        Requires :py:mod:`dill` to be importable.
-
-        :param pickle_path: File path to save simulation state to.
-        """
-        if not DILL_AVAILABLE:
-            raise RuntimeError("Cannot save to pickle as dill is not installed")
-        with open(pickle_path, "wb") as pickle_file:
-            dill.dump(self, pickle_file)
-
-    @staticmethod
-    def load_from_pickle(
-        pickle_path: Path, log_config: Optional[dict] = None
-    ) -> Simulation:
-        """Load simulation state from a pickle file using :py:mod:`dill`.
-
-        Requires :py:mod:`dill` to be importable.
-
-        :param pickle_path: File path to load simulation state from.
-        :param log_config: New log configuration to override previous configuration. If
-            `None` previous configuration (including output file) will be retained.
-
-        :returns: Loaded :py:class:`Simulation` object.
-        """
-        if not DILL_AVAILABLE:
-            raise RuntimeError("Cannot load from pickle as dill is not installed")
-        with open(pickle_path, "rb") as pickle_file:
-            simulation = dill.load(pickle_file)
-        if log_config is not None:
-            simulation._log_filepath = simulation._configure_logging(**log_config)
-        return simulation
-
-    def terminate(self):
-        self._terminate = True
-
-
-class EventQueue:
-    """A simple priority queue for events.
-
-    This doesn't really care what events and dates are, provided dates are comparable.
-    """
-
-    def __init__(self):
-        """Create an empty event queue."""
-        self.counter = 0
-        self.queue = []
-
-    def schedule(self, event: Event, date: Date) -> None:
-        """Schedule a new event.
-
-        :param event: The event to schedule.
-        :param date: When it should happen.
-        """
-        entry = (date, event.priority, self.counter, event)
-        self.counter += 1
-        heapq.heappush(self.queue, entry)
-
-    def pop_next_event_and_date(self) -> tuple[Event, Date]:
-        """Get and remove the earliest event and corresponding date in the queue.
-
-        :returns: An `(event, date)` pair.
-        """
-        date, _, _, event = heapq.heappop(self.queue)
-        return event, date
+        logger.debug(key='info', data=f'simulate() {time.time() - start} s')
 
     @property
-    def date_of_next_event(self) -> Date:
-        """Get the date of the earliest event in queue without removing from queue.
+    def date(self):
+        """ Today (the end date once the run is over) """
+        if self.__dict__.get('_finishing'):
+            return self.end_date
+        t = self.__dict__.get('t')
+        if t is None or not t.initialized:
+            return self.start_date
+        return t.timevec[t.ti].to_pandas()
 
-        :returns: Date of next event in queue.
+    @property
+    def population(self):
+        """ The population: `sim.population.props` is a dataframe of every property of everyone ever (a copy, made each time) """
+        return SimpleNamespace(props=props_df(self))
+
+    def next_in_queue(self):
         """
-        date, *_ = self.queue[0]
-        return date
+        The next place in the queue, which orders the events due on the same day by when they were queued. Every module
+        queues its first events while the sim is initialized, before any event runs, so those come first.
+        """
+        key = '_queue_counter' if self.initialized else '_initial_counter'
+        n = self.__dict__.get(key, 0) + 1
+        setattr(self, key, n)
+        return n if self.initialized else n - 1e9
 
-    def __len__(self) -> int:
-        """:return: The length of the queue."""
-        return len(self.queue)
+    def run_day(self):
+        """
+        The day's events: the regular events due today in the order they were queued (so an event with a longer period
+        comes first, and events queued on the same day in the order they ran then), each after the module's events for
+        individuals queued before it (`run_queued()`); then each module's daily work (its events for individuals), then
+        that of the modules that run at the end of the day (the age update, care seeking, the health system)
+        """
+        mods = [m for m in self.custom.values() if isinstance(m, Module)]
+        today = mods[0].now.to_pandas()
+        due = sorted((e for e in self.__dict__.get('regular_events', []) if today >= e.next), key=lambda e: e.counter)
+        for e in due:
+            e.module.run_queued(before=e.counter) # The module's events for individuals queued before it, then it
+            self.observe(e.module, e.fn)
+            e.next = today + e.offset
+            e.counter = self.next_in_queue() # Queued again after it has run
+        for m in sorted(mods, key=lambda m: (m.PINNED is not None, m.PINNED or 0)): # Stable: otherwise in the modules' order
+            self.observe(m, m._day)
+
+    def observe(self, module, fn):
+        """ Run part of a module's day, with the changes it makes recorded by the history tracker, if there is one """
+        tracker = self.custom.get('individualhistorytracker')
+        return fn() if tracker is None else tracker.observe(module, fn)
+
+    def do_births(self, mothers):
+        """ Make one child per mother today, and let every module set their properties """
+        mothers = ss.uids(mothers)
+        if not len(mothers):
+            return ss.uids()
+        children = self.people.grow(len(mothers), parent=mothers, age=0.0)
+        self.people.born(children) # Each module's on_birth(mothers, children)
+        return children
+
+    def configure_logging(self, filename=None, directory='./outputs', custom_levels=None, suppress_stdout=False):
+        """ Set up the logs; returns the path of the log file, if any """
+        logging.initialise(add_stdout_handler=not (suppress_stdout or self.show_progress_bar), simulation_date_getter=lambda: self.date.isoformat())
+        self._custom_levels = custom_levels
+        if custom_levels and self.modules:
+            logging.set_logging_levels(custom_levels)
+        self._log_file = None
+        if filename and directory:
+            path = Path(directory) / f'{filename}__{datetime.datetime.now().strftime("%Y-%m-%dT%H%M%S")}.log'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._log_file = logging.set_output_file(path)
+            return path
+        return None
+
+    def close_output_file(self):
+        """ Close the log file, if open """
+        if self._log_file is not None:
+            self._log_file.flush()
+            self._log_file.close()
+            self._log_file = None
+
+    def finalize(self):
+        """ Finish the run, log how many parameters of each module have each label, then close the log file """
+        self._finishing = True
+        super().finalize()
+        for name, mod in self.modules.items():
+            labels = Counter(PARAM_LABELS.get(k, 'not_init_via_load_param') for k in mod.pars)
+            for label, count in labels.items():
+                logger.info(key='parameter_stats', data={'module': name, 'label': label, 'count': count})
+        self.close_output_file()
+
+    def save_to_pickle(self, pickle_path):
+        """ Save the simulation, to resume later with `load_from_pickle()`; close the log file first """
+        with open(pickle_path, 'wb') as f:
+            dill.dump(self, f)
+
+    @staticmethod
+    def load_from_pickle(pickle_path, log_config=None):
+        """ Load a simulation saved with `save_to_pickle()`, with a new log configuration """
+        with open(pickle_path, 'rb') as f:
+            sim = dill.load(f)
+        sim.log_filepath = sim.configure_logging(**(log_config or {}))
+        return sim

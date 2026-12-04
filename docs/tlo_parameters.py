@@ -81,27 +81,30 @@ def get_parameter_tables(
 ) -> tuple[ModuleParameterTablesDict, ModuleStructuredParametersDict]:
     module_parameter_tables = {}
     module_structured_parameters = {}
-    for module in sorted(modules, key=lambda m: m.name):
-        if module.name in excluded_modules:
+    descriptions = pandas.read_csv(Path(__file__).parent / "parameter_descriptions.csv").query("kind == 'parameter'")
+    descriptions = descriptions.set_index(["module", "name"]).description.fillna("").to_dict()
+    for module in sorted(modules, key=lambda m: type(m).__name__):
+        module_name = type(module).__name__
+        if module_name in excluded_modules:
             continue
         parameter_records = []
-        module_structured_parameters[module.name] = {}
-        module_excluded_parameters = excluded_parameters.get(module.name, set())
-        for parameter_name, parameter in module.PARAMETERS.items():
+        module_structured_parameters[module_name] = {}
+        module_excluded_parameters = excluded_parameters.get(module_name, set())
+        for parameter_name in module.parameters:
             if parameter_name in module_excluded_parameters:
                 continue
             if (
-                module.name in overriden_parameters
-                and parameter_name in overriden_parameters[module.name]
+                module_name in overriden_parameters
+                and parameter_name in overriden_parameters[module_name]
             ):
-                value = overriden_parameters[module.name][parameter_name]
+                value = overriden_parameters[module_name][parameter_name]
             else:
                 value = module.parameters.get(parameter_name)
             if value is None:
                 continue
             record = {
                 "Name": escape_characters(parameter_name),
-                "Description": escape_characters(parameter.description),
+                "Description": escape_characters(descriptions.get((module_name, parameter_name), "")),
                 "Type": _TYPE_TO_DESCRIPTION[type(value)],
             }
             if (
@@ -115,13 +118,13 @@ def get_parameter_tables(
                 record["Value"] = str(value[0])
             else:
                 record["Value"] = format_internal_link(
-                    "...", parameter_id(module.name, parameter_name)
+                    "...", parameter_id(module_name, parameter_name)
                 )
-                module_structured_parameters[module.name][parameter_name] = (
+                module_structured_parameters[module_name][parameter_name] = (
                     structured_value_to_dataframe(value)
                 )
             parameter_records.append(record)
-        module_parameter_tables[module.name] = pandas.DataFrame.from_records(
+        module_parameter_tables[module_name] = pandas.DataFrame.from_records(
             parameter_records,
         )
     return module_parameter_tables, module_structured_parameters

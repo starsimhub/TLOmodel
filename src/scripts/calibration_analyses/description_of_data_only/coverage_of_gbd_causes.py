@@ -8,7 +8,6 @@ import pandas as pd
 from tlo import Date, Module, Simulation
 from tlo.analysis.utils import format_gbd
 from tlo.methods import (
-    Metadata,
     bladder_cancer,
     breast_cancer,
     cardio_metabolic_disorders,
@@ -35,7 +34,7 @@ from tlo.methods import (
     prostate_cancer,
     symptommanager,
 )
-from tlo.methods.causes import Cause
+from tlo.core import Cause
 
 resourcefilepath = Path("./resources")
 outputs = Path("./outputs")
@@ -100,7 +99,6 @@ complete = [
 
 
 class Tb(Module):
-    METADATA = {Metadata.DISEASE_MODULE}
     # Declare Causes of Death
     CAUSES_OF_DEATH = {
         'Tuberculosis':
@@ -114,19 +112,9 @@ class Tb(Module):
             Cause(gbd_causes={'Tuberculosis'},
                   label='Tuberculosis')
     }
-
-    def read_parameters(self, data_folder):
-        pass
-
-    def initialise_population(self, population):
-        pass
-
-    def initialise_simulation(self, sim):
-        pass
 
 
 class Alri(Module):
-    METADATA = {Metadata.DISEASE_MODULE}
     # Declare Causes of Death
     CAUSES_OF_DEATH = {
         'Lower respiratory infections':
@@ -140,19 +128,9 @@ class Alri(Module):
             Cause(gbd_causes={'Lower respiratory infections'},
                   label='Lower respiratory infections')
     }
-
-    def read_parameters(self, data_folder):
-        pass
-
-    def initialise_population(self, population):
-        pass
-
-    def initialise_simulation(self, sim):
-        pass
 
 
 class RoadTrafficInjuries(Module):
-    METADATA = {Metadata.DISEASE_MODULE}
     # Declare Causes of Death
     CAUSES_OF_DEATH = {
         'Road injuries':
@@ -166,19 +144,9 @@ class RoadTrafficInjuries(Module):
             Cause(gbd_causes={'Road injuries'},
                   label='Road injuries')
     }
-
-    def read_parameters(self, data_folder):
-        pass
-
-    def initialise_population(self, population):
-        pass
-
-    def initialise_simulation(self, sim):
-        pass
 
 
 class Copd(Module):
-    METADATA = {Metadata.DISEASE_MODULE}
     # Declare Causes of Death
     CAUSES_OF_DEATH = {
         'Chronic obstructive pulmonary disease':
@@ -192,19 +160,9 @@ class Copd(Module):
             Cause(gbd_causes={'Chronic obstructive pulmonary disease'},
                   label='Chronic obstructive pulmonary disease')
     }
-
-    def read_parameters(self, data_folder):
-        pass
-
-    def initialise_population(self, population):
-        pass
-
-    def initialise_simulation(self, sim):
-        pass
 
 
 class Schisto(Module):
-    METADATA = {Metadata.DISEASE_MODULE}
     # Declare Causes of Death
     CAUSES_OF_DEATH = {
         'Schistosomiasis':
@@ -219,18 +177,8 @@ class Schisto(Module):
                   label='Schistosomiasis')
     }
 
-    def read_parameters(self, data_folder):
-        pass
-
-    def initialise_population(self, population):
-        pass
-
-    def initialise_simulation(self, sim):
-        pass
-
 
 class OtherInjuries(Module):
-    METADATA = {Metadata.DISEASE_MODULE}
     # Declare Causes of Death
     CAUSES_OF_DEATH = {
         'Other Injuries':
@@ -266,33 +214,14 @@ class OtherInjuries(Module):
                   label='Other Injuries')
     }
 
-    def read_parameters(self, data_folder):
-        pass
-
-    def initialise_population(self, population):
-        pass
-
-    def initialise_simulation(self, sim):
-        pass
-
 
 class Backpain(Module):
-    METADATA = {Metadata.DISEASE_MODULE}
     # Declare Causes of Disability
     CAUSES_OF_DISABILITY = {
         'chronic_lower_back_pain':
             Cause(gbd_causes={'Low back pain'},
                   label='Low back pain')
     }
-
-    def read_parameters(self, data_folder):
-        pass
-
-    def initialise_population(self, population):
-        pass
-
-    def initialise_simulation(self, sim):
-        pass
 
 
 dummies = [

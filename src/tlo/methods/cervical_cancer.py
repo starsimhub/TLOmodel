@@ -1,1768 +1,431 @@
 """
-Cervical Cancer Disease Module
+Cervical cancer (as TLO's `tlo.methods.cervical_cancer`): persistent HPV, CIN1-3, then stages 1-4, with screening
+(VIA, or Xpert from 2024), removal of CIN (cryotherapy, or thermoablation from 2024), vaginal bleeding leading to a
+biopsy, treatment that can cure, and palliative care in stage 4.
 
+HPV vaccination comes from EPI (`va_hpv`); HIV raises the risks and changes screening. HIV isn't ported yet, so
+without an `hiv` module everyone is taken to be HIV-negative (as TLO with `DummyHivModule(hiv_prev=0)`).
 """
-
-from __future__ import annotations
-
-from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional
-
 import numpy as np
-import pandas as pd
+import starsim as ss
+from tlo import DAYS_IN_YEAR, logging
 
-from tlo import DAYS_IN_YEAR, DateOffset, Module, Parameter, Property, Types, logging
-from tlo.analysis.utils import get_counts_by_sex_and_age_group
-from tlo.events import Event, IndividualScopeEventMixin, PopulationScopeEventMixin, RegularEvent
-from tlo.lm import LinearModel, LinearModelType, Predictor
-from tlo.methods import Metadata
-from tlo.methods.cancer_consumables import get_consumable_item_codes_cancers
-from tlo.methods.causes import Cause
+from tlo.methods.cancers import Cancer, CancerHSI, PalliativeCare
+from tlo.lm import props_of
+from tlo.core import Cause, resources
 from tlo.methods.dxmanager import DxTest
-from tlo.methods.healthsystem import HSI_Event
+from tlo.methods.epilepsy import tlo_rows
 from tlo.methods.symptommanager import Symptom
-from tlo.util import random_date, read_csv_files
 
-if TYPE_CHECKING:
-    from tlo.methods.hsi_generic_first_appts import HSIEventScheduler
-    from tlo.population import IndividualProperties
+__all__ = ['CervicalCancer']
 
-from tlo.methods.hsi_generic_first_appts import GenericFirstAppointmentsMixin
-
-logger = logging.getLogger(__name__)
+logger = logging.getLogger('tlo.methods.cervical_cancer')
 logger.setLevel(logging.INFO)
 
-class CervicalCancer(Module, GenericFirstAppointmentsMixin):
-    """Cervical Cancer Disease Module"""
+STAGES = ['none', 'hpv', 'cin1', 'cin2', 'cin3', 'stage1', 'stage2a', 'stage2b', 'stage3', 'stage4']
+HPV_CIN = [1, 2, 3, 4] # Codes of hpv, cin1-3 (TLO's hpv_cin_options)
+CANCER = [5, 6, 7, 8, 9] # Codes of stages 1-4 (TLO's hpv_stage_options)
+RATES = dict(cin2='r_cin2_cin1', cin3='r_cin3_cin2', stage1='r_stage1_cin3', stage2a='r_stage2a_stage1', stage2b='r_stage2b_stage2a',
+             stage3='r_stage3_stage2b', stage4='r_stage4_stage3')
+SPECULUM = 'Cusco’s/ bivalved Speculum (small, medium, large)'
 
-    INIT_DEPENDENCIES = {
-        'Demography', 'HealthSystem', 'Lifestyle', 'SymptomManager', 'Hiv',
-    }
 
+class CervicalCancer(Cancer):
+    """ HPV and cervical cancer in women, polled every month """
+    INIT_DEPENDENCIES = {'Demography', 'HealthSystem', 'Hiv', 'Lifestyle', 'SymptomManager'}
     OPTIONAL_INIT_DEPENDENCIES = {'HealthBurden', 'HealthSeekingBehaviour'}
+    CAUSES_OF_DEATH = {'CervicalCancer': Cause('Cancer (Cervix)', 'Cervical cancer')}
+    CAUSES_OF_DISABILITY = {'CervicalCancer': Cause('Cancer (Cervix)', 'Cervical cancer')}
+    PREFIX = 'ce'
+    STATUS = 'hpv_cc_status'
+    STAGES = STAGES
+    RESOURCE = 'ResourceFile_Cervical_Cancer'
+    HAS_DATE_DEATH = False
+    DALY_STAGES = ['stage1', 'stage2a', 'stage2b', 'stage3']
+    DALY_CODES = ('stage_1_3_daly_wt', 'stage_1_3_treated_daly_wt', 'stage4_daly_wt')
+    CAUSE = 'CervicalCancer'
+    LOGGER = logger
 
-    METADATA = {
-        Metadata.DISEASE_MODULE,
-        Metadata.USES_SYMPTOMMANAGER,
-        Metadata.USES_HEALTHSYSTEM,
-        Metadata.USES_HEALTHBURDEN,
-        Metadata.REPORTS_DISEASE_NUMBERS
-    }
-
-    # Declare Causes of Death
-    CAUSES_OF_DEATH = {
-        'CervicalCancer': Cause(gbd_causes='Cervical cancer', label='Cancer (Cervix)'),
-    }
-
-    # Declare Causes of Disability
-    CAUSES_OF_DISABILITY = {
-        'CervicalCancer': Cause(gbd_causes='Cervical cancer', label='Cancer (Cervix)'),
-    }
-
-    PARAMETERS = {
-        "init_prev_cin_hpv_cc_stage_hiv": Parameter(
-            Types.LIST,
-            "initial proportions in hpv cancer categories in women with hiv"
-        ),
-        "init_prev_cin_hpv_cc_stage_nhiv": Parameter(
-            Types.LIST,
-            "initial proportions in hpv cancer categories in women without hiv"
-        ),
-        "r_hpv": Parameter(
-            Types.REAL,
-            "probability per month of oncogenic hpv infection",
-        ),
-        "r_cin1_hpv": Parameter(
-            Types.REAL,
-            "probability per month of incident cin1 amongst people with hpv",
-        ),
-        "prob_revert_from_cin1": Parameter(
-            Types.REAL,
-            "probability of reverting from cin1 to none",
-        ),
-        "r_cin2_cin1": Parameter(
-            Types.REAL,
-            "probability per month of incident cin2 amongst people with cin1",
-        ),
-        "r_cin3_cin2": Parameter(
-            Types.REAL,
-            "probability per month of incident cin3 amongst people with cin2",
-        ),
-        "r_stage1_cin3": Parameter(
-            Types.REAL,
-            "probability per month of incident stage1 cervical cancer amongst people with cin3",
-        ),
-        "r_stage2a_stage1": Parameter(
-            Types.REAL,
-            "probability per month of incident stage2a cervical cancer amongst people with stage1",
-        ),
-        "r_stage2b_stage2a": Parameter(
-            Types.REAL,
-            "probability per month of incident stage2b cervical cancer amongst people with stage2a",
-        ),
-        "r_stage3_stage2b": Parameter(
-            Types.REAL,
-            "probability per month of incident stage3 cervical cancer amongst people with stage2b",
-        ),
-        "r_stage4_stage3": Parameter(
-            Types.REAL,
-            "probability per month of incident stage4 cervical cancer amongst people with stage3",
-        ),
-        "rr_progress_cc_hiv": Parameter(
-            Types.REAL, "risk ratio for progressing through cin and cervical cancer stages if have unsuppressed hiv"
-        ),
-        "rr_hpv_vaccinated": Parameter(
-            Types.REAL,
-            "risk ratio for hpv if vaccinated - this is combined effect of probability the hpv is "
-            "vaccine-preventable and vaccine efficacy against vaccine-preventable hpv ",
-        ),
-        "rr_hpv_age50plus": Parameter(
-            Types.REAL,
-            "risk ratio for hpv if age 50 plus"
-        ),
-        "prob_cure_stage1": Parameter(
-            Types.REAL,
-            "probability of cure if treated in stage 1 cervical cancer",
-        ),
-        "prob_cure_stage2a": Parameter(
-            Types.REAL,
-            "probability of cure if treated in stage 2a cervical cancer",
-        ),
-        "prob_cure_stage2b": Parameter(
-            Types.REAL,
-            "probability of cure if treated in stage 2b cervical cancer",
-        ),
-        "prob_cure_stage3": Parameter(
-            Types.REAL,
-            "probability of cure if treated in stage 3 cervical cancer",
-        ),
-        "r_death_cervical_cancer": Parameter(
-            Types.REAL,
-            "probability per month of death from cervical cancer amongst people with stage 4 cervical cancer",
-        ),
-        "p_vaginal_bleeding_if_no_cc": Parameter(
-            Types.REAL,
-            "Probability of vaginal bleeding onset if not in stage 1/2/3/4"
-        ),
-        "r_vaginal_bleeding_cc_stage1": Parameter(
-            Types.REAL, "probability of vaginal bleeding if have stage 1 cervical cancer"
-        ),
-        "rr_vaginal_bleeding_cc_stage2a": Parameter(
-            Types.REAL, "risk ratio for vaginal bleeding if have stage 2a cervical cancer"
-        ),
-        "rr_vaginal_bleeding_cc_stage2b": Parameter(
-            Types.REAL, "risk ratio for vaginal bleeding if have stage 2b cervical cancer"
-        ),
-        "rr_vaginal_bleeding_cc_stage3": Parameter(
-            Types.REAL, "risk ratio for vaginal bleeding if have stage 3 cervical cancer"
-        ),
-        "rr_vaginal_bleeding_cc_stage4": Parameter(
-            Types.REAL, "risk ratio for vaginal bleeding if have stage 4 cervical cancer"
-        ),
-        "prob_referral_biopsy_given_vaginal_bleeding": Parameter(
-            Types.REAL, "probability of being referred for a biopsy if presenting with vaginal bleeding"
-        ),
-        "sensitivity_of_biopsy_for_cervical_cancer": Parameter(
-            Types.REAL, "sensitivity of biopsy for diagnosis of cervical cancer"
-        ),
-        "sensitivity_of_xpert_for_hpv_cin_cc": Parameter(
-            Types.REAL, "sensitivity of xpert for presence of hpv, cin or cervical cancer"
-        ),
-        "sensitivity_of_via_for_cin_cc": Parameter(
-            Types.REAL, "sensitivity of via for cin and cervical cancer"
-        ),
-        "prob_xpert_screen": Parameter(
-            Types.REAL, "probability of xpert screening"
-        ),
-        "prob_via_screen": Parameter(
-            Types.REAL, "probability of via screening"
-        ),
-        "prob_thermoabl_successful": Parameter(
-            Types.REAL, "probability of thermoablation treatment successful in removing CIN (ce_hpv_cc_status set to "
-                        "none)"
-        ),
-        "prob_cryotherapy_successful": Parameter(
-            Types.REAL, "probability of cryotherapy treatment successful in removing CIN (ce_hpv_cc_status set to none)"
-        ),
-        "transition_screening_method_year": Parameter(
-            Types.REAL, "year screening method switches from VIA to Xpert"
-        ),
-        "transition_to_thermo_year": Parameter(
-            Types.REAL, "year CIN removal method switches from Cryo to Thermo"
-        ),
-        "screening_min_age_hv_neg": Parameter(
-            Types.REAL, "minimum age individual to be screened if HIV negative"
-        ),
-        "screening_max_age_hv_neg": Parameter(
-            Types.REAL, "maximum age individual to be screened if HIV negative"
-        ),
-        "screening_min_age_hv_pos": Parameter(
-            Types.REAL, "minimum age individual to be screened if HIV positive"
-        ),
-        "screening_max_age_hv_pos": Parameter(
-            Types.REAL, "maximum age individual to be screened if HIV positive"
-        ),
-        "yrs_between_screen_hv_pos": Parameter(
-            Types.REAL, "minimum years between screening if HIV positive"
-        ),
-        "yrs_between_screen_hv_neg": Parameter(
-            Types.REAL, "minimum years between screening if HIV negative"
-        ),
-        "palliative_care_bed_days": Parameter(
-            Types.REAL, "palliative_care_bed_days"
-        ),
-        "stage_1_3_daly_wt": Parameter(
-            Types.REAL, "GBD sequalae code corresponding to stage_1_3_daly_wt"
-        ),
-        "stage_1_3_treated_daly_wt": Parameter(
-            Types.REAL, "GBD sequalae code corresponding to stage_1_3_treated_daly_wt"
-        ),
-        "stage4_daly_wt": Parameter(
-            Types.REAL, "GBD sequalae code corresponding tostage4_daly_wt"
-        ),
-        "min_yrs_between_screening_if_cin_treated": Parameter(
-            Types.REAL, "minimum years between screening if individual has been treated for CIN previously"
-        ),
-        "death_timing_spread_days": Parameter(
-            Types.REAL, "Spread of death timing for stage 4 cancer"
-        ),
-        "initial_post_treatment_check_months": Parameter(
-            Types.REAL, "Months to first post-treatment check"
-        ),
-        "months_to_next_appt_treated_less_than_12_mo_ago": Parameter(
-            Types.REAL, "Follow-up interval for <12 months post-treatment"
-        ),
-        "months_to_next_appt_treated_12_to_36_mo_ago": Parameter(
-            Types.REAL, "Follow-up interval for 12-36 months post-treatment"
-        ),
-        "months_to_next_appt_treated_36_to_60_mo_ago": Parameter(
-            Types.REAL, "Follow-up interval for 36-60 months post-treatment"
-        ),
-        "palliative_care_interval_months": Parameter(
-            Types.REAL, "Interval between palliative care appointments"
-        ),
-        "main_polling_frequency_months": Parameter(
-            Types.REAL, "Main polling event frequency in months"
+    def __init__(self, name='cervicalcancer', path=resources, **kwargs):
+        super().__init__(name, path, **kwargs)
+        self.define_states(
+            ss.CatArr('ce_stage_at_diagnosis', ['none', 'stage1', 'stage2a', 'stage2b', 'stage3', 'stage4'], default='none'),
+            *[ss.FloatArr(f'ce_{x}') for x in ['date_cin_removal', 'cured_date_cc', 'date_last_screened', 'date_thermoabl', 'date_cryotherapy', 'date_via', 'date_xpert']],
+            *[ss.BoolArr(f'ce_{x}') for x in ['ever_screened', 'ever_treated', 'cc_ever', 'ever_diagnosed', 'xpert_hpv_ever_pos', 'via_cin_ever_detected',
+                                              'current_cc_diagnosed', 'biopsy']],
+            ss.FloatArr('ti_death', label='Day of a scheduled death in stage 4'),
         )
-    }
+        self.SYMPTOMS = [Symptom('vaginal_bleeding')]
+        self.rng_death_day = ss.randint(0, int(self.pars.death_timing_spread_days), name='cervical_death_day')
+        self.hsis = {cls.__name__: cls(self) for cls in [
+            HSI_CervicalCancer_Screening_VIA, HSI_CervicalCancer_Screening_Xpert, HSI_CervicalCancer_Presentation_WithVaginalBleeding,
+            HSI_CervicalCancer_CINRemoval_Cryotherapy, HSI_CervicalCancer_CINRemoval_Thermoablation, HSI_CervicalCancer_Biopsy,
+            HSI_CervicalCancer_Treatment_Start, HSI_CervicalCancer_Treatment_PostTreatmentCheck, HSI_CervicalCancer_PalliativeCare]}
+        self.palliative_care = self.hsis['HSI_CervicalCancer_PalliativeCare']
+        self.selected_for_screening_last_month = {}
+        return
 
-    PROPERTIES = {
-        "ce_hpv_cc_status": Property(
-            Types.CATEGORICAL,
-            "Current hpv / cervical cancer status - note that hpv means persistent hpv",
-            categories=["none", "hpv", "cin1", "cin2", "cin3", "stage1", "stage2a", "stage2b", "stage3", "stage4"],
-        ),
-        "ce_date_diagnosis": Property(
-            Types.DATE,
-            "the date of diagnosis of cervical cancer stage (pd.NaT if never diagnosed)"
-        ),
-        "ce_stage_at_diagnosis": Property(
-            Types.CATEGORICAL,
-            "the cancer stage at which cancer diagnosis was made",
-            categories=[ "none", "stage1", "stage2a", "stage2b", "stage3", "stage4"],
-        ),
-        "ce_date_cin_removal": Property(
-            Types.DATE,
-            "the date of last cin removal (pd.NaT if never had cin removal)"
-        ),
-        "ce_date_treatment": Property(
-            Types.DATE,
-            "date of first receiving attempted curative treatment (pd.NaT if never started treatment)"
-        ),
-        "ce_ever_screened": Property(
-            Types.BOOL,
-            "whether ever been screened"
-        ),
-        "ce_ever_treated": Property(
-            Types.BOOL,
-            "ever been treated for cc"
-        ),
-        "ce_cured_date_cc": Property(
-            Types.DATE,
-            "ever cured of cervical cancer date"
-        ),
-        "ce_cc_ever": Property(
-            Types.BOOL,
-            "ever had cc"
-        ),
-        "ce_stage_at_which_treatment_given": Property(
-            Types.CATEGORICAL,
-            "the cancer stage at which treatment was given (because the treatment only has an effect during the stage"
-            "at which it is given). (Note treatment only initiated in stage1/2a/2b/3",
-            categories=["none", "hpv", "cin1", "cin2", "cin3", "stage1", "stage2a", "stage2b", "stage3", "stage4"],
-        ),
-        "ce_date_palliative_care": Property(
-            Types.DATE,
-            "date of first receiving palliative care (pd.NaT is never had palliative care)"
-        ),
-        "ce_ever_diagnosed": Property(
-            Types.BOOL,
-            "ever diagnosed with cervical cancer (even if now cured)"
-        ),
-        "ce_xpert_hpv_ever_pos": Property(
-            Types.BOOL,
-            "hpv positive on xpert test ever"
-        ),
-        "ce_via_cin_ever_detected": Property(
-            Types.BOOL,
-        "cin ever_detected on via"
-        ),
-        "ce_date_last_screened": Property(
-          Types.DATE,
-          "date of last screening"
-        ),
-        "ce_date_thermoabl": Property(
-            Types.DATE,
-        "date of thermoablation for CIN"
-        ),
-        "ce_date_cryotherapy": Property(
-            Types.DATE,
-            "date of cryotherapy for CIN"
-        ),
-        "ce_date_via": Property(
-            Types.DATE,
-            "date of VIA screening"
-        ),
-        "ce_date_xpert": Property(
-            Types.DATE,
-            "date of XPERT screening"
-        ),
-        "ce_current_cc_diagnosed": Property(
-            Types.BOOL,
-            "currently has diagnosed cervical cancer (which until now has not been cured)"
-        ),
-        "ce_biopsy": Property(
-            Types.BOOL,
-            "ce biopsy done ever"
-        )
-    }
+    def hiv(self, prop, uids):
+        """ An HIV property (False for everyone without the HIV module) """
+        arr = props_of(self.sim).get(prop) # From Hiv, or its dummy
+        return arr[uids] if arr is not None else np.zeros(len(uids), dtype=bool)
 
-    def __init__(self, name=None, resourcefilepath=None):
-        super().__init__(name)
-        self.resourcefilepath = resourcefilepath
+    def hiv_unsuppressed(self, uids):
+        """ HIV that isn't virally suppressed (TLO: hv_art 'not', or 'on_not_vl_suppressed') """
+        props = props_of(self.sim)
+        if 'hv_art' not in props:
+            return np.zeros(len(uids), dtype=bool)
+        art = props['hv_art']
+        # TLO bug (kept to match TLO): HIV's category is 'on_not_VL_suppressed', so 'on_not_vl_suppressed' matches nobody; fix: that spelling
+        return props['hv_inf'][uids] & (art[uids] == art.code('not'))
 
-        self.polling_event = None  # Will store the regular polling event
+    def va_hpv(self, uids):
+        epi = self.sim.custom.get('epi')
+        return epi.va_hpv[uids] if epi is not None else np.zeros(len(uids), dtype=int)
 
-        self.hpv_cin_options = ["hpv", "cin1", "cin2", "cin3"]
-        self.hpv_stage_options = ["stage1", "stage2a", "stage2b", "stage3", "stage4"]
+    def register_dx_tests(self, dx):
+        p = self.pars
+        dx.register_dx_test(
+            biopsy_for_cervical_cancer=DxTest(property='ce_hpv_cc_status', sensitivity=p.sensitivity_of_biopsy_for_cervical_cancer, target_categories=STAGES[5:]),
+            screening_with_xpert_for_cin_and_cervical_cancer=DxTest(property='ce_hpv_cc_status', sensitivity=p.sensitivity_of_xpert_for_hpv_cin_cc, target_categories=STAGES[1:]),
+            screening_with_via_for_cin_and_cervical_cancer=DxTest(property='ce_hpv_cc_status', sensitivity=p.sensitivity_of_via_for_cin_cc, target_categories=STAGES[2:]))
 
-        self.linear_models_for_progression_of_hpv_cc_status = dict()
-        self.lm_onset_vaginal_bleeding = None
-        self.daly_wts = dict()
-        self.item_codes_cervical_can = dict()
+    def init_population(self):
+        """ Women over 15 start in a stage drawn by HIV status; no one starts with symptoms, diagnosed or treated """
+        p = self.pars
+        alive = self.sim.people.alive.uids
+        age, female, hiv = self.sim.demography.age_years[alive], self.is_female(alive), self.hiv('hv_inf', alive)
+        for women, probs in [(alive[(age > 15) & female & ~hiv], p.init_prev_cin_hpv_cc_stage_nhiv), (alive[(age >= 15) & female & hiv], p.init_prev_cin_hpv_cc_stage_hiv)]:
+            self.status[women] = self.choose(women, probs)
+        return
 
+    def register_events(self):
+        """ TLO's main polling event, then its logging event """
+        self.regular(self.poll, months=int(self.pars.main_polling_frequency_months))
+        self.regular(self.log_summary, months=1)
 
-    def read_parameters(self, resourcefilepath: Optional[Path] = None):
-        """Setup parameters used by the module, now including disability weights"""
+    def step(self):
+        """ The deaths due today """
+        dying = (self.ti_death == self.day).uids
+        if len(dying):
+            self.ti_death[dying] = np.nan
+            self.sim.demography.do_death(dying[self.status[dying] == self.last_stage], 'CervicalCancer') # Only if still in stage 4 (and alive)
+        return
 
-        # Update parameters from the resourcefile
-        self.load_parameters_from_dataframe(
-            read_csv_files(Path(resourcefilepath) / "ResourceFile_Cervical_Cancer",
-                           files="parameter_values")
-        )
+    def poll(self):
+        """ TLO's `CervicalCancerMainPollingEvent`: progression, reversion from CIN1, screening, vaginal bleeding, and deaths """
+        p = self.pars
+        alive = self.sim.people.alive.uids
+        st = self.status
+        female = self.is_female(alive)
+        hiv_rr = np.where(self.hiv_unsuppressed(alive), p.rr_progress_cc_hiv, 1.0)
+        age = self.sim.demography.age_years[alive]
+        for i in reversed(range(1, len(STAGES))): # In reverse, so no one moves on more than one stage a poll
+            stage = STAGES[i]
+            prior = st[alive] == i - 1
+            if stage == 'hpv':
+                prob = (p.r_hpv * np.where(np.isin(self.va_hpv(alive), [1, 2]), p.rr_hpv_vaccinated, 1.0) * female
+                        * np.where(age <= 15, 0.0, np.where(age > 50, p.rr_hpv_age50plus, 1.0)))
+            elif stage == 'cin1':
+                prob = p.r_cin1_hpv * ~self.ce_ever_treated[alive] # No progression for anyone ever treated
+            else:
+                prob = p[RATES[stage]]
+            st[alive[self.rng.rvs(alive) < prob * prior * hiv_rr]] = i
 
-        # Declare symptom (with typical healthcare seeking)
-        self.sim.modules['SymptomManager'].register_symptom(Symptom(name='vaginal_bleeding'))
+        cin1 = alive[female & (st[alive] == 2)]
+        st[cin1[self.rng.rvs(cin1) < p.prob_revert_from_cin1]] = 'none'
+        never = alive[~self.ce_cc_ever[alive]]
+        self.ce_cc_ever[never] = np.isin(st[never], CANCER) | self.ce_ever_treated[never]
 
-    def initialise_population(self, population):
-        """Set property values for the initial population."""
-        df = population.props
-        rng = self.rng
-        p = self.parameters
+        self.screen(alive[female])
 
-        # defaults
-        df.loc[df.is_alive, "ce_hpv_cc_status"] = "none"
-        df.loc[df.is_alive, "ce_date_diagnosis"] = pd.NaT
-        df.loc[df.is_alive, "ce_date_treatment"] = pd.NaT
-        df.loc[df.is_alive, "ce_stage_at_which_treatment_given"] = "none"
-        df.loc[df.is_alive, "ce_date_palliative_care"] = pd.NaT
-        df.loc[df.is_alive, "ce_date_cin_removal"] = pd.NaT
-        df.loc[df.is_alive, "ce_stage_at_diagnosis"] = "none"
-        df.loc[df.is_alive, "ce_ever_treated"] = False
-        df.loc[df.is_alive, "ce_cc_ever"] = False
-        df.loc[df.is_alive, "ce_xpert_hpv_ever_pos"] = False
-        df.loc[df.is_alive, "ce_via_cin_ever_detected"] = False
-        df.loc[df.is_alive, "ce_date_thermoabl"] = pd.NaT
-        df.loc[df.is_alive, "ce_date_cryotherapy"] = pd.NaT
-        df.loc[df.is_alive, "ce_date_via"] = pd.NaT
-        df.loc[df.is_alive, "ce_date_xpert"] = pd.NaT
-        df.loc[df.is_alive, 'ce_current_cc_diagnosed'] = False
-        df.loc[df.is_alive, "ce_biopsy"] = False
-        df.loc[df.is_alive, "ce_ever_screened"] = False
-        df.loc[df.is_alive, "ce_ever_diagnosed"] = False
-        df.loc[df.is_alive, "ce_cured_date_cc"] = pd.NaT
-        df.loc[df.is_alive, "ce_date_last_screened"] = pd.NaT
+        sm = self.sim.symptommanager
+        without = alive[~sm.has(alive, 'vaginal_bleeding')]
+        r, v = p.r_vaginal_bleeding_cc_stage1, p.p_vaginal_bleeding_if_no_cc
+        # TLO bug (kept to match TLO, probably): 'hpv' isn't among the exhaustive conditions, so women with HPV alone never bleed; fix: v for 'hpv'
+        prob = self.is_female(without) * self.by_stage(without, [v, 0.0, v, v, v, r, p.rr_vaginal_bleeding_cc_stage2a * r, p.rr_vaginal_bleeding_cc_stage2b * r,
+                                                                  p.rr_vaginal_bleeding_cc_stage3 * r, p.rr_vaginal_bleeding_cc_stage4 * r])
+        sm.change_symptom(without[self.rng.rvs(without) < prob], 'vaginal_bleeding', '+', self)
 
-        # ------------------- SET INITIAL CE_HPV_CC_STATUS -------------------------------------------------------------
-        women_over_15_nhiv_idx = df.index[(df["age_years"] > 15) & (df["sex"] == 'F') & ~df["hv_inf"]]
+        last = alive[st[alive] == self.last_stage]
+        dies = last[self.rng.rvs(last) < p.r_death_cervical_cancer]
+        self.ti_death[dies] = np.fmin(self.ti_death[dies], self.day + self.rng_death_day.rvs(dies)) # TLO schedules each; the first to come counts
+        return
 
-        df.loc[women_over_15_nhiv_idx, 'ce_hpv_cc_status'] = rng.choice(
-            ['none', 'hpv', 'cin1', 'cin2', 'cin3', 'stage1', 'stage2a', 'stage2b', 'stage3', 'stage4'],
-            size=len(women_over_15_nhiv_idx), p=p['init_prev_cin_hpv_cc_stage_nhiv']
-        )
+    def screen(self, women):
+        """ Women of screening age, due a screen, chosen at random, by VIA (or Xpert from the transition year) """
+        p = self.pars
+        diag = self.hiv('hv_diagnosed', women)
+        age = self.sim.demography.age_years[women]
+        lo = np.where(diag, p.screening_min_age_hv_pos, p.screening_min_age_hv_neg)
+        hi = np.where(diag, p.screening_max_age_hv_pos, p.screening_max_age_hv_neg)
+        interval = (np.where(diag, p.yrs_between_screen_hv_pos, p.yrs_between_screen_hv_neg) * DAYS_IN_YEAR).astype(int)
+        last = self.ce_date_last_screened[women]
+        since = self.day - last
+        cin_treated = ~np.isnan(self.ce_date_cryotherapy[women]) | ~np.isnan(self.ce_date_thermoabl[women])
+        due = np.isnan(last) | (since > interval) | (cin_treated & (since > p.min_yrs_between_screening_if_cin_treated * DAYS_IN_YEAR))
+        eligible = women[~self.ce_current_cc_diagnosed[women] & (age >= lo) & (age < hi) & due]
+        method = 'VIA' if self.date.year < p.transition_screening_method_year else 'Xpert'
+        chosen = eligible[self.rng.rvs(eligible) < p[f'prob_{method.lower()}_screen']]
+        self.sim.healthsystem.schedule(self.hsis[f'HSI_CervicalCancer_Screening_{method}'], chosen, topen=self.day)
+        self.selected_for_screening_last_month = {method: len(chosen)}
+        return
 
-        women_15plus_hiv_idx = df.index[(df["age_years"] >= 15) & (df["sex"] == 'F') & df["hv_inf"]]
+    def choose_cin_procedure_and_schedule_it(self, uids):
+        """ Thermoablation from the transition year, else cryotherapy """
+        method = 'Thermoablation' if self.date.year >= self.pars.transition_to_thermo_year else 'Cryotherapy'
+        self.sim.healthsystem.schedule(self.hsis[f'HSI_CervicalCancer_CINRemoval_{method}'], uids, topen=self.day)
 
-        df.loc[women_15plus_hiv_idx, 'ce_hpv_cc_status'] = rng.choice(
-            ['none', 'hpv', 'cin1', 'cin2', 'cin3', 'stage1', 'stage2a', 'stage2b', 'stage3', 'stage4'],
-            size=len(women_15plus_hiv_idx), p=p['init_prev_cin_hpv_cc_stage_hiv']
-        )
+    def schedule(self, name, uids, **kwargs):
+        self.sim.healthsystem.schedule(self.hsis[name], uids, topen=kwargs.pop('topen', self.day), **kwargs)
 
-        # -------------------- symptoms, diagnosis, treatment  -----------
-        # For simplicity we assume all these are null at baseline - we don't think this will influence population
-        # status in the present to any significant degree
+    def do_at_generic_first_appt(self, uids, hsi):
+        self.schedule('HSI_CervicalCancer_Presentation_WithVaginalBleeding', uids[self.sim.symptommanager.has(uids, 'vaginal_bleeding')])
 
-    def initialise_simulation(self, sim):
-        """
-        * Schedule the main polling event
-        * Schedule the main logging event
-        * Define the LinearModels
-        * Define the Diagnostic used
-        * Define the Disability-weights
-        * Schedule the palliative care appointments for those that are on palliative care at initiation
-        """
+    def log_summary(self):
+        """ TLO's `CervicalCancerLoggingEvent`: the 'deaths' and 'all' logs """
+        p = self.pars
+        ppl = self.sim.people
+        d = self.sim.demography
+        n = ppl.uid.len_used
+        everyone = ss.uids(np.arange(n))
+        alive = ppl.alive.raw[:n]
+        female = d.sex.raw[:n] == d.sex.code('F')
+        age = d.age_years.raw[:n]
+        hiv = self.hiv('hv_inf', everyone)
+        hiv_diag = self.hiv('hv_diagnosed', everyone)
+        st = self.everyone('ce_hpv_cc_status')
+        between = lambda name, since, until=None: (lambda x: (x >= since) & (x <= (self.day if until is None else until)))(self.everyone(name))
+        year_ago = self.days_ago(years=1)
 
-        p = self.parameters
-        sim = self.sim
-
-        # ----- SCHEDULE MAIN POLLING EVENTS -----
-        # Schedule main polling event to happen immediately
-        self.polling_event = CervicalCancerMainPollingEvent(self)
-        sim.schedule_event(self.polling_event, sim.date)
-
-        # ----- SCHEDULE LOGGING EVENTS -----
-        # Schedule logging event to happen immediately
-        sim.schedule_event(CervicalCancerLoggingEvent(self), sim.date)
-
-        # Look-up consumable item codes
-        self.item_codes_cervical_can = get_consumable_item_codes_cancers(self)
-
-        # Build linear models
-        self.build_linear_models()
-
-        # ----- DX TESTS -----
-        # Create the diagnostic test representing screening and the use of a biopsy
-        # in future could add different sensitivity according to target category
-
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            biopsy_for_cervical_cancer=DxTest(
-                property='ce_hpv_cc_status',
-                sensitivity=self.parameters['sensitivity_of_biopsy_for_cervical_cancer'],
-                target_categories=["stage1", "stage2a", "stage2b", "stage3", "stage4"]
-            )
-        )
-
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            screening_with_xpert_for_cin_and_cervical_cancer =DxTest(
-                property='ce_hpv_cc_status',
-                sensitivity=self.parameters['sensitivity_of_xpert_for_hpv_cin_cc'],
-                target_categories=["hpv", "cin1", "cin2", "cin3", "stage1", "stage2a", "stage2b", "stage3", "stage4"]
-            )
-        )
-
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            screening_with_via_for_cin_and_cervical_cancer=DxTest(
-                property='ce_hpv_cc_status',
-                sensitivity=self.parameters['sensitivity_of_via_for_cin_cc'],
-                target_categories=["cin1", "cin2", "cin3", "stage1", "stage2a", "stage2b", "stage3", "stage4"]
-            )
-        )
-
-        # ----- DISABILITY-WEIGHT -----
-        if "HealthBurden" in self.sim.modules:
-            # For those with cancer (any stage prior to stage 4) and never treated
-            self.daly_wts["stage_1_3"] = self.sim.modules["HealthBurden"].get_daly_weight(
-                sequlae_code=p['stage_1_3_daly_wt']
-                # "Diagnosis and primary therapy phase of cervical cancer":
-                #  "Cancer, diagnosis and primary therapy ","has pain, nausea, fatigue, weight loss and high anxiety."
-            )
-
-            # For those with cancer (any stage prior to stage 4) and has been treated
-            self.daly_wts["stage_1_3_treated"] = self.sim.modules["HealthBurden"].get_daly_weight(
-                sequlae_code=p['stage_1_3_treated_daly_wt']
-                # "Controlled phase of cervical cancer,Generic uncomplicated disease":
-                # "worry and daily medication,has a chronic disease that requires medication every day and causes some
-                #   worry but minimal interference with daily activities".
-            )
-
-            # For those in stage 4: no palliative care
-            self.daly_wts["stage4"] = self.sim.modules["HealthBurden"].get_daly_weight(
-                sequlae_code = p['stage4_daly_wt']
-                # "Metastatic phase of cervical cancer:
-                # "Cancer, metastatic","has severe pain, extreme fatigue, weight loss and high anxiety."
-            )
-
-            # For those in stage 4: with palliative care
-            self.daly_wts["stage4_palliative_care"] = self.daly_wts["stage_1_3"]
-            # By assumption, we say that the weight for those in stage 4 with palliative care is the same as
-            # that for those with stage 1-3 cancers.
-
-
-    def build_linear_models(self) -> None:
-        """Build linear models"""
-        # ----- LINEAR MODELS -----
-        # Define LinearModels for the progression of cancer, in each 1 month period
-        # NB. The effect being produced is that treatment only has the effect in the stage at which the
-        # treatment was received.
-
-        df = self.sim.population.props
-        p = self.parameters
-        lm = self.linear_models_for_progression_of_hpv_cc_status
-
-        lm['hpv'] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_hpv'],
-            Predictor('va_hpv')
-            .when(1, p['rr_hpv_vaccinated'])
-            .when(2, p['rr_hpv_vaccinated']),
-            Predictor('age_years', conditions_are_mutually_exclusive=True)
-            .when('.between(0,15)', 0.0)
-            .when('>50', p['rr_hpv_age50plus']),
-            Predictor('sex').when('M', 0.0),
-            Predictor('ce_hpv_cc_status').when('none', 1.0).otherwise(0.0),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "on_not_vl_suppressed")',
-                (p['rr_progress_cc_hiv'])),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "not")',
-                (p['rr_progress_cc_hiv'])),
-        )
-
-        lm['cin1'] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_cin1_hpv'],
-            Predictor('ce_hpv_cc_status').when('hpv', 1.0).otherwise(0.0),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "on_not_vl_suppressed")',
-                (p['rr_progress_cc_hiv'])),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "not")',
-                (p['rr_progress_cc_hiv'])),
-            # Assume no progression if ever has had treatment
-            Predictor('ce_ever_treated', conditions_are_exhaustive=True, conditions_are_mutually_exclusive=True).when(
-                True, 0.0).when(False, 1.0),
-
-        )
-
-        lm['cin2'] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_cin2_cin1'],
-            Predictor('ce_hpv_cc_status').when('cin1', 1.0).otherwise(0.0),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "on_not_vl_suppressed")',
-                (p['rr_progress_cc_hiv'])),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "not")',
-                (p['rr_progress_cc_hiv'])),
-        )
-
-        lm['cin3'] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_cin3_cin2'],
-            Predictor('ce_hpv_cc_status').when('cin2', 1.0).otherwise(0.0),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "on_not_vl_suppressed")',
-                (p['rr_progress_cc_hiv'])),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "not")',
-                (p['rr_progress_cc_hiv'])),
-        )
-
-        lm['stage1'] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_stage1_cin3'],
-            Predictor('ce_hpv_cc_status').when('cin3', 1.0).otherwise(0.0),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "on_not_vl_suppressed")',
-                (p['rr_progress_cc_hiv'])),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "not")',
-                (p['rr_progress_cc_hiv'])),
-        )
-
-        lm['stage2a'] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_stage2a_stage1'],
-            Predictor('ce_hpv_cc_status').when('stage1', 1.0).otherwise(0.0),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "on_not_vl_suppressed")',
-                (p['rr_progress_cc_hiv'])),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "not")',
-                (p['rr_progress_cc_hiv'])),
-        )
-
-        lm['stage2b'] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_stage2b_stage2a'],
-            Predictor('ce_hpv_cc_status').when('stage2a', 1.0).otherwise(0.0),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "on_not_vl_suppressed")',
-                (p['rr_progress_cc_hiv'])),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "not")',
-                (p['rr_progress_cc_hiv'])),
-        )
-
-        lm['stage3'] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_stage3_stage2b'],
-            Predictor('ce_hpv_cc_status').when('stage2b', 1.0).otherwise(0.0),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "on_not_vl_suppressed")',
-                (p['rr_progress_cc_hiv'])),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "not")',
-                (p['rr_progress_cc_hiv'])),
-        )
-
-        lm['stage4'] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p['r_stage4_stage3'],
-            Predictor('ce_hpv_cc_status').when('stage3', 1.0).otherwise(0.0),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "on_not_vl_suppressed")',
-                (p['rr_progress_cc_hiv'])),
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "not")',
-                (p['rr_progress_cc_hiv'])),
-        )
-
-        # Check that the dict labels are correct as these are used to set the value of ce_hpv_cc_status
-        if not set(lm).union({'none'}) == set(df.ce_hpv_cc_status.cat.categories):
-            logger.warning(key="warning", data="Label dict are not correct.")
-
-        # Linear Model for the onset of vaginal bleeding, in each 1 month period
-        # Create variables for used to predict the onset of vaginal bleeding at
-        # various stages of the disease
-
-
-        # Build linear model of vaginal bleeding
-        p_vaginal_bleeding_if_no_cc = p['p_vaginal_bleeding_if_no_cc']
-        stage1 = p['r_vaginal_bleeding_cc_stage1']
-        stage2a = p['rr_vaginal_bleeding_cc_stage2a'] * p['r_vaginal_bleeding_cc_stage1']
-        stage2b = p['rr_vaginal_bleeding_cc_stage2b'] * p['r_vaginal_bleeding_cc_stage1']
-        stage3 = p['rr_vaginal_bleeding_cc_stage3'] * p['r_vaginal_bleeding_cc_stage1']
-        stage4 = p['rr_vaginal_bleeding_cc_stage4'] * p['r_vaginal_bleeding_cc_stage1']
-
-        self.lm_onset_vaginal_bleeding = LinearModel.multiplicative(
-            Predictor('sex', conditions_are_mutually_exclusive=True, conditions_are_exhaustive=True).when('M', 0.0)
-                                                                                                    .when('F', 1.0),
-            Predictor(
-                'ce_hpv_cc_status',
-                conditions_are_mutually_exclusive=True,
-                conditions_are_exhaustive=True,
-            ).when('none', p_vaginal_bleeding_if_no_cc)
-             .when('cin1', p_vaginal_bleeding_if_no_cc)
-             .when('cin2', p_vaginal_bleeding_if_no_cc)
-             .when('cin3', p_vaginal_bleeding_if_no_cc)
-             .when('stage1', stage1)
-             .when('stage2a', stage2a)
-             .when('stage2b', stage2b)
-             .when('stage3', stage3)
-             .when('stage4', stage4)
-        )
-
-    def on_birth(self, mother_id, child_id):
-        """Initialise properties for a newborn individual.
-        :param mother_id: the mother for this child
-        :param child_id: the new child
-        """
-        df = self.sim.population.props
-        df.at[child_id, "ce_hpv_cc_status"] = "none"
-        df.at[child_id, "ce_date_treatment"] = pd.NaT
-        df.at[child_id, "ce_stage_at_which_treatment_given"] = "none"
-        df.at[child_id, "ce_date_diagnosis"] = pd.NaT
-        df.at[child_id, "ce_date_palliative_care"] = pd.NaT
-        df.at[child_id, "ce_date_cin_removal"] = pd.NaT
-        df.at[child_id, "ce_stage_at_diagnosis"] = 'none'
-        df.at[child_id, "ce_ever_treated"] = False
-        df.at[child_id, "ce_cc_ever"] = False
-        df.at[child_id, "ce_xpert_hpv_ever_pos"] = False
-        df.at[child_id, "ce_via_cin_ever_detected"] = False
-        df.at[child_id, "ce_date_thermoabl"] = pd.NaT
-        df.loc[child_id, "ce_date_cryotherapy"] = pd.NaT
-        df.loc[child_id, "ce_date_via"] = pd.NaT
-        df.loc[child_id, "ce_date_xpert"] = pd.NaT
-        df.at[child_id, "ce_current_cc_diagnosed"] = False
-        df.at[child_id, "ce_biopsy"] = False
-        df.at[child_id, "ce_ever_screened"] = False
-        df.at[child_id, "ce_ever_diagnosed"] = False
-        df.at[child_id, "ce_cured_date_cc"] = pd.NaT
-        df.at[child_id, "ce_date_last_screened"] = pd.NaT
-
-    def report_daly_values(self):
-
-        # This must send back a dataframe that reports on the HealthStates for all individuals over the past month
-
-        df = self.sim.population.props  # shortcut to population properties dataframe for alive persons
-
-        disability_series_for_alive_persons = pd.Series(index=df.index[df.is_alive], data=0.0)
-
-        # Assign daly_wt to those with cancer stages before stage4 and have either never been treated or are no longer
-        # in the stage in which they were treated
-        disability_series_for_alive_persons.loc[
-            df.ce_hpv_cc_status.isin(['stage1', 'stage2a', 'stage2b', 'stage3'])
-        ] = self.daly_wts['stage_1_3']
-
-        # Assign daly_wt to those with cancer stages before stage4 and who have been treated and who are still in the
-        # stage in which they were treated.
-        disability_series_for_alive_persons.loc[
-            (
-                pd.notnull(df.ce_date_treatment)
-                & df.ce_hpv_cc_status.isin(['stage1', 'stage2a', 'stage2b', 'stage3'])
-                & (df.ce_hpv_cc_status == df.ce_stage_at_which_treatment_given)
-            )
-        ] = self.daly_wts['stage_1_3_treated']
-
-        # Assign daly_wt to those in stage4 cancer (who have not had palliative care)
-        disability_series_for_alive_persons.loc[
-            (df.ce_hpv_cc_status == "stage4") &
-            (pd.isnull(df.ce_date_palliative_care))
-            ] = self.daly_wts['stage4']
-
-        # Assign daly_wt to those in stage4 cancer, who have had palliative care
-        disability_series_for_alive_persons.loc[
-            (df.ce_hpv_cc_status == "stage4") &
-            (~pd.isnull(df.ce_date_palliative_care))
-            ] = self.daly_wts['stage4_palliative_care']
-
-        return disability_series_for_alive_persons
+        out = {}
+        women = alive & female & (age > 15)
+        for prefix, mask in [('total', women), ('total_hivneg', women & ~hiv), ('total_hivpos', women & hiv)]:
+            counts = np.bincount(st[mask], minlength=len(STAGES))
+            out.update({f'{prefix}_{s}': int(counts[i]) for i, s in enumerate(STAGES)})
+        rows = tlo_rows(self.sim)
+        out.update(total_males=int((alive & ~female).sum()), total_dead=rows - int(alive.sum()), total_overall=rows)
+        today = self.date.to_pandas()
+        died = (d.date_of_death.raw[:n] >= year_ago) & (d.date_of_death.raw[:n] <= self.day) & (d.cause_of_death.raw[:n] == 'CervicalCancer')
+        cc = int((alive & np.isin(st, CANCER)).sum())
+        cc_hiv = int((alive & hiv & np.isin(st, CANCER)).sum())
+        diagnosed = between('ce_date_diagnosis', year_ago)
+        at_diag = self.everyone('ce_stage_at_diagnosis')
+        n_women = int((alive & female).sum())
+        ever_diag = ~np.isnan(self.everyone('ce_date_diagnosis'))
+        bleeding = alive & (self.sim.symptommanager.state('vaginal_bleeding').raw[:n] == 2) # As TLO: caused by the module with the second bit only
+        diag_1y = between('ce_date_diagnosis', self.days_ago(days=456), self.days_ago(days=274))
+        screened = self.selected_for_screening_last_month
+        out.update({
+            'rounded_decimal_year': round(today.year + (today.day_of_year - 1) / 365.25, 2),
+            'n_deaths_past_year': int(died.sum()), 'n_deaths_cc_hivneg_past_year': int((died & ~hiv).sum()),
+            'n_deaths_cc_hivpos_past_year': int((died & hiv).sum()),
+            'n_treated_past_year': int(between('ce_date_treatment', year_ago).sum()), 'n_cured_past_year': int(between('ce_cured_date_cc', year_ago).sum()),
+            'prop_cc_hiv': cc_hiv / cc if cc > 0 else np.nan,
+            **{f'n_diagnosed_past_year_{s}': int((diagnosed & (at_diag == i)).sum()) for i, s in enumerate(['stage1', 'stage2a', 'stage2b', 'stage3', 'stage4'], 1)},
+            'n_ever_diagnosed': int((alive & self.everyone('ce_ever_diagnosed')).sum()),
+            'n_screened_xpert_this_month': screened.get('Xpert', 0), 'n_screened_via_this_month': screened.get('VIA', 0),
+            'n_women_alive': n_women, 'n_women_alive_1549': int((alive & female & (age >= 15) & (age < 50)).sum()),
+            # TLO bug (kept to match TLO): the second age group is also for those without diagnosed HIV; fix: & hiv_diag
+            'n_ever_screened': int((alive & self.everyone('ce_ever_screened') & (((age > p.screening_min_age_hv_neg) & (age < p.screening_max_age_hv_neg) & ~hiv_diag)
+                                                                                | ((age > p.screening_min_age_hv_pos) & (age < p.screening_max_age_hv_pos) & ~hiv_diag))).sum()),
+            # TLO bug (kept to match TLO): `& df['va_hpv']` is a bitwise and with the number of doses, so only odd numbers count; fix: & (va_hpv > 0)
+            'n_women_vaccinated': int((alive & female & (age >= 15) & ((self.va_hpv(everyone) & 1) != 0)).sum()),
+            **{f'n_vaginal_bleeding_{s}': int((bleeding & (st == STAGES.index(s))).sum()) for s in ['stage1', 'stage2a', 'stage2b', 'stage3', 'stage4']},
+            'n_diagnosed_past_year': int(diagnosed.sum()),
+            'rate_diagnosed_cc': int(diagnosed.sum()) / n_women,
+            'cc': cc,
+            # TLO bug (kept to match TLO): 'living with' counts the dead too; fix: & alive
+            'n_women_living_with_diagnosed_cc': int(ever_diag.sum()), 'n_women_living_with_diagnosed_cc_age_lt_30': int((ever_diag & (age < 30)).sum()),
+            'n_women_living_with_diagnosed_cc_age_3050': int((ever_diag & (age > 29) & (age < 50)).sum()),
+            'n_women_living_with_diagnosed_cc_age_gt_50': int((ever_diag & (age > 49)).sum()),
+            'n_diagnosed_1_year_ago': int(diag_1y.sum()), 'n_diagnosed_1_year_ago_died': int((diag_1y & ~alive).sum()),
+            'n_women_hiv_unsuppressed': int((alive & female & (age >= 15) & self.hiv_unsuppressed(everyone)).sum()),
+            'n_women_hivneg': int((women & ~hiv).sum()), 'n_women_hivpos': int((women & hiv).sum()),
+            'n_thermoabl_past_year': int(between('ce_date_thermoabl', year_ago).sum()), 'n_cryotherapy_past_year': int(between('ce_date_cryotherapy', year_ago).sum()),
+            'n_via_past_year': int(between('ce_date_via', year_ago).sum()), 'n_xpert_past_year': int(between('ce_date_xpert', year_ago).sum()),
+            'n_via_cin_ever_detected': int((alive & self.everyone('ce_via_cin_ever_detected')).sum()),
+        })
+        logger.info(key='deaths', data={'population': rows, 'n_deaths_past_year': out['n_deaths_past_year'], 'n_women_alive': n_women,
+                                        'n_women_living_with_diagnosed_cc': out['n_women_living_with_diagnosed_cc']}, description='summary of deaths')
+        logger.info(key='all', data=out, description='all_data')
+        return
 
     def report_summary_stats(self):
-        df = self.sim.population.props
-        number_by_age_group_sex = (
-            get_counts_by_sex_and_age_group(df,
-                                            'ce_hpv_cc_status',
-                                            ("cin1", "cin2", "cin3",
-                                             "stage1","stage2a", "stage2b", "stage3", "stage4")
-                                            )
-        )
-        return {'number_at_any_stage': number_by_age_group_sex}
+        alive = self.sim.people.alive.uids
+        return {'number_at_any_stage': self.count_by_sex_and_age(np.isin(self.ce_hpv_cc_status[alive], self.ce_hpv_cc_status.code(['cin1', 'cin2', 'cin3', 'stage1', 'stage2a', 'stage2b', 'stage3', 'stage4'])))}
 
-    def do_at_generic_first_appt(
-        self,
-        person_id: int,
-        individual_properties: IndividualProperties,
-        symptoms: List[str],
-        schedule_hsi_event: HSIEventScheduler,
-        **kwargs,
-    ) -> None:
-        if 'vaginal_bleeding' in symptoms:
-            schedule_hsi_event(
-                HSI_CervicalCancer_Presentation_WithVaginalBleeding(
-                    person_id=person_id,
-                    module=self
-                ),
-                priority=0,
-                topen=self.sim.date,
-                tclose=None)
 
-    def choose_cin_procedure_and_schedule_it(self, person_id):
-        """Function to decide treatment for individuals with CIN based on year and to schedule the relevant HSI.
-        If year is >= transition-year then Thermoablation, else  Cryotherapy
-        :param hsi_event: HSI Event (required to pass in order to register equipment)
-        :param person_id: person of interest
-        """
-        year = self.sim.date.year
-        p = self.parameters
-        hs = self.sim.modules["HealthSystem"]
-        treatment_methods = {
-            'Thermoablation': HSI_CervicalCancer_CINRemoval_Thermoablation,
-            'Cryotherapy': HSI_CervicalCancer_CINRemoval_Cryotherapy,
-        }
+class HSI_CervicalCancer_Screening_VIA(CancerHSI):
+    """ VIA screening: CIN2-3 seen is removed; a cancer seen gets a biopsy """
+    TREATMENT_ID = 'CervicalCancer_Screening_VIA'
+    FACILITY_LEVEL = '1a'
+    FOOTPRINTS = [{'Over5OPD': 1}]
+    EQUIPMENT = {SPECULUM}
+    METHOD = 'via'
 
-        selected_method = 'Thermoablation' if year >= p['transition_to_thermo_year'] else 'Cryotherapy'
-
-        # Schedule HSI event
-        hs.schedule_hsi_event(
-            hsi_event=treatment_methods[selected_method](module=self, person_id=person_id),
-            priority=0,
-            topen=self.sim.date,
-            tclose=None
-        )
-
-# ---------------------------------------------------------------------------------------------------------
-#   DISEASE MODULE EVENTS
-# ---------------------------------------------------------------------------------------------------------
-
-class CervicalCancerMainPollingEvent(RegularEvent, PopulationScopeEventMixin):
-    """
-    Regular event that updates all cervical cancer properties for population:
-    * Acquisition and progression of hpv, cin, cervical cancer
-    * Symptom Development according to stage of cervical Cancer
-    * Deaths from cervical cancer for those in stage4
-    """
-
-    def __init__(self, module):
-        p = module.parameters
-        super().__init__(module, frequency=DateOffset(months=p['main_polling_frequency_months']))
-        # scheduled to run every 1 month: do not change as this is hard-wired into the values of all the parameters.
-        self.selected_for_screening_last_month = {}  # Will store number screened for logging purposes.
-
-    def apply(self, population):
-        df = population.props  # shortcut to dataframe
-        year = self.sim.date.year
+    def apply(self, uids, info):
         m = self.module
-        rng = m.rng
-        p = m.parameters
+        x = self.METHOD
+        go = uids[self.get_consumables(uids, m.item_codes[f'cervical_cancer_screening_{x}'], optional_item_codes=m.item_codes[f'cervical_cancer_screening_{x}_optional'])]
+        positive = self.run_dx_test(f'screening_with_{x}_for_cin_and_cervical_cancer', go)
+        m.ce_date_last_screened[go] = m.day
+        m[f'ce_date_{x}'][go] = m.day
+        m.ce_ever_screened[go] = True
+        self.found(go[positive])
+        return
 
-        # -------------------- ACQUISITION AND PROGRESSION OF CANCER (ce_hpv_cc_status) -------------------------------
-
-        # determine if the person had a treatment during this stage of cancer (nb. treatment only has an effect on
-        #  reducing progression risk during the stage at which is received.
-        for stage, lm in reversed(list(self.module.linear_models_for_progression_of_hpv_cc_status.items())):
-            # Note (1): terms in the LinearModels make the progression only applicable in the "origin" class.
-            # Note (2): stages are iterated in reverse order to prevent a person progressing through all stages in one
-            # time-step
-            gets_new_stage = lm.predict(df.loc[df.is_alive], rng)
-            idx_gets_new_stage = gets_new_stage[gets_new_stage].index
-
-            df.loc[idx_gets_new_stage, 'ce_hpv_cc_status'] = stage
-
-        # Apply the reversion probability to change some 'cin1' to 'none'
-        has_cin1 = (        # Identify rows where the status is 'cin1'
-            df.is_alive &
-            (df.sex == 'F') &
-            (df.ce_hpv_cc_status == 'cin1')
-        )
-        df.loc[has_cin1, 'ce_hpv_cc_status'] = np.where(
-            self.module.rng.random(size=len(df[has_cin1])) < p['prob_revert_from_cin1'],
-            'none',
-            df.loc[has_cin1, 'ce_hpv_cc_status']
-        )
-
-        # Update the ce_cc_ever property
-        df.loc[
-            (df['is_alive']) & (~df['ce_cc_ever']),  # Apply only if is_alive is True and ce_cc_ever is not True
-            'ce_cc_ever'
-        ] = (
-            (df['ce_hpv_cc_status'].isin(['stage1', 'stage2a', 'stage2b', 'stage3', 'stage4']))
-            | df['ce_ever_treated']
-        )
-
-        # -------------------------------- SCREENING FOR CERVICAL CANCER USING XPERT HPV TESTING AND VIA---------------
-        # A subset of women will receive a screening test. Age of eligibility for screening depending on HIV status
-
-        # Define screening age and interval criteria based on HIV status
-        # Individuals with HIV are recommended for screening earlier and with more frequency
-        # Individuals who have been treated for CIN previously are recommended for screening with more frequency
-        age_min_to_be_eligible_for_screening = np.where(df.hv_diagnosed,
-                                                        p['screening_min_age_hv_pos'],
-                                                        p['screening_min_age_hv_neg'])
-        age_max_to_be_eligible_for_screening = np.where(df.hv_diagnosed,
-                                                        p['screening_max_age_hv_pos'],
-                                                        p['screening_max_age_hv_neg'])
-        screening_interval_in_days = (np.where(df.hv_diagnosed,
-                                               p['yrs_between_screen_hv_pos'],
-                                               p['yrs_between_screen_hv_neg']
-                                               ) * DAYS_IN_YEAR
-                                      ).astype(int)
-        days_since_last_screen = (self.sim.date - df.ce_date_last_screened).dt.days
-
-        # Define the eligible population for screening
-        eligible_population = (
-                df.is_alive
-                & (df.sex == 'F')
-                & (~df.ce_current_cc_diagnosed)
-                & (df.age_years.between(age_min_to_be_eligible_for_screening, age_max_to_be_eligible_for_screening,
-                                      inclusive="left"))
-                & (
-                        df.ce_date_last_screened.isnull()   # Never screened
-                        | (days_since_last_screen > screening_interval_in_days)  # ... or, due a screen
-                        | (                                                        # .... time since cin treatment
-                            (df["ce_date_cryotherapy"].notnull() | df["ce_date_thermoabl"].notnull())
-                             & (days_since_last_screen > (p['min_yrs_between_screening_if_cin_treated'] * DAYS_IN_YEAR))
-                          )
-                )
-        )
-        eligible_idx = eligible_population[eligible_population].index
-
-        # Screen eligible population
-        screening_methods = {
-            'VIA': {
-                'prob': 'prob_via_screen',
-                'event_class': HSI_CervicalCancer_Screening_VIA,
-            },
-            'Xpert': {
-                'prob': 'prob_xpert_screen',
-                'event_class': HSI_CervicalCancer_Screening_Xpert,
-            }
-        }
-        selected_screening_method = 'VIA' if year < p['transition_screening_method_year'] else 'Xpert'
-        method_info = screening_methods[selected_screening_method]
-
-        # Randomly select for screening
-        selected_for_screening = eligible_idx[rng.random(size=len(eligible_idx)) < p[method_info['prob']]]
-
-        # Schedule HSI events
-        self.sim.modules['HealthSystem'].schedule_batch_of_individual_hsi_events(
-            hsi_event_class=method_info['event_class'],
-            person_ids=selected_for_screening,
-            priority=0,
-            topen=self.sim.date,
-            tclose=None,
-            module=self.module,
-        )
-
-        # store number of those screened on this Event, for logging purposes.
-        self.selected_for_screening_last_month = {selected_screening_method: len(selected_for_screening)}
-
-        # -------------------- UPDATING OF SYMPTOM OF vaginal bleeding OVER TIME --------------------------------
-        # Each time this event is called (every month) individuals with cervical cancer may develop the symptom of
-        # vaginal bleeding.  Once the symptom is developed it never resolves naturally. It may trigger
-        # health-care-seeking behaviour.
-        already_has_vaginal_bleeding = self.sim.modules['SymptomManager'].who_has('vaginal_bleeding')
-        onset_vaginal_bleeding = self.module.lm_onset_vaginal_bleeding.predict(
-            df.loc[df.is_alive & ~df.index.isin(already_has_vaginal_bleeding)],
-            rng
-        )
-        self.sim.modules['SymptomManager'].change_symptom(
-            person_id=onset_vaginal_bleeding[onset_vaginal_bleeding].index.tolist(),
-            symptom_string='vaginal_bleeding',
-            add_or_remove='+',
-            disease_module=self.module
-        )
-
-        # -------------------- DEATH FROM cervical CANCER ---------------------------------------
-        # There is a risk of death for those in stage4 only. Death date is spread across 90d interval.
-        stage4_idx = df.index[df.is_alive & (df.ce_hpv_cc_status == "stage4")]
-
-        selected_to_die = stage4_idx[
-            rng.random_sample(size=len(stage4_idx)) < self.module.parameters['r_death_cervical_cancer']]
-
-        days_spread = self.module.parameters['death_timing_spread_days']
-        date_min = self.sim.date
-        date_max = self.sim.date + pd.DateOffset(days=days_spread)
-        for person_id in selected_to_die:
-            random_death_date = random_date(date_min, date_max, rng)
-            self.sim.schedule_event(
-                CervicalCancer_DeathInStage4(self.module, person_id), random_death_date
-            )
-
-# ---------------------------------------------------------------------------------------------------------
-#   NATURAL HISTORY EVENTS
-# ---------------------------------------------------------------------------------------------------------
-
-class CervicalCancer_DeathInStage4(Event, IndividualScopeEventMixin):
-    """Does a Cervical Cancer death for a person in Stage 4."""
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-    def apply(self, person_id):
-
-        person = self.sim.population.props.loc[person_id, ['is_alive', 'ce_hpv_cc_status']]
-
-        # Only kill the person is they are alive and still in stage4
-        if not (person['is_alive'] and (person['ce_hpv_cc_status'] == 'stage4')):
-            return
-
-        self.sim.modules['Demography'].do_death(individual_id=person_id,
-                                                originating_module=self.module,
-                                                cause='CervicalCancer')
-
-# ---------------------------------------------------------------------------------------------------------
-#   HEALTH SYSTEM INTERACTION EVENTS
-# ---------------------------------------------------------------------------------------------------------
-
-class HSI_CervicalCancer_Screening_VIA(HSI_Event, IndividualScopeEventMixin):
-    """
-    This event is triggered if individual in eligible population is selected for screening based using this method.
-
-    CIN HSI is scheduled if individual is diagnosed with CIN2 or CIN3
-    Biopsy HSI is scheuduled if individual is believed to have severe cervical dysplasia (stage 1 to 4) based on
-    observation of lesions in screening
-
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        self.TREATMENT_ID = "CervicalCancer_Screening_VIA"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-        self.add_equipment({'Cusco’s/ bivalved Speculum (small, medium, large)'})
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-
-        # Check consumables are available
-        cons_avail = self.get_consumables(
-              item_codes=self.module.item_codes_cervical_can['cervical_cancer_screening_via'],
-              optional_item_codes=self.module.item_codes_cervical_can['cervical_cancer_screening_via_optional'])
-
-        if cons_avail:
-
-            # Run a test to diagnose whether the person has condition:
-            dx_result = hs.dx_manager.run_dx_test(
-                dx_tests_to_run='screening_with_via_for_cin_and_cervical_cancer',
-                hsi_event=self
-            )
-
-            # Update properties
-            df.loc[person_id,
-            ["ce_date_last_screened", "ce_date_via", "ce_ever_screened"]] = [self.sim.date, self.sim.date, True]
-
-            if dx_result:
-                df.at[person_id, 'ce_via_cin_ever_detected'] = True
-
-                current_status = df.at[person_id, 'ce_hpv_cc_status']
-                # CIN removal if suspected CIN2 or CIN3
-                if current_status in ['cin2', 'cin3']:
-                    self.module.choose_cin_procedure_and_schedule_it(person_id)
-
-                # Biopsy if suspected Stage 1 to Stage 4
-                elif current_status in ['stage1', 'stage2a', 'stage2b', 'stage3', 'stage4']:
-                    hs.schedule_hsi_event(
-                        hsi_event=HSI_CervicalCancer_Biopsy(
-                            module=self.module,
-                            person_id=person_id
-                        ),
-                        priority=0,
-                        topen=self.sim.date,
-                        tclose=None
-                )
-
-class HSI_CervicalCancer_Screening_Xpert(HSI_Event, IndividualScopeEventMixin):
-    """
-    This event is triggered if individual in eligible population is selected for screening based on xpert screening
-    probability
-
-     Care recommendation depends on HIV status.
-     If individual does not have HIV, proceed to VIA screening for confirmation.
-     If individual has HIV, then send to CIN treatment regardless of severity (stage of cancer is not as readily
-     detectable in xpert screening, so this step is required). In the CIN treatment appointment, if it is deemed to be
-     severe, then biopsy will occur at this point.
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        self.TREATMENT_ID = "CervicalCancer_Screening_Xpert"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-        self.add_equipment({'Cusco’s/ bivalved Speculum (small, medium, large)', 'Conventional PCR Equipment set'})
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-
-        # Check consumables are available
-        cons_avail = self.get_consumables(
-            item_codes=self.module.item_codes_cervical_can['cervical_cancer_screening_xpert'],
-            optional_item_codes = self.module.item_codes_cervical_can['cervical_cancer_screening_xpert_optional'])
-
-        if cons_avail:
-
-            # Run a test to diagnose whether the person has condition:
-            dx_result = hs.dx_manager.run_dx_test(
-                dx_tests_to_run='screening_with_xpert_for_cin_and_cervical_cancer',
-                hsi_event=self
-            )
-
-            # Update properties
-            df.loc[person_id, [
-                "ce_date_last_screened", "ce_date_xpert", "ce_ever_screened"]] = [self.sim.date, self.sim.date, True]
-
-            if dx_result:
-                df.at[person_id, 'ce_xpert_hpv_ever_pos'] = True
-
-                # If HIV negative, do VIA to confirm diagnosis and next steps
-                if not df.loc[person_id, 'hv_diagnosed']:
-                    if dx_result and (df.at[person_id, 'ce_hpv_cc_status'] != 'none'):
-                        hs.schedule_hsi_event(
-                            hsi_event=HSI_CervicalCancer_Screening_VIA(
-                                module=self.module,
-                                person_id=person_id
-                                   ),
-                            priority=0,
-                            topen=self.sim.date,
-                            tclose=None
-                                   )
-
-                # IF HIV positive, send for CIN treatment; Biopsy will occur within CIN treatment if required based on
-                # severity of cancer
-                else:
-                    self.module.choose_cin_procedure_and_schedule_it(person_id)
-
-class HSI_CervicalCancer_Presentation_WithVaginalBleeding(HSI_Event, IndividualScopeEventMixin):
-    """
-    This event is triggered if individual presents symptom of vaginal bleeding
-
-    Patient is sent for follow-up biopsy based on prob_referral_biopsy_given_vaginal_bleeding
-    """
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        self.TREATMENT_ID = "CervicalCancer_Presentation"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        hs = self.sim.modules["HealthSystem"]
+    def found(self, uids):
         m = self.module
-        p = m.parameters
+        m.ce_via_cin_ever_detected[uids] = True
+        st = m.status[uids]
+        m.choose_cin_procedure_and_schedule_it(uids[np.isin(st, [3, 4])])
+        m.schedule('HSI_CervicalCancer_Biopsy', uids[np.isin(st, CANCER)])
 
-        rng = m.rng
-        random_value = rng.random()
 
-        if random_value <= p['prob_referral_biopsy_given_vaginal_bleeding']:
-            hs.schedule_hsi_event(
-                hsi_event=HSI_CervicalCancer_Biopsy(
-                    module=m,
-                    person_id=person_id
-                ),
-                priority=0,
-                topen=self.sim.date,
-                tclose=None
-            )
+class HSI_CervicalCancer_Screening_Xpert(HSI_CervicalCancer_Screening_VIA):
+    """ Xpert screening: VIA to confirm for those without diagnosed HIV; CIN removal for those with """
+    TREATMENT_ID = 'CervicalCancer_Screening_Xpert'
+    EQUIPMENT = {SPECULUM, 'Conventional PCR Equipment set'}
+    METHOD = 'xpert'
 
-class HSI_CervicalCancer_CINRemoval_Cryotherapy(HSI_Event, IndividualScopeEventMixin):
-    """
-    This event is triggered if individual requires CIN Treatment.
-
-    Success of treatment is defined by indivdidual's ce_hpv_cc_status and prob_cryotherapy_successful
-    """
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        self.TREATMENT_ID = "CervicalCancer_CINRemoval_Cryotherapy"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-        self.add_equipment('Cryotherapy unit')  # Essential Equipment
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
+    def found(self, uids):
         m = self.module
-        p = m.parameters
-        rng = m.rng
-
-        cons_avail = self.get_consumables(
-            item_codes=self.module.item_codes_cervical_can['cervical_cancer_cryotherapy'],
-            optional_item_codes= self.module.item_codes_cervical_can['cervical_cancer_cryotherapy_optional'])
-
-        if cons_avail:
-            # Record date and stage of starting treatment
-            df.at[person_id, "ce_date_cryotherapy"] = self.sim.date
-
-            # If individual has CIN, there is a chance of prob_cryotherapy_successful that CIN treatment is successful
-            if df.at[person_id, "ce_hpv_cc_status"] in self.module.hpv_cin_options:
-                if rng.random_sample() <= p['prob_cryotherapy_successful']:
-                    df.at[person_id, "ce_date_cin_removal"] = self.sim.date
-                    df.at[person_id, "ce_hpv_cc_status"] = 'none'
-
-            # If individual has ce_hpv_cc_status stage1+, CIN treatment cannot be successful and individual will be
-            # sent for biopsy if biopsy has not been performed previously
-            elif (
-                (df.at[person_id, "ce_hpv_cc_status"] in self.module.hpv_stage_options)
-                & (not df.at[person_id, "ce_biopsy"])
-            ):
-                hs.schedule_hsi_event(
-                    hsi_event=HSI_CervicalCancer_Biopsy(
-                        module=self.module,
-                        person_id=person_id
-                    ),
-                    priority=0,
-                    topen=self.sim.date,
-                    tclose=None
-                )
-
-class HSI_CervicalCancer_CINRemoval_Thermoablation(HSI_Event, IndividualScopeEventMixin):
-    """
-    This event is triggered if individual requires CIN Treatment and year is 2024 or after
-
-    Success of treatment is defined by indivdidual's ce_hpv_cc_status and prob_thermoabl_successful
-    """
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        self.TREATMENT_ID = "CervicalCancer_CINRemoval_Thermoablation"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-        self.add_equipment({'LLETZ Machines',
-                            'Cusco’s/ bivalved Speculum (small, medium, large)'})  # Essential Equipment
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-        p = self.module.parameters
-        rng = self.module.rng
-
-        # Check consumables are available
-        cons_avail = self.get_consumables(
-            optional_item_codes=self.module.item_codes_cervical_can['cervical_cancer_thermoablation_optional'])
-
-        if cons_avail:
-
-            # Record date and stage of starting treatment
-            df.at[person_id, "ce_date_thermoabl"] = self.sim.date
-
-            # If individual has CIN, there is a chance of prob_thermoabl_successful that CIN treatment is successful
-            if df.at[person_id, "ce_hpv_cc_status"] in self.module.hpv_cin_options:
-                if rng.random_sample() <= p['prob_thermoabl_successful']:
-                    df.at[person_id, "ce_date_cin_removal"] = self.sim.date
-                    df.at[person_id, "ce_hpv_cc_status"] = 'none'
-
-            # If individual has ce_hpv_cc_status stage1+, CIN treatment cannot be successful and individual will be
-            # sent for biopsy if biopsy has not been performed previously
-            elif (
-                df.at[person_id, "ce_hpv_cc_status"] in self.module.hpv_stage_options
-                and (not df.at[person_id, "ce_biopsy"])
-            ):
-                hs.schedule_hsi_event(
-                    hsi_event=HSI_CervicalCancer_Biopsy(
-                        module=self.module,
-                        person_id=person_id
-                    ),
-                    priority=0,
-                    topen=self.sim.date,
-                    tclose=None
-                )
-
-class HSI_CervicalCancer_Biopsy(HSI_Event, IndividualScopeEventMixin):
-    """
-    This event is scheduled by HSI_CervicalCancer_Screening_*, HSI_CervicalCancer_Presentation_WithVaginalBleeding,
-    HSI_CervicalCancer_CIN_Cryotherapy, or HSI_CervicalCancer_CIN_Thermoablation
-
-    This event begins the investigation that may result in diagnosis of cervical cancer and the scheduling of
-    palliative care if diagnosis is stage 4
-    """
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        self.TREATMENT_ID = "CervicalCancer_Biopsy"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '3'
-        self.add_equipment({'Ultrasound scanning machine',
-                            'Ordinary Microscope',
-                            'Cusco’s/ bivalved Speculum (small, medium, large)'})  # Essential equipment
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-        cons_avail = self.get_consumables(
-            item_codes=self.module.item_codes_cervical_can['screening_biopsy_core'],
-            optional_item_codes=self.module.item_codes_cervical_can['screening_biopsy_endoscopy_cystoscopy_optional'])
-
-        if cons_avail:
-            # Use a biopsy to diagnose whether the person has cervical cancer
-            dx_result = hs.dx_manager.run_dx_test(
-                dx_tests_to_run='biopsy_for_cervical_cancer',
-                hsi_event=self
-            )
-            df.at[person_id, "ce_biopsy"] = True
-
-            # If biopsy confirms that individual does not have cervical cancer but CIN is detected, then individual is
-            # sent for CIN treatment
-            if (not dx_result) and (df.at[person_id, 'ce_hpv_cc_status'] in self.module.hpv_cin_options):
-                self.module.choose_cin_procedure_and_schedule_it(person_id)
-
-            # If biopsy confirms that individual has cervical cancer, register diagnosis and either refer to treatment
-            # or palliative care
-            elif dx_result and (df.at[person_id, 'ce_hpv_cc_status'] in self.module.hpv_stage_options):
-                # Record date of diagnosis:
-                df.at[person_id, 'ce_date_diagnosis'] = self.sim.date
-                df.at[person_id, 'ce_stage_at_diagnosis'] = df.at[person_id, 'ce_hpv_cc_status']
-                df.at[person_id, 'ce_current_cc_diagnosed'] = True
-                df.at[person_id, 'ce_ever_diagnosed'] = True
-
-                # Check if is in stage4:
-                in_stage4 = df.at[person_id, 'ce_hpv_cc_status'] == 'stage4'
-                # Assume accurate detection of staege4
-                if not in_stage4:
-                    # start treatment:
-                    hs.schedule_hsi_event(
-                        hsi_event=HSI_CervicalCancer_Treatment_Start(
-                            module=self.module,
-                            person_id=person_id
-                        ),
-                        priority=0,
-                        topen=self.sim.date,
-                        tclose=None
-                    )
-                else:
-                    # person is in_stage4:
-                    # start palliative care:
-                    hs.schedule_hsi_event(
-                        hsi_event=HSI_CervicalCancer_PalliativeCare(
-                            module=self.module,
-                            person_id=person_id
-                        ),
-                        priority=0,
-                        topen=self.sim.date,
-                        tclose=None
-                    )
-
-class HSI_CervicalCancer_Treatment_Start(HSI_Event, IndividualScopeEventMixin):
-    """
-    This event is scheduled by HSI_CervicalCancer_Biopsy following a diagnosis of
-    cervical Cancer. It initiates the treatment of cervical Cancer.
-    It is only for persons with a cancer that is not in stage4 and who have been diagnosed.
-    Successful treatment, put people back in 'hpv' stage (from which a progression is not possible)
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        self.TREATMENT_ID = "CervicalCancer_Treatment_Start"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"MajorSurg": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '3'
-        self.BEDDAYS_FOOTPRINT = self.make_beddays_footprint({"general_bed": 5})
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-        p = self.module.parameters
-        rng = self.module.rng
-        self.add_equipment(self.healthcare_system.equipment.from_pkg_names('Major Surgery'))
-
-        # If the status is already in `stage4`, start palliative care (instead of treatment)
-        if df.at[person_id, "ce_hpv_cc_status"] == 'stage4':
-            hs.schedule_hsi_event(
-                hsi_event=HSI_CervicalCancer_PalliativeCare(
-                     module=self.module,
-                     person_id=person_id,
-                ),
-                topen=self.sim.date,
-                tclose=None,
-                priority=0
-            )
-            return self.make_appt_footprint({})
-
-        # Check that the person starting treatment has diagnosis date
-        if pd.isnull(df.at[person_id, "ce_date_diagnosis"]):
-            logger.warning(key="warning", data="Person treated for cervical cancer does not have diagnosis date")
-
-        # Check that consumables are available
-        cons_available = self.get_consumables(
-            item_codes=self.module.item_codes_cervical_can['treatment_surgery_core'],
-            optional_item_codes=self.module.item_codes_cervical_can['treatment_surgery_optional'],
-        )
-
-        if cons_available:
-            # If consumables are available and the treatment will go ahead - add the used equipment
-
-            # Log the use of adjuvant chemotherapy: try cisplatin first, if not available try fluorouracil
-            # Currently just documenting chemo consumbale, treatment not dependent on availability
-            chemo_cons_available = self.get_consumables(
-                item_codes=self.module.item_codes_cervical_can['cervical_cancer_treatment_chemotherapy_cisplatin'],
-                optional_item_codes=self.module.item_codes_cervical_can['iv_drug_cons']
-            )
-
-            if not chemo_cons_available:
-                # attempt to get second_lines (if they are not available, there will be no treatment
-                chemo_cons_available_second_line = self.get_consumables(
-                    item_codes=self.module.item_codes_cervical_can[
-                        'cervical_cancer_treatment_chemotherapy_fluorouracil'],
-                    optional_item_codes=self.module.item_codes_cervical_can['iv_drug_cons']
-                )
-                if not chemo_cons_available_second_line:
-                    return
-
-            # Record date and stage of starting treatment
-            df.at[person_id, "ce_date_treatment"] = self.sim.date
-            df.at[person_id, "ce_ever_treated"] = True
-            df.at[person_id, "ce_stage_at_which_treatment_given"] = df.at[person_id, "ce_hpv_cc_status"]
-
-            # stop vaginal bleeding
-            self.sim.modules['SymptomManager'].change_symptom(
-                person_id=person_id,
-                symptom_string='vaginal_bleeding',
-                add_or_remove='-',
-                disease_module=self.module
-                )
-
-            # cure individual based on corresponding probabilities
-            current_stage = df.at[person_id, "ce_hpv_cc_status"]
-            if current_stage == "stage1":
-                prob_cure_at_this_stage = p['prob_cure_stage1']
-            elif current_stage == "stage2a":
-                prob_cure_at_this_stage = p['prob_cure_stage2a']
-            elif current_stage == "stage2b":
-                prob_cure_at_this_stage = p['prob_cure_stage2b']
-            elif current_stage == "stage3":
-                prob_cure_at_this_stage = p['prob_cure_stage3']
-            else:
-                prob_cure_at_this_stage = 1.0
-
-            treatment_will_be_successful = rng.random() <= prob_cure_at_this_stage
-
-            if treatment_will_be_successful:
-                # Reset properties for this person at this episode is, in effect, over.
-                df.at[person_id, "ce_hpv_cc_status"] = 'hpv'
-                                    # <-- resets to 'hpv' stage (and no re-progression possible; see linear_models)
-                df.at[person_id, 'ce_current_cc_diagnosed'] = False
-                df.at[person_id, 'ce_cured_date_cc'] = self.sim.date
-
-            # Schedule a post-treatment check:
-            hs.schedule_hsi_event(
-                hsi_event=HSI_CervicalCancer_Treatment_PostTreatmentCheck(
-                    module=self.module,
-                    person_id=person_id,
-                ),
-                topen=self.sim.date + DateOffset(months=p['initial_post_treatment_check_months']),
-                tclose=None,
-                priority=0
-            )
-
-class HSI_CervicalCancer_Treatment_PostTreatmentCheck(HSI_Event, IndividualScopeEventMixin):
-    """
-    This event is scheduled by HSI_CervicalCancer_StartTreatment and itself.
-    It is only for those who have undergone treatment for cervical Cancer.
-    If the person has developed cancer to stage4, the patient is initiated on palliative care; otherwise a further
-    appointment is scheduled for one year.
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-        self.TREATMENT_ID = "CervicalCancer_Treatment_PostTreatmentCheck"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '3'
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-        p = self.module.parameters
-
-        if df.at[person_id, 'ce_hpv_cc_status'] == 'stage4':
-            # If person has progressed to stage4, then start Palliative Care immediately:
-            hs.schedule_hsi_event(
-                hsi_event=HSI_CervicalCancer_PalliativeCare(
-                    module=self.module,
-                    person_id=person_id
-                ),
-                topen=self.sim.date,
-                tclose=None,
-                priority=0
-            )
-
-        else:
-            months_since_treatment = int(
-                (self.sim.date - df.at[person_id, 'ce_date_treatment']) // pd.Timedelta(days=30))
-
-            if months_since_treatment < 12:
-                months_to_next_appt = p['months_to_next_appt_treated_less_than_12_mo_ago']
-            elif 12 <= months_since_treatment < 36:
-                months_to_next_appt = p['months_to_next_appt_treated_12_to_36_mo_ago']
-            elif 36 <= months_since_treatment < 60:
-                months_to_next_appt = p['months_to_next_appt_treated_36_to_60_mo_ago']
-            else:
-                return  # no more follow-up appointments
-
-            hs.schedule_hsi_event(
-                self,
-                topen=self.sim.date + DateOffset(months=months_to_next_appt),
-                tclose=None,
-                priority=0
-            )
-
-
-class HSI_CervicalCancer_PalliativeCare(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is the event for palliative care. It does not affect the patients progress but does affect the disability
-     weight and takes resources from the healthsystem.
-    This event is scheduled by either:
-    * HSI_CervicalCancer_Biopsy following a diagnosis of cervical Cancer at stage4.
-    * HSI_CervicalCancer_PostTreatmentCheck following progression to stage4 during treatment.
-    * Itself for the continuance of care.
-    It is only for persons with a cancer in stage4.
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        p = self.module.parameters
-        self.TREATMENT_ID = "CervicalCancer_PalliativeCare"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({})
-        self.ACCEPTED_FACILITY_LEVEL = '2'
-        self.BEDDAYS_FOOTPRINT = self.make_beddays_footprint({'general_bed': int(p['palliative_care_bed_days'])})
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-        p = self.module.parameters
-        cons_item_codes = self.module.item_codes_cervical_can['palliation']
-
-        # Check that the person is in stage4
-        if not (df.at[person_id, "ce_hpv_cc_status"] == 'stage4'):
-            logger.warning(key="warning", data="Person with palliative care not in stage 4.")
-
-        # Check consumables are available
-        cons_available = self.get_consumables(item_codes=cons_item_codes)
-
-        if cons_available:
-            # If consumables are available and the treatment will go ahead - add the used equipment
-            self.add_equipment({'Infusion pump', 'Drip stand'})
-
-            # Record the start of palliative care if this is first appointment
-            if pd.isnull(df.at[person_id, "ce_date_palliative_care"]):
-                df.at[person_id, "ce_date_palliative_care"] = self.sim.date
-
-            # Schedule another instance of the event
-            hs.schedule_hsi_event(
-                self,
-                topen=self.sim.date + DateOffset(months=p['palliative_care_interval_months']),
-                tclose=None,
-                priority=0
-            )
-
-# ---------------------------------------------------------------------------------------------------------
-#   LOGGING EVENTS
-# ---------------------------------------------------------------------------------------------------------
-
-class CervicalCancerLoggingEvent(RegularEvent, PopulationScopeEventMixin):
-    """The only logging event for this module"""
-
-    def __init__(self, module):
-        """schedule logging to repeat every 1 month
-        """
-        self.repeat = 1
-        super().__init__(module, frequency=DateOffset(months=self.repeat))
-
-    def apply(self, population):
-        """Compute statistics regarding the current status of persons and output to the logger
-        """
-        df = population.props
-        p = self.module.parameters
-
-        # CURRENT STATUS COUNTS
-        # Create dictionary for each subset, adding prefix to key name, and adding to make a flat dict for logging.
-        out = {}
-        # Current counts, total
-        df_alive_females = df.loc[df.is_alive & (df['sex'] == 'F') & (df['age_years'] > 15)]
-
-        out.update({
-            f'total_{k}': v for k, v in df_alive_females.ce_hpv_cc_status.value_counts().items()})
-
-        # Current counts, total hiv negative
-        out.update({
-            f'total_hivneg_{k}': v for k, v
-            in df_alive_females.loc[~df_alive_females['hv_inf']].ce_hpv_cc_status.value_counts().items()})
-
-        # Current counts, total hiv positive
-        out.update({
-            f'total_hivpos_{k}': v for k, v
-            in df_alive_females.loc[df_alive_females['hv_inf']].ce_hpv_cc_status.value_counts().items()})
-
-        out.update({
-            'total_males': len(df[df.is_alive & (df['sex'] == 'M')])})
-        out.update({
-            'total_dead': (~df['is_alive']).sum()})
-        out.update({
-            'total_overall': len(df)})
-
-        # Get the day of the year
-        day_of_year = self.sim.date.timetuple().tm_yday
-
-        # Calculate the decimal year
-        decimal_year = self.sim.date.year + (day_of_year - 1) / 365.25
-        rounded_decimal_year = round(decimal_year, 2)
-        date_1_year_ago = self.sim.date - pd.DateOffset(years=1)
-        n_deaths_past_year = (
-            df.date_of_death.between(date_1_year_ago, self.sim.date) &
-            (df.cause_of_death == "CervicalCancer")
-        ).sum()
-
-        n_deaths_cc_hivneg_past_year = (
-            (~df['hv_inf']) &
-            df.date_of_death.between(date_1_year_ago, self.sim.date) &
-            (df.cause_of_death == "CervicalCancer")
-        ).sum()
-
-        n_deaths_cc_hivpos_past_year = (
-            (df['hv_inf']) &
-            df.date_of_death.between(date_1_year_ago, self.sim.date) &
-            (df.cause_of_death == "CervicalCancer")
-        ).sum()
-        n_treated_past_year = df.ce_date_treatment.between(date_1_year_ago, self.sim.date).sum()
-        n_cured_past_year = df.ce_cured_date_cc.between(date_1_year_ago, self.sim.date).sum()
-        n_thermoabl_past_year = df.ce_date_thermoabl.between(date_1_year_ago, self.sim.date).sum()
-        n_cryotherapy_past_year = df.ce_date_cryotherapy.between(date_1_year_ago, self.sim.date).sum()
-        n_via_past_year = df.ce_date_via.between(date_1_year_ago, self.sim.date).sum()
-        n_xpert_past_year = df.ce_date_xpert.between(date_1_year_ago, self.sim.date).sum()
-
-
-        date_1p25_years_ago = self.sim.date - pd.DateOffset(days=456)
-        date_0p75_years_ago = self.sim.date - pd.DateOffset(days=274)
-
-        cc = (df.is_alive & ((df.ce_hpv_cc_status == 'stage1') | (df.ce_hpv_cc_status == 'stage2a')
-                             | (df.ce_hpv_cc_status == 'stage2b') | (df.ce_hpv_cc_status == 'stage3')
-                             | (df.ce_hpv_cc_status == 'stage4'))).sum()
-        cc_hiv = (df.is_alive & df.hv_inf & ((df.ce_hpv_cc_status == 'stage1') | (df.ce_hpv_cc_status == 'stage2a')
-                             | (df.ce_hpv_cc_status == 'stage2b') | (df.ce_hpv_cc_status == 'stage3')
-                             | (df.ce_hpv_cc_status == 'stage4'))).sum()
-        if cc > 0:
-            prop_cc_hiv = cc_hiv / cc
-        else:
-            prop_cc_hiv = np.nan
-
-
-        screened_last_month = self.module.polling_event.selected_for_screening_last_month
-        n_screened_via_this_month = screened_last_month.get("VIA", 0)
-        n_screened_xpert_this_month = screened_last_month.get("Xpert", 0)
-
-        n_ever_screened = (
-            (df['is_alive']) &
-            (df['ce_ever_screened']) &
-            (
-                (
-                    (df['age_years'] > p['screening_min_age_hv_neg']) &
-                    (df['age_years'] < p['screening_max_age_hv_neg']) &
-                    (~df['hv_diagnosed'])
-                ) |
-                (
-                    (df['age_years'] > p['screening_min_age_hv_pos']) &
-                    (df['age_years'] < p['screening_max_age_hv_pos']) &
-                    (~df['hv_diagnosed'])
-                )
-            )
-        ).sum()
-
-        n_vaginal_bleeding_stage1 = (df.is_alive & (df.sy_vaginal_bleeding == 2) &
-                                     (df.ce_hpv_cc_status == 'stage1')).sum()
-        n_vaginal_bleeding_stage2a = (df.is_alive & (df.sy_vaginal_bleeding == 2) &
-                                     (df.ce_hpv_cc_status == 'stage2a')).sum()
-        n_vaginal_bleeding_stage2b = (df.is_alive & (df.sy_vaginal_bleeding == 2) &
-                                     (df.ce_hpv_cc_status == 'stage2b')).sum()
-        n_vaginal_bleeding_stage3 = (df.is_alive & (df.sy_vaginal_bleeding == 2) &
-                                     (df.ce_hpv_cc_status == 'stage3')).sum()
-        n_vaginal_bleeding_stage4 = (df.is_alive & (df.sy_vaginal_bleeding == 2) &
-                                     (df.ce_hpv_cc_status == 'stage4')).sum()
-
-        n_diagnosed_1_year_ago = df.ce_date_diagnosis.between(date_1p25_years_ago, date_0p75_years_ago).sum()
-        n_diagnosed_1_year_ago_died = (df.ce_date_diagnosis.between(date_1p25_years_ago, date_0p75_years_ago)
-                                       & ~df.is_alive).sum()
-
-        n_diagnosed_past_year_stage1 = \
-            (df.ce_date_diagnosis.between(date_1_year_ago, self.sim.date) &
-             (df.ce_stage_at_diagnosis == 'stage1')).sum()
-        n_diagnosed_past_year_stage2a = \
-            (df.ce_date_diagnosis.between(date_1_year_ago, self.sim.date) &
-             (df.ce_stage_at_diagnosis == 'stage2a')).sum()
-        n_diagnosed_past_year_stage2b = \
-            (df.ce_date_diagnosis.between(date_1_year_ago, self.sim.date) &
-             (df.ce_stage_at_diagnosis == 'stage2b')).sum()
-        n_diagnosed_past_year_stage3 = \
-            (df.ce_date_diagnosis.between(date_1_year_ago, self.sim.date) &
-             (df.ce_stage_at_diagnosis == 'stage3')).sum()
-        n_diagnosed_past_year_stage4 = \
-            (df.ce_date_diagnosis.between(date_1_year_ago, self.sim.date) &
-             (df.ce_stage_at_diagnosis == 'stage4')).sum()
-
-        n_diagnosed_past_year = (df['ce_date_diagnosis'].between(date_1_year_ago, self.sim.date)).sum()
-
-        n_ever_diagnosed = ((df['is_alive']) & (df['ce_ever_diagnosed'])).sum()
-
-        n_women_alive = ((df['is_alive']) & (df['sex'] == 'F')).sum()
-        n_women_alive_1549 = ((df['is_alive']) & (df['sex'] == 'F') & (df['age_years'] >= 15)
-                              & (df['age_years'] < 50)).sum()
-
-        n_women_vaccinated = ((df['is_alive']) & (df['sex'] == 'F') & (df['age_years'] >= 15)
-                              & df['va_hpv']).sum()
-
-        n_women_hiv_unsuppressed = ((df['is_alive']) & (df['sex'] == 'F') & (df['age_years'] >= 15)
-                                    & (((df['hv_art'] == 'on_not_vl_suppressed') | (df['hv_art'] == 'not'))
-                                       & (df['hv_inf']))).sum()
-
-        n_via_cin_ever_detected = ((df['is_alive']) & (df['ce_via_cin_ever_detected'])).sum()
-
-        n_women_hivneg = ((df['is_alive']) &
-                          (df['sex'] == 'F') &
-                          (df['age_years'] > 15) &
-                          (~df['hv_inf'])).sum()
-
-        n_women_hivpos = ((df['is_alive']) &
-                          (df['sex'] == 'F') &
-                          (df['age_years'] > 15) &
-                          (df['hv_inf'])).sum()
-
-        rate_diagnosed_cc = n_diagnosed_past_year / n_women_alive
-
-        n_women_living_with_diagnosed_cc = \
-            (df['ce_date_diagnosis'].notnull()).sum()
-
-        n_women_living_with_diagnosed_cc_age_lt_30 = \
-            (df['ce_date_diagnosis'].notnull() & (df['age_years'] < 30)).sum()
-        n_women_living_with_diagnosed_cc_age_3050 = \
-            (df['ce_date_diagnosis'].notnull() & (df['age_years'] > 29) & (df['age_years'] < 50)).sum()
-        n_women_living_with_diagnosed_cc_age_gt_50 = \
-            (df['ce_date_diagnosis'].notnull() & (df['age_years'] > 49)).sum()
-
-        out.update({"rounded_decimal_year": rounded_decimal_year})
-        out.update({"n_deaths_past_year": n_deaths_past_year})
-        out.update({"n_deaths_cc_hivneg_past_year": n_deaths_cc_hivneg_past_year})
-        out.update({"n_deaths_cc_hivpos_past_year": n_deaths_cc_hivpos_past_year})
-        out.update({"n_treated_past_year": n_treated_past_year})
-        out.update({"n_cured_past_year": n_cured_past_year})
-        out.update({"prop_cc_hiv": prop_cc_hiv})
-        out.update({"n_diagnosed_past_year_stage1": n_diagnosed_past_year_stage1})
-        out.update({"n_diagnosed_past_year_stage2a": n_diagnosed_past_year_stage2a})
-        out.update({"n_diagnosed_past_year_stage2b": n_diagnosed_past_year_stage2b})
-        out.update({"n_diagnosed_past_year_stage3": n_diagnosed_past_year_stage3})
-        out.update({"n_diagnosed_past_year_stage4": n_diagnosed_past_year_stage4})
-        out.update({"n_ever_diagnosed": n_ever_diagnosed})
-        out.update({"n_screened_xpert_this_month": n_screened_xpert_this_month})
-        out.update({"n_screened_via_this_month": n_screened_via_this_month})
-        out.update({"n_women_alive": n_women_alive})
-        out.update({"n_women_alive_1549": n_women_alive_1549})
-        out.update({"n_ever_screened": n_ever_screened})
-        out.update({"n_women_vaccinated": n_women_vaccinated})
-        out.update({"n_vaginal_bleeding_stage1": n_vaginal_bleeding_stage1})
-        out.update({"n_vaginal_bleeding_stage2a": n_vaginal_bleeding_stage2a})
-        out.update({"n_vaginal_bleeding_stage2b": n_vaginal_bleeding_stage2b})
-        out.update({"n_vaginal_bleeding_stage3": n_vaginal_bleeding_stage3})
-        out.update({"n_vaginal_bleeding_stage4": n_vaginal_bleeding_stage4})
-        out.update({"n_diagnosed_past_year": n_diagnosed_past_year})
-        out.update({"n_women_alive": n_women_alive})
-        out.update({"rate_diagnosed_cc": rate_diagnosed_cc})
-        out.update({"cc": cc})
-        out.update({"n_women_living_with_diagnosed_cc": n_women_living_with_diagnosed_cc })
-        out.update({"n_women_living_with_diagnosed_cc_age_lt_30": n_women_living_with_diagnosed_cc_age_lt_30})
-        out.update({"n_women_living_with_diagnosed_cc_age_3050": n_women_living_with_diagnosed_cc_age_3050})
-        out.update({"n_women_living_with_diagnosed_cc_age_gt_50": n_women_living_with_diagnosed_cc_age_gt_50})
-        out.update({"n_diagnosed_1_year_ago": n_diagnosed_1_year_ago})
-        out.update({"n_diagnosed_1_year_ago_died": n_diagnosed_1_year_ago_died})
-        out.update({"n_women_hiv_unsuppressed": n_women_hiv_unsuppressed})
-        out.update({"n_women_hivneg": n_women_hivneg})
-        out.update({"n_women_hivpos": n_women_hivpos})
-        out.update({"n_thermoabl_past_year": n_thermoabl_past_year})
-        out.update({"n_cryotherapy_past_year": n_cryotherapy_past_year})
-        out.update({"n_via_past_year": n_via_past_year})
-        out.update({"n_xpert_past_year": n_xpert_past_year})
-        out.update({"n_via_cin_ever_detected": n_via_cin_ever_detected})
-
-        pop = len(df.is_alive)
-        count_summary = {
-            "population": pop,
-            "n_deaths_past_year": n_deaths_past_year,
-            "n_women_alive": n_women_alive,
-            "n_women_living_with_diagnosed_cc": n_women_living_with_diagnosed_cc,
-        }
-
-        logger.info(key="deaths",
-                    data=count_summary,
-                    description="summary of deaths")
-
-        logger.info(key="all",
-                    data=out,
-                    description="all_data")
+        m.ce_xpert_hpv_ever_pos[uids] = True
+        diag = m.hiv('hv_diagnosed', uids)
+        m.schedule('HSI_CervicalCancer_Screening_VIA', uids[~diag & (m.status[uids] != 0)])
+        m.choose_cin_procedure_and_schedule_it(uids[diag])
+
+
+class HSI_CervicalCancer_Presentation_WithVaginalBleeding(CancerHSI):
+    """ Referral for a biopsy, with a chance """
+    TREATMENT_ID = 'CervicalCancer_Presentation'
+    FACILITY_LEVEL = '1a'
+    FOOTPRINTS = [{'Over5OPD': 1}]
+
+    def apply(self, uids, info):
+        m = self.module
+        m.schedule('HSI_CervicalCancer_Biopsy', uids[m.rng.rvs(uids) <= m.pars.prob_referral_biopsy_given_vaginal_bleeding])
+
+
+class HSI_CervicalCancer_CINRemoval_Cryotherapy(CancerHSI):
+    """ Removal of HPV/CIN, which may succeed; for a cancer, a biopsy if there hasn't been one """
+    TREATMENT_ID = 'CervicalCancer_CINRemoval_Cryotherapy'
+    FACILITY_LEVEL = '1a'
+    FOOTPRINTS = [{'Over5OPD': 1}]
+    EQUIPMENT = {'Cryotherapy unit'}
+    METHOD = 'cryotherapy'
+
+    def consumables(self, uids):
+        m = self.module
+        return self.get_consumables(uids, m.item_codes['cervical_cancer_cryotherapy'], optional_item_codes=m.item_codes['cervical_cancer_cryotherapy_optional'])
+
+    def apply(self, uids, info):
+        m = self.module
+        go = uids[self.consumables(uids)]
+        m[f'ce_date_{self.METHOD}'][go] = m.day
+        st = m.status[go]
+        cin = go[np.isin(st, HPV_CIN)]
+        cured = cin[m.rng.rvs(cin) <= m.pars[f'prob_{self.METHOD}_successful']]
+        m.ce_date_cin_removal[cured] = m.day
+        m.status[cured] = 'none'
+        m.schedule('HSI_CervicalCancer_Biopsy', go[np.isin(st, CANCER) & ~m.ce_biopsy[go]])
+
+
+class HSI_CervicalCancer_CINRemoval_Thermoablation(HSI_CervicalCancer_CINRemoval_Cryotherapy):
+    TREATMENT_ID = 'CervicalCancer_CINRemoval_Thermoablation'
+    EQUIPMENT = {'LLETZ Machines', SPECULUM}
+    METHOD = 'thermoabl'
+
+    def consumables(self, uids):
+        return self.get_consumables(uids, optional_item_codes=self.module.item_codes['cervical_cancer_thermoablation_optional'])
+
+
+class HSI_CervicalCancer_Biopsy(CancerHSI):
+    """ A biopsy: CIN found is removed; a cancer is diagnosed, then treated, or palliative care in stage 4 """
+    TREATMENT_ID = 'CervicalCancer_Biopsy'
+    FACILITY_LEVEL = '3'
+    FOOTPRINTS = [{'Over5OPD': 1}]
+    EQUIPMENT = {'Ultrasound scanning machine', 'Ordinary Microscope', SPECULUM}
+
+    def apply(self, uids, info):
+        m = self.module
+        go = uids[self.get_consumables(uids, m.item_codes['screening_biopsy_core'], optional_item_codes=m.item_codes['screening_biopsy_endoscopy_cystoscopy_optional'])]
+        positive = self.run_dx_test('biopsy_for_cervical_cancer', go)
+        m.ce_biopsy[go] = True
+        st = m.status[go]
+        m.choose_cin_procedure_and_schedule_it(go[~positive & np.isin(st, HPV_CIN)])
+        found = go[positive & np.isin(st, CANCER)]
+        m.ce_date_diagnosis[found] = m.day
+        m.ce_stage_at_diagnosis[found] = m.status[found] - 4
+        m.ce_current_cc_diagnosed[found] = True
+        m.ce_ever_diagnosed[found] = True
+        last = m.status[found] == m.last_stage
+        m.schedule('HSI_CervicalCancer_Treatment_Start', found[~last])
+        m.schedule('HSI_CervicalCancer_PalliativeCare', found[last])
+
+
+class HSI_CervicalCancer_Treatment_Start(CancerHSI):
+    """ Surgery and chemotherapy (cisplatin, else fluorouracil), which cures with a chance by stage, then a check later """
+    TREATMENT_ID = 'CervicalCancer_Treatment_Start'
+    FACILITY_LEVEL = '3'
+    FOOTPRINTS = [{'MajorSurg': 1}]
+    BEDDAYS_FOOTPRINT = {'general_bed': 5}
+
+    def apply(self, uids, info):
+        m = self.module
+        p = m.pars
+        codes = m.item_codes
+        self.add_equipment(uids, self.hs.equipment.from_pkg_names('Major Surgery'))
+        last = m.status[uids] == m.last_stage
+        m.schedule('HSI_CervicalCancer_PalliativeCare', uids[last])
+        go = uids[~last]
+        for _ in range(int(np.isnan(m.ce_date_diagnosis[go]).sum())):
+            logger.warning(key='warning', data='Person treated for cervical cancer does not have diagnosis date')
+        go = go[self.get_consumables(go, codes['treatment_surgery_core'], optional_item_codes=codes['treatment_surgery_optional'])]
+        chemo = self.get_consumables(go, codes['cervical_cancer_treatment_chemotherapy_cisplatin'], optional_item_codes=codes['iv_drug_cons'])
+        if (~chemo).any():
+            chemo[~chemo] = self.get_consumables(go[~chemo], codes['cervical_cancer_treatment_chemotherapy_fluorouracil'], optional_item_codes=codes['iv_drug_cons'])
+        go = go[chemo] # No treatment without either
+        m.ce_date_treatment[go] = m.day
+        m.ce_ever_treated[go] = True
+        m.treatment_stage[go] = m.status[go]
+        self.sim.symptommanager.change_symptom(go, 'vaginal_bleeding', '-', m)
+        cure = np.ones(len(STAGES))
+        cure[5:9] = [p.prob_cure_stage1, p.prob_cure_stage2a, p.prob_cure_stage2b, p.prob_cure_stage3]
+        cured = go[m.rng.rvs(go) <= cure[m.status[go]]]
+        m.status[cured] = 'hpv' # From which there is no progression (see poll())
+        m.ce_current_cc_diagnosed[cured] = False
+        m.ce_cured_date_cc[cured] = m.day
+        m.schedule('HSI_CervicalCancer_Treatment_PostTreatmentCheck', go, topen=m.days_from_now(months=int(p.initial_post_treatment_check_months)))
+        return last # No appointment for those sent to palliative care
+
+
+class HSI_CervicalCancer_Treatment_PostTreatmentCheck(CancerHSI):
+    """ Palliative care if now in stage 4; else checks, less often the longer since treatment, for 5 years """
+    TREATMENT_ID = 'CervicalCancer_Treatment_PostTreatmentCheck'
+    FACILITY_LEVEL = '3'
+    FOOTPRINTS = [{'Over5OPD': 1}]
+
+    def apply(self, uids, info):
+        m = self.module
+        p = m.pars
+        last = m.status[uids] == m.last_stage
+        m.schedule('HSI_CervicalCancer_PalliativeCare', uids[last])
+        rest = uids[~last]
+        months = (m.day - m.ce_date_treatment[rest]) // 30
+        gap = np.select([months < 12, months < 36, months < 60], [p.months_to_next_appt_treated_less_than_12_mo_ago, p.months_to_next_appt_treated_12_to_36_mo_ago,
+                                                                  p.months_to_next_appt_treated_36_to_60_mo_ago], 0)
+        for g in np.unique(gap[gap > 0]):
+            m.schedule('HSI_CervicalCancer_Treatment_PostTreatmentCheck', rest[gap == g], topen=m.days_from_now(months=int(g)))
+        return
+
+
+class HSI_CervicalCancer_PalliativeCare(PalliativeCare):
+    TREATMENT_ID = 'CervicalCancer_PalliativeCare'
+    USED_EQUIPMENT = {'Infusion pump', 'Drip stand'}
+
+    def apply(self, uids, info):
+        for _ in range(int((self.module.status[uids] != self.module.last_stage).sum())):
+            logger.warning(key='warning', data='Person with palliative care not in stage 4.')
+        return super().apply(uids, info)

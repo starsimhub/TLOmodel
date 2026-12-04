@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import os
-from pathlib import Path
-from typing import TYPE_CHECKING, List
-
+import numpy as np
 import pytest
+import starsim as ss
 from pandas import DateOffset
 
-from tlo import Date, Simulation
+from tlo import Date, Module, Simulation
 from tlo.methods import (
     chronicsyndrome,
     demography,
@@ -18,51 +16,56 @@ from tlo.methods import (
     simplified_births,
     symptommanager,
 )
-from tlo.methods.healthseekingbehaviour import HIGH_ODDS_RATIO
-from tlo.methods.symptommanager import (
-    DuplicateSymptomWithNonIdenticalPropertiesError,
-    Symptom,
-    SymptomManager_AutoOnsetEvent,
-    SymptomManager_AutoResolveEvent,
-    SymptomManager_SpuriousSymptomOnset,
-)
-
-if TYPE_CHECKING:
-    from tlo.methods.symptommanager import SymptomManager
-
-try:
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-except NameError:
-    # running interactively
-    resourcefilepath = './resources'
+from tlo.methods.symptommanager import HIGH_ODDS_RATIO, Symptom
 
 start_date = Date(2010, 1, 1)
 end_date = Date(2011, 1, 1)
 popsize = 200
 
 
+# The port's SymptomManager answers for arrays of people (`has(uids, symptom)`, `caused_by(uids, symptom, module)`);
+# these helpers give TLO's answers for one person.
+
+def has_what(sm, person_id, disease_module=None):
+    """ The symptoms a person has (caused by a module, if given): TLO's `has_what()` """
+    uid = ss.uids([person_id])
+    if disease_module is None:
+        return [s for s in sm.symptoms if sm.has(uid, s)[0]]
+    return [s for s in sm.symptoms if sm.caused_by(uid, s, disease_module)[0]]
+
+
+def have_what(sm, person_ids):
+    """ TLO's `have_what()`: the symptoms of each person """
+    return [set(has_what(sm, p)) for p in person_ids]
+
+
+def causes_of(sm, person_id, symptom):
+    """ The names of the modules causing a symptom in a person: TLO's `causes_of()` """
+    bits = int(sm.state(symptom)[ss.uids([person_id])][0])
+    return [name for i, name in enumerate(sm.causes) if bits & (1 << i)]
+
+
+def symptom_values(sim, symptom):
+    """ The bitmask of causes of a symptom, for everyone alive (TLO's column `sy_<symptom>`) """
+    alive = sim.people.alive.uids
+    return alive, sim.symptommanager.state(symptom)[alive]
+
+
 def test_make_a_symptom():
     symp = Symptom(name='weird_sense_of_deja_vu')
 
     assert isinstance(symp, Symptom)
+    assert symp.name == 'weird_sense_of_deja_vu'
 
-    # check contents and the values defaulted to.
-    assert hasattr(symp, 'name')
-    assert hasattr(symp, 'no_healthcareseeking_in_children')
-    assert hasattr(symp, 'no_healthcareseeking_in_adults')
-    assert hasattr(symp, 'prob_seeks_emergency_appt_in_children')
-    assert hasattr(symp, 'prob_seeks_emergency_appt_in_adults')
-    assert hasattr(symp, 'odds_ratio_health_seeking_in_children')
-    assert hasattr(symp, 'odds_ratio_health_seeking_in_adults')
+    # check the values defaulted to.
+    assert symp.no_healthcareseeking['children'] is False
+    assert symp.no_healthcareseeking['adults'] is False
 
-    assert symp.no_healthcareseeking_in_children is False
-    assert symp.no_healthcareseeking_in_adults is False
+    assert symp.prob_emergency['children'] == 0.0
+    assert symp.prob_emergency['adults'] == 0.0
 
-    assert symp.prob_seeks_emergency_appt_in_children == 0.0
-    assert symp.prob_seeks_emergency_appt_in_adults == 0.0
-
-    assert symp.odds_ratio_health_seeking_in_children == 1.0
-    assert symp.odds_ratio_health_seeking_in_adults == 1.0
+    assert symp.odds_ratio['children'] == 1.0
+    assert symp.odds_ratio['adults'] == 1.0
 
 
 def test_emergency_symptom_defined_through_static_method():
@@ -70,91 +73,87 @@ def test_emergency_symptom_defined_through_static_method():
     # Emergency in adults and children
     symp = Symptom.emergency('emergency_symptom')
     assert isinstance(symp, Symptom)
-    assert symp.no_healthcareseeking_in_children is False
-    assert symp.no_healthcareseeking_in_adults is False
-    assert symp.prob_seeks_emergency_appt_in_children == 1.0
-    assert symp.prob_seeks_emergency_appt_in_adults == 1.0
-    assert symp.odds_ratio_health_seeking_in_children >= HIGH_ODDS_RATIO
-    assert symp.odds_ratio_health_seeking_in_adults >= HIGH_ODDS_RATIO
+    assert symp.no_healthcareseeking['children'] is False
+    assert symp.no_healthcareseeking['adults'] is False
+    assert symp.prob_emergency['children'] == 1.0
+    assert symp.prob_emergency['adults'] == 1.0
+    assert symp.odds_ratio['children'] >= HIGH_ODDS_RATIO
+    assert symp.odds_ratio['adults'] >= HIGH_ODDS_RATIO
 
     # Emergency in adults only
     symp = Symptom.emergency(name='emergency_symptom', which='adults')
-    assert isinstance(symp, Symptom)
-    assert symp.no_healthcareseeking_in_children is False
-    assert symp.no_healthcareseeking_in_adults is False
-    assert symp.prob_seeks_emergency_appt_in_children == 0.0
-    assert symp.prob_seeks_emergency_appt_in_adults == 1.0
-    assert symp.odds_ratio_health_seeking_in_children == 0.0
-    assert symp.odds_ratio_health_seeking_in_adults >= HIGH_ODDS_RATIO
+    assert symp.no_healthcareseeking['children'] is False
+    assert symp.no_healthcareseeking['adults'] is False
+    assert symp.prob_emergency['children'] == 0.0
+    assert symp.prob_emergency['adults'] == 1.0
+    assert symp.odds_ratio['children'] == 0.0
+    assert symp.odds_ratio['adults'] >= HIGH_ODDS_RATIO
 
     # Emergency in children only
     symp = Symptom.emergency(name='emergency_symptom', which='children')
-    assert isinstance(symp, Symptom)
-    assert symp.no_healthcareseeking_in_children is False
-    assert symp.no_healthcareseeking_in_adults is False
-    assert symp.prob_seeks_emergency_appt_in_children == 1.0
-    assert symp.prob_seeks_emergency_appt_in_adults == 0.0
-    assert symp.odds_ratio_health_seeking_in_children >= HIGH_ODDS_RATIO
-    assert symp.odds_ratio_health_seeking_in_adults == 0.0
+    assert symp.no_healthcareseeking['children'] is False
+    assert symp.no_healthcareseeking['adults'] is False
+    assert symp.prob_emergency['children'] == 1.0
+    assert symp.prob_emergency['adults'] == 0.0
+    assert symp.odds_ratio['children'] >= HIGH_ODDS_RATIO
+    assert symp.odds_ratio['adults'] == 0.0
 
 
-def test_register_duplicate_symptoms():
-    symp = Symptom(name='symptom')
-    symp_duplicate = Symptom(name='symptom')
-    symp_with_different_properties = Symptom.emergency(name='symptom')
-    symp_with_different_name = Symptom(name='symptom_a')
+def make_symptom_module(name, symptoms):
+    """ A module that declares some symptoms """
+    return type(name, (Module,), {'SYMPTOMS': symptoms})()
 
-    sm = symptommanager.SymptomManager()
 
-    # register original
-    sm.register_symptom(symp)
-    assert 1 == len(sm.all_registered_symptoms)
-    assert 1 == len(sm.symptom_names)
+def sim_with_symptom_modules(seed, *modules):
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
+    sim.register(demography.Demography(), symptommanager.SymptomManager(spurious_symptoms=False), *modules,
+                 sort_modules=False, check_all_dependencies=False)
+    sim.make_initial_population(n=10)
+    sim.initialise(end_date=start_date)
+    return sim
 
-    # register duplicate (same name and same properties but different instance): should give no error
-    sm.register_symptom(symp_duplicate)
-    assert 1 == len(sm.all_registered_symptoms)
-    assert 1 == len(sm.symptom_names)
 
-    # register non-identical duplicate (same name but different properties): should error
-    created_error = False
-    try:
-        sm.register_symptom(symp_with_different_properties)
-    except DuplicateSymptomWithNonIdenticalPropertiesError:
-        created_error = True
+def test_register_duplicate_symptoms(seed):
+    """Symptoms are declared by modules (`SYMPTOMS`): the same symptom declared twice is registered once, and a
+    different one is registered too."""
+    n_generic = len(symptommanager.SymptomManager().generic)
 
-    assert created_error
+    # register original and a duplicate (same name and same properties but different instance): only one
+    sim = sim_with_symptom_modules(seed, make_symptom_module('A', [Symptom(name='symptom')]),
+                                   make_symptom_module('B', [Symptom(name='symptom')]))
+    assert n_generic + 1 == len(sim.symptommanager.symptoms)
 
     # register a second, which is different: should accept it:
-    sm.register_symptom(symp_with_different_name)
-    assert 2 == len(sm.all_registered_symptoms)
-    assert 2 == len(sm.symptom_names)
+    sim = sim_with_symptom_modules(seed, make_symptom_module('A', [Symptom(name='symptom')]),
+                                   make_symptom_module('B', [Symptom(name='symptom_a')]))
+    assert n_generic + 2 == len(sim.symptommanager.symptoms)
+
+
+def test_register_duplicate_symptoms_with_different_properties(seed):
+    """The part of TLO's `test_register_duplicate_symptoms` where a non-identical duplicate gives an error."""
+    with pytest.raises(Exception):
+        sim_with_symptom_modules(seed, make_symptom_module('A', [Symptom(name='symptom')]),
+                                 make_symptom_module('B', [Symptom.emergency(name='symptom')]))
 
 
 def test_no_symptoms_if_no_diseases(seed):
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-
-    # Register the core modules
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     sim.register(demography.Demography(),
                  enhanced_lifestyle.Lifestyle(),
                  healthsystem.HealthSystem(disable=True),
                  symptommanager.SymptomManager(spurious_symptoms=False),
                  simplified_births.SimplifiedBirths(),
                  )
-
-    # Run the simulation
     sim.make_initial_population(n=popsize)
     sim.simulate(end_date=end_date)
 
-    for symp in sim.modules['SymptomManager'].generic_symptoms:
+    for symp in sim.modules['SymptomManager'].generic.index:
         # No one should have any symptom currently (as no disease modules registered)
-        assert list() == sim.modules['SymptomManager'].who_has(symp)
+        assert 0 == len(sim.modules['SymptomManager'].who_has(symp))
 
 
 def test_adding_quering_and_removing_symptoms(seed):
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-
-    # Register the core modules
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     sim.register(demography.Demography(),
                  enhanced_lifestyle.Lifestyle(),
                  healthsystem.HealthSystem(disable=True),
@@ -164,48 +163,36 @@ def test_adding_quering_and_removing_symptoms(seed):
                  mockitis.Mockitis(),
                  chronicsyndrome.ChronicSyndrome()
                  )
-
-    # Make the population:
     sim.make_initial_population(n=popsize)
-
-    # Check that symptoms are add to checked and removed correctly
-    df = sim.population.props
+    sim.initialise(end_date=end_date)
+    sm = sim.modules['SymptomManager']
+    mi = sim.modules['Mockitis']
 
     symp = 'backache'  # this is a generic symptoms that is not added by any disease module that is registered
 
     # No one should have any symptom currently
-    assert list() == sim.modules['SymptomManager'].who_has(symp)
+    assert 0 == len(sm.who_has(symp))
 
     # Add the symptom to a random selection of people
-    ids = list(sim.rng.choice(list(df.index[df.is_alive]), 5))
-
-    sim.modules['SymptomManager'].change_symptom(
-        symptom_string=symp,
-        person_id=ids,
-        add_or_remove='+',
-        disease_module=sim.modules['Mockitis']
-    )
+    ids = ss.uids(np.random.default_rng(seed % 2**32).choice(sim.people.alive.uids, 5, replace=False))
+    sm.change_symptom(ids, symp, '+', mi)
 
     # Check who_has() and has_what()
-    has_symp = sim.modules['SymptomManager'].who_has(symp)
-    assert set(has_symp) == set(ids)
-
+    assert set(sm.who_has(symp)) == set(ids)
     for person_id in ids:
-        assert symp in sim.modules["SymptomManager"].has_what(
-            person_id=person_id, disease_module=sim.modules["Mockitis"]
-        )
+        assert symp in has_what(sm, person_id, disease_module=mi)
 
     # Check cause of the symptom:
     for person in ids:
-        causes = sim.modules['SymptomManager'].causes_of(person, symp)
-        assert 'Mockitis' in causes
+        causes = causes_of(sm, person, symp)
+        assert mi.name in causes
         assert 1 == len(causes)
 
     # Remove the symptoms:
     for person in ids:
-        sim.modules['SymptomManager'].clear_symptoms(person, disease_module=sim.modules['Mockitis'])
+        sm.clear_symptoms(ss.uids([person]), mi)
 
-    assert list() == sim.modules['SymptomManager'].who_has(symp)
+    assert 0 == len(sm.who_has(symp))
 
 
 @pytest.mark.parametrize(
@@ -217,30 +204,21 @@ def test_adding_quering_and_removing_symptoms(seed):
 )
 def test_has_what_via_individual_properties(seed, supply_disease_module: bool):
     """
-    Test that the has_what method returns the same symptoms for an individual
-    when supplied a person_id and the individual_properties context for that
-    same person.
-
-    Test the case when the optional disease_module kwarg is supplied as well.
-
-    We will create 3 'dummy' symptoms and select 8 individuals in the
-    population to infect with these symptoms; in the following combinations:
+    Test that has_what returns the expected symptoms for individuals given some of three symptoms, with and without
+    the disease module. (TLO's test also compared the answers given a person_id and an `individual_properties`
+    context, which the port does not have.)
 
     id    has_symp1   has_symp2   has_symp3
     0     1           1           1
     1     1           1           0
-    2     1           0           1
-    3     1           0           0
-    4     0           1           1
-    5     0           1           0
-    6     0           0           1
+    ...
     7     0           0           0
-
-    We will then assert that has_what returns the expected symptoms for the
-    individuals, and that supplying either the person_id keyword or the
-    individual_properties keyword gives the same answer.
     """
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    n_symptoms = 3
+    n_patients = 2 ** n_symptoms
+    symptoms = [f"test_symptom{i}" for i in range(n_symptoms)]
+
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     sim.register(
         demography.Demography(),
         enhanced_lifestyle.Lifestyle(),
@@ -250,160 +228,98 @@ def test_has_what_via_individual_properties(seed, supply_disease_module: bool):
         simplified_births.SimplifiedBirths(),
         mockitis.Mockitis(),
         chronicsyndrome.ChronicSyndrome(),
+        make_symptom_module('TestSymptoms', [Symptom(name=symptom) for symptom in symptoms]),
     )
-    disease_module: mockitis.Mockitis = sim.modules["Mockitis"]
-    symptom_manager: SymptomManager = sim.modules["SymptomManager"]
-
-    # Generate the symptoms and select the people to infect
-    n_symptoms = 3
-    n_patients = 2 ** n_symptoms
-    symptoms = [f"test_symptom{i}" for i in range(n_symptoms)]
-    symptom_manager.register_symptom(*[Symptom(name=symptom) for symptom in symptoms])
-
-    # Create the initial population after generating extra symptoms, so that they are registered
     sim.make_initial_population(n=popsize)
-    df = sim.population.props
+    sim.initialise(end_date=end_date)
+    disease_module = sim.modules["Mockitis"]
+    symptom_manager = sim.modules["SymptomManager"]
 
-    # Infect the people with the corresponding symptoms
-    persons_infected_with: List[int] = [
-        id for id in sim.rng.choice(list(df.index[df.is_alive]), n_patients)
-    ]
-    for i, id in enumerate(persons_infected_with):
+    persons_infected_with = np.random.default_rng(seed % 2**32).choice(sim.people.alive.uids, n_patients,
+                                                                       replace=False)
+    expected = {}
+    for i, pid in enumerate(persons_infected_with):
         bin_rep = format(i, f"0{n_symptoms}b")
-        for symptom_number, digit in enumerate(bin_rep):
-            if digit == "1":
-                symptom_manager.change_symptom(
-                    symptom_string=symptoms[symptom_number],
-                    person_id=[id],
-                    add_or_remove="+",
-                    disease_module=disease_module,
-                )
+        expected[pid] = {symptoms[k] for k, digit in enumerate(bin_rep) if digit == "1"}
+        for symptom in expected[pid]:
+            symptom_manager.change_symptom(ss.uids([pid]), symptom, "+", disease_module)
 
-    # Now check that has_what returns the same (correct!) arguments when supplied with
-    # individual_properties and person_id.
     for person_id in persons_infected_with:
-        symptoms_via_pid = symptom_manager.has_what(
-            person_id=person_id,
-            disease_module=disease_module if supply_disease_module else None,
-        )
-        with sim.population.individual_properties(
-            person_id, read_only=True
-        ) as individual_properties:
-            symptoms_via_iprops = symptom_manager.has_what(
-                individual_details=individual_properties,
-                disease_module=disease_module if supply_disease_module else None,
-            )
-
-        # Assert all returned symptoms are in agreement
-        assert len(symptoms_via_pid) == len(
-            symptoms_via_iprops
-        ), "Method does not return same number of symptoms."
-        assert set(symptoms_via_pid) == set(
-            symptoms_via_iprops
-        ), "Method does not return the same symptoms"
+        got = set(has_what(symptom_manager, person_id,
+                           disease_module=disease_module if supply_disease_module else None))
+        assert got & set(symptoms) == expected[person_id]
 
 
 def test_baby_born_has_no_symptoms(seed):
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-
-    # Register the core modules
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     sim.register(demography.Demography(),
                  enhanced_lifestyle.Lifestyle(),
                  healthsystem.HealthSystem(disable=True),
                  symptommanager.SymptomManager(spurious_symptoms=False),
                  simplified_births.SimplifiedBirths(),
                  )
-
-    # Run the simulation
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=start_date + DateOffset(days=1))
+    sim.initialise(end_date=start_date + DateOffset(days=2))
+    sim.run_simulation_to(to_date=start_date + DateOffset(days=1))
 
     # do a birth (from a randomly chosen mother)
-    df = sim.population.props
-    mother_id = df.loc[df.sex == 'F'].index[0]
-    df.at[mother_id, 'date_of_last_pregnancy'] = sim.date - DateOffset(months=9)
-
-    person_id = sim.do_birth(mother_id)
+    alive = sim.people.alive.uids
+    mother_id = alive[sim.people.female[alive]][:1]
+    child = sim.do_births(mother_id)
 
     # check that the new person does not have symptoms:
-    assert [] == sim.modules['SymptomManager'].has_what(person_id=person_id)
+    assert [] == has_what(sim.modules['SymptomManager'], child[0])
 
 
 def test_auto_onset_symptom(seed):
-    """Test to check that symptoms that are delayed in onset work as expected.
-    """
-    # Generate a simulation:
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    """Test to check that symptoms that are delayed in onset work as expected."""
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
+    # (TLO cleared the event queue, so had no spurious symptoms)
     sim.register(demography.Demography(),
-                 symptommanager.SymptomManager(spurious_symptoms=True),
+                 symptommanager.SymptomManager(spurious_symptoms=False),
                  mockitis.Mockitis()
                  )
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=start_date + DateOffset(days=0))
-    sim.event_queue.queue = []
-
+    sim.initialise(end_date=start_date + DateOffset(days=30))
     sm = sim.modules['SymptomManager']
 
-    # Select a person and make them alive and no symptoms
-    person_id = 0
-    sim.population.props.loc[person_id, 'is_alive'] = True
-    for symptom in sm.symptom_names:
-        sim.population.props.loc[person_id, sm.get_column_name_for_symptom(symptom)] = 0
-    assert 0 == len(sm.has_what(person_id=person_id))
-
-    def get_events_in_sim():
-        return [ev for ev in sim.event_queue.queue if (person_id in ev[3].person_id)]
-
-    assert 0 == len(get_events_in_sim())
+    # Select a person not infected and with no symptoms
+    alive = sim.people.alive.uids
+    person_id = alive[~sim.mockitis.mi_is_infected[alive]][0]
+    uid = ss.uids([person_id])
+    for symptom in sm.symptoms:
+        sm.state(symptom)[uid] = 0
+    assert 0 == len(has_what(sm, person_id))
 
     # The symptom:
     symptom_string = 'weird_sense_of_deja_vu'
     duration_in_days = 10
-    date_of_onset = sim.date + DateOffset(days=5)
+    day_of_onset = 5
 
     # Mockitis to schedule the onset of a symptom for a date in the future
-    sm.change_symptom(
-        person_id=person_id,
-        symptom_string=symptom_string,
-        add_or_remove='+',
-        duration_in_days=duration_in_days,
-        date_of_onset=date_of_onset,
-        disease_module=sim.modules['Mockitis']
-    )
+    sm.change_symptom(uid, symptom_string, '+', sim.modules['Mockitis'], duration_in_days=duration_in_days,
+                      date_of_onset=day_of_onset)
 
-    # check that the symptom is not imposed
-    assert 0 == len(sm.has_what(person_id=person_id))
+    # check that the symptom is not imposed, until the day of onset
+    assert 0 == len(has_what(sm, person_id))
+    sim.run_simulation_to(to_date=start_date + DateOffset(days=day_of_onset))
+    assert 0 == len(has_what(sm, person_id))
 
-    # get the future events for this person (should be just the auto-onset event)
-    assert 1 == len(get_events_in_sim())
-    onset = get_events_in_sim()[0]
+    # run the day of onset and check for the changing of symptoms
+    sim.run_simulation_to(to_date=start_date + DateOffset(days=day_of_onset + 1))
+    assert symptom_string in has_what(sm, person_id)
 
-    assert onset[0] == date_of_onset
-    assert isinstance(onset[3], SymptomManager_AutoOnsetEvent)
-
-    # run the events and check for the changing of symptoms
-    sim.date = date_of_onset
-    onset[3].apply(sim.population)
-    assert symptom_string in sm.has_what(person_id=person_id)
-
-    # get the future events for this person (should now include the auto-resolve event)
-    assert 2 == len(get_events_in_sim())
-    resolve = get_events_in_sim()[1]
-
-    assert resolve[0] == date_of_onset + DateOffset(days=duration_in_days)
-    assert isinstance(resolve[3], SymptomManager_AutoResolveEvent)
-
-    resolve[3].apply(sim.population)
-    assert 0 == len(sm.has_what(person_id=person_id))
+    # it resolves on the day after the duration
+    sim.run_simulation_to(to_date=start_date + DateOffset(days=day_of_onset + duration_in_days))
+    assert symptom_string in has_what(sm, person_id)
+    sim.run_simulation_to(to_date=start_date + DateOffset(days=day_of_onset + duration_in_days + 1))
+    assert 0 == len(has_what(sm, person_id))
 
 
-def test_nonemergency_spurious_symptoms_during_simulation(seed):
-    """Test on the functionality of a generic non-emergency spurious symptom"""
-    the_generic_symptom = 'fever'
-
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-
-    # Register the core modules
+def check_spurious_symptom(seed, the_generic_symptom):
+    """ With a chance of onset of 1 and a duration of one day, everyone has the symptom after its onset, and no one a
+    day later """
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     sim.register(demography.Demography(),
                  simplified_births.SimplifiedBirths(),
                  healthsystem.HealthSystem(disable_and_reject_all=True),
@@ -411,84 +327,41 @@ def test_nonemergency_spurious_symptoms_during_simulation(seed):
                  )
 
     # Make the probability of onset of one of the generic symptoms be 1.0 and duration of one day
-    generic_symptoms = sim.modules['SymptomManager'].parameters['generic_symptoms_spurious_occurrence']
+    generic_symptoms = sim.modules['SymptomManager'].generic
+    prob_cols = ['prob_spurious_occurrence_in_children_per_day', 'prob_spurious_occurrence_in_adults_per_day']
+    generic_symptoms.loc[the_generic_symptom, prob_cols] = (1.0, 1.0)
+    generic_symptoms.loc[the_generic_symptom, ['duration_in_days_of_spurious_occurrence_in_children',
+                                               'duration_in_days_of_spurious_occurrence_in_adults']] = (1, 1)
 
-    generic_symptoms.loc[
-        (the_generic_symptom == generic_symptoms['name']),
-        ['prob_spurious_occurrence_in_children_per_day',
-         'prob_spurious_occurrence_in_adults_per_day']
-    ] = (1.0, 1.0)
-
-    generic_symptoms.loc[
-        (the_generic_symptom == generic_symptoms['name']),
-        ['duration_in_days_of_spurious_occurrence_in_children',
-         'duration_in_days_of_spurious_occurrence_in_adults']
-    ] = (1, 1)
-
-    # Run the simulation
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=start_date + DateOffset(days=0))
+    sim.initialise(end_date=start_date + DateOffset(days=5))
+    sm = sim.modules['SymptomManager']
 
     # Check that no one has symptoms
-    assert [] == sim.modules['SymptomManager'].who_has(the_generic_symptom)
+    assert 0 == len(sm.who_has(the_generic_symptom))
 
-    # Run the onset event & check that all persons now have the generic symptom
-    onset = SymptomManager_SpuriousSymptomOnset(module=sim.modules['SymptomManager'])
-    onset.apply(sim.population)
-    df = sim.population.props
-    assert set(df.is_alive.index) == set(sim.modules['SymptomManager'].who_has(the_generic_symptom))
+    # Run the onset (TLO's SymptomManager_SpuriousSymptomOnset) & check that all persons now have the generic symptom
+    sm.spurious_onset()
+    alive = sim.people.alive.uids
+    assert len(alive) > 0
+    assert set(alive) == set(sm.who_has(the_generic_symptom))
 
-    # Update time, run resolve event and check that no one has symptom
-    sim.date += DateOffset(days=1)
-    sim.modules['SymptomManager'].spurious_symptom_resolve_event.apply(sim.population)
-    assert [] == sim.modules['SymptomManager'].who_has(the_generic_symptom)
+    # Run a day (with no more onset), after which the symptom resolves, and check that no one has the symptom
+    generic_symptoms.loc[the_generic_symptom, prob_cols] = (0.0, 0.0)
+    sim.run_simulation_to(to_date=start_date + DateOffset(days=1))
+    assert set(alive) == set(sm.who_has(the_generic_symptom))
+    sim.run_simulation_to(to_date=start_date + DateOffset(days=2))
+    assert 0 == len(sm.who_has(the_generic_symptom))
+
+
+def test_nonemergency_spurious_symptoms_during_simulation(seed):
+    """Test on the functionality of a generic non-emergency spurious symptom"""
+    check_spurious_symptom(seed, 'fever')
 
 
 def test_emergency_spurious_symptom_during_simulation(seed):
     """Test on the functionality of the spurious emergency symptom"""
-    emergency_spurious_symptom = 'spurious_emergency_symptom'
-
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-
-    # Register the core modules
-    sim.register(demography.Demography(),
-                 simplified_births.SimplifiedBirths(),
-                 healthsystem.HealthSystem(disable_and_reject_all=True),
-                 symptommanager.SymptomManager(spurious_symptoms=True),
-                 )
-
-    # Make the probability of onset of the spurious emergency symptom be 1.0 and duration of one day
-    generic_symptoms = sim.modules['SymptomManager'].parameters['generic_symptoms_spurious_occurrence']
-    generic_symptoms.loc[
-        (emergency_spurious_symptom == generic_symptoms['name']),
-        ['prob_spurious_occurrence_in_children_per_day',
-         'prob_spurious_occurrence_in_adults_per_day']
-    ] = (1.0, 1.0)
-
-    generic_symptoms.loc[
-        (emergency_spurious_symptom == generic_symptoms['name']),
-        ['duration_in_days_of_spurious_occurrence_in_children',
-         'duration_in_days_of_spurious_occurrence_in_adults']
-    ] = (1, 1)
-
-    # Run the simulation
-    sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=start_date + DateOffset(days=0))
-
-    # Check that no one has symptoms
-    assert [] == sim.modules['SymptomManager'].who_has(emergency_spurious_symptom)
-
-    # Run the onset event & check that all persons now have the generic symptom
-    onset = SymptomManager_SpuriousSymptomOnset(module=sim.modules['SymptomManager'])
-    onset.apply(sim.population)
-    df = sim.population.props
-    assert len(df.is_alive.index) > 0
-    assert set(df.is_alive.index) == set(sim.modules['SymptomManager'].who_has(emergency_spurious_symptom))
-
-    # Update time, run resolve event and check that no one has symptom
-    sim.date += DateOffset(days=1)
-    sim.modules['SymptomManager'].spurious_symptom_resolve_event.apply(sim.population)
-    assert [] == sim.modules['SymptomManager'].who_has(emergency_spurious_symptom)
+    check_spurious_symptom(seed, 'spurious_emergency_symptom')
 
 
 @pytest.fixture
@@ -510,7 +383,7 @@ def disease_module_symptoms():
 
 @pytest.fixture
 def simulation(seed):
-    return Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    return Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
 
 
 def register_modules_and_initialise(simulation, *modules):
@@ -522,317 +395,168 @@ def register_modules_and_initialise(simulation, *modules):
         *modules
     )
     simulation.make_initial_population(n=popsize)
+    simulation.initialise(end_date=start_date)
 
 
-def test_disease_module_in_recognised_module_names(
-    symptom_manager, disease_module, simulation
-):
+def with_symptom(simulation, symptom):
+    alive, values = symptom_values(simulation, symptom)
+    return alive[values > 0]
+
+
+def without_symptom(simulation, symptom):
+    alive, values = symptom_values(simulation, symptom)
+    return alive[values == 0]
+
+
+def test_disease_module_in_recognised_module_names(symptom_manager, disease_module, simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    assert disease_module.name in symptom_manager.recognised_module_names
+    assert disease_module.name in symptom_manager.causes
 
 
-def test_disease_module_symptoms_registered(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_disease_module_symptoms_registered(symptom_manager, disease_module, disease_module_symptoms, simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    assert symptom_manager.symptom_names.issuperset(disease_module_symptoms)
+    assert set(symptom_manager.symptoms).issuperset(disease_module_symptoms)
 
 
-def test_who_has_single_symptom(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_who_has_single_symptom(symptom_manager, disease_module, disease_module_symptoms, simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
     for symptom in disease_module_symptoms:
-        persons_with_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] > 0)
-        ]
+        persons_with_symptom = with_symptom(simulation, symptom)
         # Check at least some people have symptom so that check is non-trivial
         assert len(persons_with_symptom) != 0, 'Initial population too small'
         assert set(symptom_manager.who_has(symptom)) == set(persons_with_symptom)
 
 
-def test_who_has_multiple_symptoms(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_who_has_multiple_symptoms(symptom_manager, disease_module, disease_module_symptoms, simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
-    persons_with_symptom = df.index[
-        df.is_alive
-        & (
-            df[symptom_manager.get_column_name_for_symptom(disease_module_symptoms[0])]
-            > 0
-        )
-        & (
-            df[symptom_manager.get_column_name_for_symptom(disease_module_symptoms[1])]
-            > 0
-        )
-    ]
-    assert set(
-        symptom_manager.who_has(disease_module_symptoms[:2])
-    ) == set(persons_with_symptom)
+    persons_with_symptom = set(with_symptom(simulation, disease_module_symptoms[0])) & \
+        set(with_symptom(simulation, disease_module_symptoms[1]))
+    assert set(symptom_manager.who_has(disease_module_symptoms[:2])) == persons_with_symptom
 
 
-def test_who_not_have(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_who_not_have(symptom_manager, disease_module, disease_module_symptoms, simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
     for symptom in disease_module_symptoms:
-        persons_without_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] == 0)
-        ]
+        persons_without_symptom = without_symptom(simulation, symptom)
         # Check at least some people do not have symptom so that check is non-trivial
         assert len(persons_without_symptom) != 0
-        assert set(
-            df.index[symptom_manager.who_not_have(symptom)]
-        ) == set(persons_without_symptom)
+        assert set(symptom_manager.who_not_have(symptom)) == set(persons_without_symptom)
 
 
-def test_has_what(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_has_what(symptom_manager, disease_module, disease_module_symptoms, simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
     for symptom in disease_module_symptoms:
-        person_with_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] > 0)
-        ][0]
-        assert symptom in symptom_manager.has_what(person_id=person_with_symptom)
-        person_without_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] == 0)
-        ][0]
-        assert symptom not in symptom_manager.has_what(person_id=person_without_symptom)
+        person_with_symptom = with_symptom(simulation, symptom)[0]
+        assert symptom in has_what(symptom_manager, person_with_symptom)
+        person_without_symptom = without_symptom(simulation, symptom)[0]
+        assert symptom not in has_what(symptom_manager, person_without_symptom)
 
-        # Do the same checks but using an IndividualDetails context
-        with simulation.population.individual_properties(
-            person_with_symptom, read_only=True
-        ) as with_symptom_properties:
-            assert symptom in symptom_manager.has_what(
-                individual_details=with_symptom_properties
-            )
-        with simulation.population.individual_properties(
-            person_without_symptom, read_only=True
-        ) as without_symptom_properties:
-            assert symptom not in symptom_manager.has_what(
-                individual_details=without_symptom_properties
-            )
 
-def test_has_what_disease_module(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_has_what_disease_module(symptom_manager, disease_module, disease_module_symptoms, simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
     for symptom in disease_module_symptoms:
-        person_with_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] > 0)
-        ][0]
-        assert symptom in symptom_manager.has_what(
-            person_id=person_with_symptom, disease_module=disease_module
-        )
-        person_without_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] == 0)
-        ][0]
-        assert symptom not in symptom_manager.has_what(
-            person_id=person_without_symptom, disease_module=disease_module
-        )
+        person_with_symptom = with_symptom(simulation, symptom)[0]
+        assert symptom in has_what(symptom_manager, person_with_symptom, disease_module=disease_module)
+        person_without_symptom = without_symptom(simulation, symptom)[0]
+        assert symptom not in has_what(symptom_manager, person_without_symptom, disease_module=disease_module)
 
 
-def test_have_what(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_have_what(symptom_manager, disease_module, disease_module_symptoms, simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
     for symptom in disease_module_symptoms:
-        persons_with_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] > 0)
-        ]
+        assert all(symptom in s for s in have_what(symptom_manager, with_symptom(simulation, symptom)))
+        assert all(symptom not in s for s in have_what(symptom_manager, without_symptom(simulation, symptom)))
+
+
+def test_causes_of(symptom_manager, disease_module, disease_module_symptoms, simulation):
+    register_modules_and_initialise(simulation, symptom_manager, disease_module)
+    for symptom in disease_module_symptoms:
+        person_with_symptom = with_symptom(simulation, symptom)[0]
+        assert disease_module.name in causes_of(symptom_manager, person_with_symptom, symptom)
+
+
+def test_clear_symptoms_individual(symptom_manager, disease_module, disease_module_symptoms, simulation):
+    register_modules_and_initialise(simulation, symptom_manager, disease_module)
+    for symptom in disease_module_symptoms:
+        person_with_symptom = with_symptom(simulation, symptom)[0]
+        symptom_manager.clear_symptoms(ss.uids([person_with_symptom]), disease_module)
         assert all(
-            symptom in symptom_set
-            for symptom_set in symptom_manager.have_what(persons_with_symptom)
-        )
-        persons_without_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] == 0)
-        ]
-        assert all(
-            symptom not in symptom_set
-            for symptom_set in symptom_manager.have_what(persons_without_symptom)
+            disease_module.name not in causes_of(symptom_manager, person_with_symptom, s)
+            for s in symptom_manager.symptoms
         )
 
 
-def test_causes_of(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_clear_symptoms_multiple_persons(symptom_manager, disease_module, disease_module_symptoms, simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
     for symptom in disease_module_symptoms:
-        person_with_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] > 0)
-        ][0]
-        assert disease_module.name in symptom_manager.causes_of(
-            person_with_symptom, symptom
-        )
-
-
-def test_clear_symptoms_individual(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
-    register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
-    for symptom in disease_module_symptoms:
-        person_with_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] > 0)
-        ][0]
-        symptom_manager.clear_symptoms(person_with_symptom, disease_module)
-        assert all(
-            disease_module.name not in symptom_manager.causes_of(person_with_symptom, s)
-            for s in symptom_manager.symptom_names
-        )
-
-
-def test_clear_symptoms_multiple_persons(
-        symptom_manager, disease_module, disease_module_symptoms, simulation
-):
-    register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
-    for symptom in disease_module_symptoms:
-        persons_with_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] > 0)
-        ]
+        persons_with_symptom = with_symptom(simulation, symptom)
         symptom_manager.clear_symptoms(persons_with_symptom, disease_module)
         assert all(
-            disease_module.name not in symptom_manager.causes_of(p, s)
-            for s in symptom_manager.symptom_names
+            disease_module.name not in causes_of(symptom_manager, p, s)
+            for s in symptom_manager.symptoms
             for p in persons_with_symptom
         )
 
 
-def test_remove_symptom_individual_single_symptom(
-        symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_remove_symptom_individual_single_symptom(symptom_manager, disease_module, disease_module_symptoms,
+                                                  simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
     for symptom in disease_module_symptoms:
-        person_with_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] > 0)
-        ][0]
-        symptom_manager.change_symptom(
-            person_with_symptom, symptom, '-', disease_module
-        )
-        assert disease_module.name not in symptom_manager.causes_of(
-            person_with_symptom, symptom
-        )
+        person_with_symptom = with_symptom(simulation, symptom)[0]
+        symptom_manager.change_symptom(ss.uids([person_with_symptom]), symptom, '-', disease_module)
+        assert disease_module.name not in causes_of(symptom_manager, person_with_symptom, symptom)
 
 
-def test_remove_symptom_multiple_persons_single_symptom(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_remove_symptom_multiple_persons_single_symptom(symptom_manager, disease_module, disease_module_symptoms,
+                                                        simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
     for symptom in disease_module_symptoms:
-        persons_with_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] > 0)
-        ]
-        symptom_manager.change_symptom(
-            persons_with_symptom, symptom, '-', disease_module
-        )
-        assert all(
-            disease_module.name not in symptom_manager.causes_of(p, symptom)
-            for p in persons_with_symptom
-        )
+        persons_with_symptom = with_symptom(simulation, symptom)
+        symptom_manager.change_symptom(persons_with_symptom, symptom, '-', disease_module)
+        assert all(disease_module.name not in causes_of(symptom_manager, p, symptom) for p in persons_with_symptom)
 
 
-def test_add_symptom_individual_single_symptom(
-        symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_add_symptom_individual_single_symptom(symptom_manager, disease_module, disease_module_symptoms, simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
     for symptom in disease_module_symptoms:
-        person_without_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] == 0)
-        ][0]
-        symptom_manager.change_symptom(
-            person_without_symptom, symptom, '+', disease_module
-        )
-        assert disease_module.name in symptom_manager.causes_of(
-            person_without_symptom, symptom
-        )
+        person_without_symptom = without_symptom(simulation, symptom)[0]
+        symptom_manager.change_symptom(ss.uids([person_without_symptom]), symptom, '+', disease_module)
+        assert disease_module.name in causes_of(symptom_manager, person_without_symptom, symptom)
 
 
-def test_add_symptom_multiple_persons_single_symptom(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_add_symptom_multiple_persons_single_symptom(symptom_manager, disease_module, disease_module_symptoms,
+                                                     simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
     for symptom in disease_module_symptoms:
-        persons_without_symptom = df.index[
-            df.is_alive
-            & (df[symptom_manager.get_column_name_for_symptom(symptom)] == 0)
-        ]
-        symptom_manager.change_symptom(
-            persons_without_symptom, symptom, '+', disease_module
-        )
-        assert all(
-            disease_module.name in symptom_manager.causes_of(p, symptom)
-            for p in persons_without_symptom
-        )
+        persons_without_symptom = without_symptom(simulation, symptom)
+        symptom_manager.change_symptom(persons_without_symptom, symptom, '+', disease_module)
+        assert all(disease_module.name in causes_of(symptom_manager, p, symptom) for p in persons_without_symptom)
 
 
-def test_change_symptom_individual_multiple_symptoms(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
+def test_change_symptom_individual_multiple_symptoms(symptom_manager, disease_module, disease_module_symptoms,
+                                                     simulation):
     register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
-    alive_person = df.index[df.is_alive][0]
-    symptom_manager.change_symptom(
-        alive_person, disease_module_symptoms, '+', disease_module
-    )
+    alive_person = simulation.people.alive.uids[:1]
+    symptom_manager.change_symptom(alive_person, disease_module_symptoms, '+', disease_module)
+    assert all(disease_module.name in causes_of(symptom_manager, alive_person[0], s) for s in disease_module_symptoms)
+    symptom_manager.change_symptom(alive_person, disease_module_symptoms, '-', disease_module)
+    assert all(disease_module.name not in causes_of(symptom_manager, alive_person[0], s)
+               for s in disease_module_symptoms)
+
+
+def test_change_symptom_multiple_persons_multiple_symptoms(symptom_manager, disease_module, disease_module_symptoms,
+                                                           simulation):
+    register_modules_and_initialise(simulation, symptom_manager, disease_module)
+    alive_persons = simulation.people.alive.uids
+    symptom_manager.change_symptom(alive_persons, disease_module_symptoms, '+', disease_module)
     assert all(
-        disease_module.name in symptom_manager.causes_of(alive_person, s)
-        for s in disease_module_symptoms
-    )
-    symptom_manager.change_symptom(
-        alive_person, disease_module_symptoms, '-', disease_module
-    )
-    assert all(
-        disease_module.name not in symptom_manager.causes_of(alive_person, s)
-        for s in disease_module_symptoms
-    )
-
-
-def test_change_symptom_multiple_persons_multiple_symptoms(
-    symptom_manager, disease_module, disease_module_symptoms, simulation
-):
-    register_modules_and_initialise(simulation, symptom_manager, disease_module)
-    df = simulation.population.props
-    alive_persons = df.index[df.is_alive]
-    symptom_manager.change_symptom(
-        alive_persons, disease_module_symptoms, '+', disease_module
-    )
-    assert all(
-        disease_module.name in symptom_manager.causes_of(p, s)
+        disease_module.name in causes_of(symptom_manager, p, s)
         for s in disease_module_symptoms
         for p in alive_persons
     )
-    symptom_manager.change_symptom(
-        alive_persons, disease_module_symptoms, '-', disease_module
-    )
+    symptom_manager.change_symptom(alive_persons, disease_module_symptoms, '-', disease_module)
     assert all(
-        disease_module.name not in symptom_manager.causes_of(p, s)
+        disease_module.name not in causes_of(symptom_manager, p, s)
         for s in disease_module_symptoms
         for p in alive_persons
     )

@@ -1,8 +1,6 @@
 """ Tests for setting up the HIV, TB and malaria scenarios used for projections """
 
-import os
-from pathlib import Path
-
+import numpy as np
 import pandas as pd
 
 from tlo import Date, Simulation
@@ -21,7 +19,7 @@ from tlo.methods import (
 )
 from tlo.util import parse_csv_values_for_columns_with_mixed_datatypes, read_csv_files
 
-resourcefilepath = Path(os.path.dirname(__file__)) / "../resources"
+from tlo.core import resources as resourcefilepath
 
 start_date = Date(2010, 1, 1)
 scaleup_start_year = 2012  # <-- the scale-up will occur on 1st January of that year
@@ -33,7 +31,7 @@ def get_sim(seed):
     register all necessary modules for the tests to run
     """
 
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
 
     # Register the appropriate modules
     sim.register(
@@ -51,6 +49,12 @@ def get_sim(seed):
     )
 
     return sim
+
+
+def irs_rates(sim):
+    """ The IRS coverage of every district and year (TLO's `Malaria.itn_irs['irs_rate']`) """
+    irs = np.concatenate([cov[1] for cov in sim.modules["Malaria"].coverage.values()])
+    return irs[~np.isnan(irs)]
 
 
 def check_initial_params(sim):
@@ -120,7 +124,7 @@ def test_hiv_scale_up(seed):
                                    mal_rdt_testing["Rate_rdt_testing"])
 
     # all irs coverage levels should be < 1.0
-    assert sim.modules["Malaria"].itn_irs['irs_rate'].all() < 1.0
+    assert (irs_rates(sim) < 1.0).all()
     # itn rates for 2019 onwards
     assert sim.modules["Malaria"].parameters["itn"] == mal_original_params.loc[
         mal_original_params.parameter_name == "itn", "value"].values[0]
@@ -193,8 +197,9 @@ def test_htm_scale_up(seed):
     assert sim.modules["Malaria"].parameters["rdt_testing_rates"]["Rate_rdt_testing"].eq(new_mal_params.loc[
         new_mal_params.parameter_name == "rdt_testing_rates", "value"].values[0]).all()
 
-    # some irs coverage levels should now = 1.0
-    assert sim.modules["Malaria"].itn_irs['irs_rate'].any() == 1.0
+    # some irs coverage levels should now be at the scale-up target
+    # (TLO's assert, `itn_irs['irs_rate'].any() == 1.0`, only checked that some are not zero)
+    assert (irs_rates(sim) == new_mal_params.loc[new_mal_params.parameter_name == "irs_district", "value"].values[0]).any()
     # itn rates for 2019 onwards
     assert sim.modules["Malaria"].parameters["itn"] == new_mal_params.loc[
         new_mal_params.parameter_name == "itn", "value"].values[0]

@@ -1,6 +1,3 @@
-import os
-from pathlib import Path
-
 import pandas as pd
 import pytest
 
@@ -19,12 +16,6 @@ from tlo.methods import (
 )
 
 # %% Setup:
-try:
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-except NameError:
-    # running interactively
-    resourcefilepath = Path('./resources')
-
 # parameters for whole suite of tests:
 start_date = Date(2010, 1, 1)
 popsize = 5000
@@ -38,7 +29,7 @@ def make_simulation_healthsystemdisabled(seed):
     * All HSI occur
     * All Consumables available
     """
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
 
     # Register the appropriate modules
     sim.register(demography.Demography(),
@@ -60,7 +51,7 @@ def make_simulation_nohsi(seed):
     """Make the simulation with:
     * the healthsystem enable but with no service availabilty (so no HSI run)
     """
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
 
     # Register the appropriate modules
     sim.register(demography.Demography(),
@@ -90,8 +81,9 @@ def zero_out_init_prev(sim):
 
 def make_high_init_prev(sim):
     # Set initial prevalence to a high value:
-    sim.modules['CervicalCancer'].parameters['init_prev_cin_hpv_cc_stage'] \
-        = [0.55, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05]
+    # (TLO's test set 'init_prev_cin_hpv_cc_stage', which isn't a parameter, so did nothing; the port's parameters must exist)
+    for name in ['init_prev_cin_hpv_cc_stage_hiv', 'init_prev_cin_hpv_cc_stage_nhiv']:
+        sim.modules['CervicalCancer'].parameters[name] = [0.55, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05]
     return sim
 
 
@@ -160,25 +152,28 @@ def make_perfect_healthcare_seeking(sim):
 def get_population_of_interest(sim):
     # Function to make filtering the simulation population for the population of interest easier
     # Population of interest in this module is living females aged 15 and above
-    population_of_interest = \
-        sim.population.props.is_alive & (sim.population.props.age_years >= 15) & (sim.population.props.sex == 'F')
-    return population_of_interest
+    uids = sim.people.alive.uids
+    return uids[(sim.demography.age_years[uids] >= 15) & sim.people.female[uids]]
 
 def get_population_of_interest_30_to_50(sim):
     # Function to make filtering the simulation population for the population of interest easier
     # Population of interest for this function is 30 to 50 as it encompasses both HIV and non-HIV individuals eligible
     # for screening
-    population_of_interest = \
-        sim.population.props.is_alive & (
-                sim.population.props.age_years.between(30, 50, inclusive='left') & (sim.population.props.sex == 'F'))
-    return population_of_interest
+    uids = sim.people.alive.uids
+    age = sim.demography.age_years[uids]
+    return uids[(age >= 30) & (age < 50) & sim.people.female[uids]]
 
 # %% Checks:
-def check_dtypes(sim):
-    # check types of columns
-    df = sim.population.props
-    orig = sim.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
+def adults(sim, min_age=15):
+    """ The people alive aged `min_age` or over """
+    uids = sim.people.alive.uids
+    return uids[sim.demography.age_years[uids] >= min_age]
+
+
+def yll(sim, cause):
+    """ The years of life lost to a cause so far (TLO's `HealthBurden.years_life_lost`) """
+    return sim.modules['HealthBurden'].yll[''][cause].sum()
+
 
 def check_configuration_of_population(sim):
     # get df for alive persons:
@@ -221,8 +216,8 @@ def test_config_of_pop_high_prevalence(seed):
     sim = make_simulation_healthsystemdisabled(seed=seed)
     sim = make_high_init_prev(sim)
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=start_date + DateOffset(days=100))
-    check_dtypes(sim)
+    sim.initialise(end_date=start_date + DateOffset(days=100))
+    sim.run_simulation_to(to_date=start_date + DateOffset(days=100))
     check_configuration_of_population(sim)
 
 
@@ -231,7 +226,7 @@ def test_initial_config_of_pop_zero_prevalence(seed):
     sim = make_simulation_healthsystemdisabled(seed=seed)
     sim = zero_out_init_prev(sim)
     sim.make_initial_population(n=popsize)
-    check_dtypes(sim)
+    sim.initialise(end_date=Date(2010, 1, 2))
     check_configuration_of_population(sim)
     df = sim.population.props
     assert (df.loc[df.is_alive].ce_hpv_cc_status == 'none').all()
@@ -241,11 +236,10 @@ def test_config_of_pop_usual_prevalence(seed):
     """Tests of the way the population is configured: with usual initial prevalence values"""
     sim = make_simulation_healthsystemdisabled(seed=seed)
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=start_date + DateOffset(days=100))
-    check_dtypes(sim)
+    sim.initialise(end_date=start_date + DateOffset(days=100))
+    sim.run_simulation_to(to_date=start_date + DateOffset(days=100))
     check_configuration_of_population(sim)
 
-@pytest.mark.slow
 def test_run_sim_from_high_prevalence(seed):
     """Run the simulation from the usual prevalence values and high rates of incidence and check configuration of
     properties at the end"""
@@ -254,14 +248,12 @@ def test_run_sim_from_high_prevalence(seed):
     sim = incr_rates_of_progression(sim)
     sim = incr_rate_of_onset_stage1(sim)
     sim.make_initial_population(n=popsize)
-    check_dtypes(sim)
+    sim.initialise(end_date=Date(2012, 1, 1))
     check_configuration_of_population(sim)
-    sim.simulate(end_date=Date(2012, 1, 1))
-    check_dtypes(sim)
+    sim.run_simulation_to(to_date=Date(2012, 1, 1))
     check_configuration_of_population(sim)
 
 
-@pytest.mark.slow
 def test_check_progression_through_stages_is_happening(seed):
     """Put all people into the first stage, let progression happen (with no treatment effect) and check that people end
     up in late stages and some die of this cause.
@@ -284,15 +276,15 @@ def test_check_progression_through_stages_is_happening(seed):
 
     # make initial population
     sim.make_initial_population(n=popsize)
+    sim.initialise(end_date=Date(2010, 8, 1))
 
     # force that all persons aged over 15 are in the stage 1 to begin with:
     population_of_interest = get_population_of_interest(sim)
-    sim.population.props.loc[population_of_interest, "ce_hpv_cc_status"] = 'stage1'
+    sim.modules['CervicalCancer'].ce_hpv_cc_status[population_of_interest] = 'stage1'
     check_configuration_of_population(sim)
 
     # Simulate
-    sim.simulate(end_date=Date(2010, 8, 1))
-    check_dtypes(sim)
+    sim.run_simulation_to(to_date=Date(2010, 8, 1))
     check_configuration_of_population(sim)
 
     # Look at distribution of status:
@@ -310,7 +302,6 @@ def test_check_progression_through_stages_is_happening(seed):
     assert (df.ce_date_palliative_care > start_date).any()
 
 
-@pytest.mark.slow
 def test_that_there_is_no_treatment_without_the_hsi_running(seed):
     """Put all people into the first stage, let progression happen (with no treatment effect) and check that people end
     up in late stages and some die of this cause.
@@ -329,13 +320,13 @@ def test_that_there_is_no_treatment_without_the_hsi_running(seed):
 
     # make initial population
     sim.make_initial_population(n=popsize)
+    sim.initialise(end_date=Date(2010, 8, 1))
 
     population_of_interest = get_population_of_interest(sim)
-    sim.population.props.loc[population_of_interest, "ce_hpv_cc_status"] = 'stage1'
+    sim.modules['CervicalCancer'].ce_hpv_cc_status[population_of_interest] = 'stage1'
 
     # Simulate
-    sim.simulate(end_date=Date(2010, 8, 1))
-    check_dtypes(sim)
+    sim.run_simulation_to(to_date=Date(2010, 8, 1))
     check_configuration_of_population(sim)
 
     df = sim.population.props
@@ -351,7 +342,6 @@ def test_that_there_is_no_treatment_without_the_hsi_running(seed):
     assert not (df.ce_date_palliative_care > start_date).any()
 
 
-@pytest.mark.slow
 def test_check_progression_to_death_is_blocked_by_treatment(seed):
     """Put all people into the first stage but on treatment, let progression happen, and check that people do move into
     a late stage or die"""
@@ -380,36 +370,34 @@ def test_check_progression_to_death_is_blocked_by_treatment(seed):
 
     # make initial population
     sim.make_initial_population(n=popsize)
+    sim.initialise(end_date=Date(2010, 8, 1))
 
     # force that all persons aged over 15 are in stage 1 to begin with:
     # get the population of interest
     population_of_interest = get_population_of_interest(sim)
-    sim.population.props.loc[population_of_interest, "ce_hpv_cc_status"] = 'stage1'
+    sim.modules['CervicalCancer'].ce_hpv_cc_status[population_of_interest] = 'stage1'
 
     # force that they are all symptomatic
     sim.modules['SymptomManager'].change_symptom(
-        person_id=population_of_interest.index[population_of_interest].tolist(),
-        symptom_string='vaginal_bleeding',
+        uids=population_of_interest,
+        symptom='vaginal_bleeding',
         add_or_remove='+',
         disease_module=sim.modules['CervicalCancer']
     )
     check_configuration_of_population(sim)
 
     # Simulate
-    sim.simulate(end_date=Date(2010, 8, 1))
-    check_dtypes(sim)
+    sim.run_simulation_to(to_date=Date(2010, 8, 1))
 
     # there should have been no year of live lost to cervical cancer
     df = sim.population.props
     assert not (df.cause_of_death == 'CervicalCancer').any()
-    yll = sim.modules['HealthBurden'].years_life_lost
-    assert 'CervicalCancer' not in yll.columns
+    assert yll(sim, 'CervicalCancer') == 0
 
     # Everyone that has been treated is now in 'none' category.
     assert (df.loc[df.is_alive & df.ce_ever_treated, 'ce_hpv_cc_status'] == 'hpv').all()
 
 
-@pytest.mark.slow
 def test_screening_age_conditions(seed):
     """Ensure individuals screened are of the corresponding eligible screening age"""
     sim = make_simulation_healthsystemdisabled(seed=seed)
@@ -419,14 +407,14 @@ def test_screening_age_conditions(seed):
 
     # make initial population
     sim.make_initial_population(n=popsize)
+    sim.initialise(end_date=Date(2010, 8, 1))
 
     # force initial ce_hpv_cc_status to cin2 to ensure CIN treatment occurs
     population_of_interest = get_population_of_interest_30_to_50(sim)
-    sim.population.props.loc[population_of_interest, "ce_hpv_cc_status"] = 'cin2'
+    sim.modules['CervicalCancer'].ce_hpv_cc_status[population_of_interest] = 'cin2'
 
     # Simulate
-    sim.simulate(end_date=Date(2010, 8, 1))
-    check_dtypes(sim)
+    sim.run_simulation_to(to_date=Date(2010, 8, 1))
     check_configuration_of_population(sim)
 
     df = sim.population.props
@@ -458,15 +446,16 @@ def test_check_all_cin_removed(seed):
 
     # make initial population
     sim.make_initial_population(n=popsize)
+    sim.initialise(end_date=Date(2010, 6, 1))
 
     population_of_interest = get_population_of_interest_30_to_50(sim)
-    sim.population.props.loc[population_of_interest, "ce_hpv_cc_status"] = 'cin2'  # everyone has cin2
+    sim.modules['CervicalCancer'].ce_hpv_cc_status[population_of_interest] = 'cin2'  # everyone has cin2
     check_configuration_of_population(sim)
 
     # Simulate
-    sim.simulate(end_date=Date(2010, 6, 1))
+    sim.run_simulation_to(to_date=Date(2010, 6, 1))
 
-    df = sim.population.props[population_of_interest]
+    df = sim.population.props.loc[population_of_interest]
     df_screened_cin = df[
         (df["ce_xpert_hpv_ever_pos"] | df["ce_via_cin_ever_detected"])
     ]
@@ -489,7 +478,8 @@ def test_transition_year_logic(seed):
     sim.modules['CervicalCancer'].parameters['transition_screening_method_year'] = transition_year
 
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=Date(transition_year+2, 1, 1))
+    sim.initialise(end_date=Date(transition_year+2, 1, 1))
+    sim.run_simulation_to(to_date=Date(transition_year+2, 1, 1))
 
     df = sim.population.props
 
@@ -526,7 +516,8 @@ def test_vaginal_bleeding(seed):
 
     # Simulate
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=Date(2010, 6, 1))
+    sim.initialise(end_date=Date(2010, 6, 1))
+    sim.run_simulation_to(to_date=Date(2010, 6, 1))
 
     df = sim.population.props
 

@@ -1,3370 +1,834 @@
 """
-    This module schedules TB infection and natural history
-    It schedules TB treatment and follow-up appointments along with preventive therapy
-    for eligible people (HIV+ and paediatric contacts of active TB cases
+Tuberculosis: active disease (drug-susceptible or multi-drug resistant) by a yearly chance, self-cure, relapse,
+screening and testing (sputum, Xpert, x-ray, clinical), treatment and its follow-up, isoniazid preventive therapy
+(IPT), and deaths (as TLO's `tlo.methods.tb`). TB in people with HIV leads to AIDS, and AIDS-TB deaths, in Hiv.
 """
-from functools import reduce
-from pathlib import Path
-from typing import Optional
-
+import numpy as np
 import pandas as pd
+import starsim as ss
+from tlo import logging
 
-from tlo import Date, DateOffset, Module, Parameter, Property, Types, logging
-from tlo.analysis.utils import get_counts_by_sex_and_age_group
-from tlo.events import Event, IndividualScopeEventMixin, PopulationScopeEventMixin, RegularEvent
-from tlo.lm import LinearModel, LinearModelType, Predictor
-from tlo.methods import Metadata, hiv
-from tlo.methods.causes import Cause
+from tlo.core import Cause, Module, read_pars, resources
 from tlo.methods.dxmanager import DxTest
-from tlo.methods.hsi_event import HSI_Event
+from tlo.methods.hiv import REFERRED_FROM, SUPP, TB, Events, OnePassHSI, StatefulHSI, add_months, ages_ever, alive_now, run_test
 from tlo.methods.symptommanager import Symptom
-from tlo.util import parse_csv_values_for_columns_with_mixed_datatypes, random_date, read_csv_files
 
-logger = logging.getLogger(__name__)
+__all__ = ['Tb', 'DummyTbModule']
+
+logger = logging.getLogger('tlo.methods.tb')
 logger.setLevel(logging.INFO)
+
+TB_INF = ['uninfected', 'latent', 'active']
+STRAINS = ['none', 'ds', 'mdr']
+REGIMENS = ['none', 'tb_tx_adult', 'tb_tx_child', 'tb_retx_adult', 'tb_retx_child', 'tb_mdrtx']
+SYMPTOM_LIST = ['fever', 'respiratory_symptoms', 'fatigue', 'night_sweats'] # Those of active TB
+ACTIVE, LATENT = TB_INF.index('active'), TB_INF.index('latent')
 
 
 class Tb(Module):
-    """Set up the baseline population with TB prevalence"""
-
-    def __init__(self, name=None, run_with_checks=False):
-        super().__init__(name)
-
-        self.daly_wts = dict()
-        self.lm = dict()
-        self.footprints_for_consumables_required = dict()
-        self.symptom_list = {"fever", "respiratory_symptoms", "fatigue", "night_sweats"}
-        self.district_list = list()
-        self.item_codes_for_consumables_required = dict()
-
-        assert isinstance(run_with_checks, bool)
-        self.run_with_checks = run_with_checks
-
-        # tb outputs needed for calibration/
-        keys = ["date",
-                "num_new_active_tb",
-                "tbPrevLatent"
-                ]
-        # initialise empty dict with set keys
-        self.tb_outputs = {k: [] for k in keys}
-
-    INIT_DEPENDENCIES = {
-        "Demography",
-        "HealthSystem",
-        "Lifestyle",
-        "SymptomManager",
-        "Epi",
-    }
-
-    OPTIONAL_INIT_DEPENDENCIES = {"HealthBurden", "Hiv"}
-
-    METADATA = {
-        Metadata.DISEASE_MODULE,
-        Metadata.USES_SYMPTOMMANAGER,
-        Metadata.USES_HEALTHSYSTEM,
-        Metadata.USES_HEALTHBURDEN,
-        Metadata.REPORTS_DISEASE_NUMBERS
-    }
-
-    # Declare Causes of Death
-    CAUSES_OF_DEATH = {
-        "TB": Cause(gbd_causes="Tuberculosis", label="TB (non-AIDS)"),
-        "AIDS_TB": Cause(gbd_causes="HIV/AIDS", label="AIDS"),
-    }
-
-    CAUSES_OF_DISABILITY = {
-        "TB": Cause(gbd_causes="Tuberculosis", label="TB (non-AIDS)"),
-    }
-
-    # Declaration of the specific symptoms that this module will use
-    SYMPTOMS = {"fatigue", "night_sweats"}
-
-    PROPERTIES = {
-        # ------------------ natural history ------------------ #
-        "tb_inf": Property(
-            Types.CATEGORICAL,
-            categories=[
-                "uninfected",
-                "latent",
-                "active",
-            ],
-            description="tb status",
-        ),
-        "tb_strain": Property(
-            Types.CATEGORICAL,
-            categories=[
-                "none",
-                "ds",
-                "mdr",
-            ],
-            description="tb strain: drug-susceptible (ds) or multi-drug resistant (mdr)",
-        ),
-        "tb_date_latent": Property(
-            Types.DATE, "Date acquired tb infection (latent stage)"
-        ),
-        "tb_scheduled_date_active": Property(
-            Types.DATE, "Date active tb is scheduled to start"
-        ),
-        "tb_date_active": Property(Types.DATE, "Date active tb started"),
-        "tb_smear": Property(
-            Types.BOOL,
-            "smear positivity with active infection: False=negative, True=positive",
-        ),
-        # ------------------ testing status ------------------ #
-        "tb_date_tested": Property(Types.DATE, "Date of last tb test"),
-        "tb_diagnosed": Property(
-            Types.BOOL, "person has current diagnosis of active tb"
-        ),
-        "tb_date_diagnosed": Property(Types.DATE, "date most recent tb diagnosis"),
-        "tb_diagnosed_mdr": Property(
-            Types.BOOL, "person has current diagnosis of active mdr-tb"
-        ),
-        # ------------------ treatment status ------------------ #
-        "tb_on_treatment": Property(Types.BOOL, "on tb treatment regimen"),
-        "tb_date_treated": Property(
-            Types.DATE, "date most recent tb treatment started"
-        ),
-        "tb_treatment_regimen": Property(
-            Types.CATEGORICAL,
-            categories=[
-                "none",
-                "tb_tx_adult",
-                "tb_tx_child",
-                "tb_retx_adult",
-                "tb_retx_child",
-                "tb_mdrtx",
-            ],
-            description="current tb treatment regimen",
-        ),
-        "tb_ever_treated": Property(Types.BOOL, "if ever treated for active tb"),
-        "tb_treatment_failure": Property(Types.BOOL, "failed first line tb treatment"),
-        "tb_treated_mdr": Property(Types.BOOL, "on tb treatment MDR regimen"),
-        "tb_date_treated_mdr": Property(Types.DATE, "date tb MDR treatment started"),
-        "tb_on_ipt": Property(Types.BOOL, "if currently on ipt"),
-        "tb_date_ipt": Property(Types.DATE, "date ipt started"),
-    }
-
-    PARAMETERS = {
-        # ------------------ baseline population ------------------ #
-        "prop_mdr2010": Parameter(
-            Types.REAL,
-            "Proportion of active tb cases with multidrug resistance in 2010",
-        ),
-        # ------------------ workbooks ------------------ #
-        "who_incidence_estimates": Parameter(
-            Types.REAL, "WHO estimated active TB incidence per 100,000 population"
-        ),
-        "followup_times": Parameter(
-            Types.DATA_FRAME,
-            "times(weeks) tb treatment monitoring required after tx start",
-        ),
-        "tb_high_risk_distr": Parameter(Types.LIST, "list of ten high-risk districts"),
-        "ipt_coverage": Parameter(
-            Types.DATA_FRAME,
-            "national estimates of coverage of IPT in PLHIV and paediatric contacts",
-        ),
-        # ------------------ natural history ------------------ #
-        "incidence_active_tb_2010": Parameter(
-            Types.REAL, "incidence of active tb in 2010 in all ages"
-        ),
-        "rr_tb_child": Parameter(
-            Types.REAL, "relative risk of tb infection if under 16 years of age"
-        ),
-        "monthly_prob_relapse_tx_complete": Parameter(
-            Types.REAL, "monthly probability of relapse once treatment complete"
-        ),
-        "monthly_prob_relapse_tx_incomplete": Parameter(
-            Types.REAL, "monthly probability of relapse if treatment incomplete"
-        ),
-        "monthly_prob_relapse_2yrs": Parameter(
-            Types.REAL,
-            "monthly probability of relapse 2 years after treatment complete",
-        ),
-        "rr_relapse_hiv": Parameter(
-            Types.REAL, "relative risk of relapse for HIV-positive people"
-        ),
-        "rr_relapse_diabetes": Parameter(
-            Types.REAL, "relative risk of relapse for people with diabetes (treated/untreated)"
-        ),
-        # ------------------ active disease ------------------ #
-        "scaling_factor_WHO": Parameter(
-            Types.REAL,
-            "scaling factor applied to WHO estimates to account for the impact of interventions in place",
-        ),
-        "duration_active_disease_years": Parameter(
-            Types.REAL, "duration of active disease from onset to cure or death"
-        ),
-        # ------------------ clinical features ------------------ #
-        "prop_smear_positive": Parameter(
-            Types.REAL, "proportion of new active cases that will be smear-positive"
-        ),
-        "prop_smear_positive_hiv": Parameter(
-            Types.REAL, "proportion of hiv+ active tb cases that will be smear-positive"
-        ),
-        # ------------------ mortality ------------------ #
-        # untreated
-        "death_rate_smear_pos_untreated": Parameter(
-            Types.REAL,
-            "probability of death in smear-positive tb cases with untreated tb",
-        ),
-        "death_rate_smear_neg_untreated": Parameter(
-            Types.REAL,
-            "probability of death in smear-negative tb cases with untreated tb",
-        ),
-        # treated
-        "death_rate_child0_4_treated": Parameter(
-            Types.REAL, "probability of death in child aged 0-4 years with treated tb"
-        ),
-        "death_rate_child5_14_treated": Parameter(
-            Types.REAL, "probability of death in child aged 5-14 years with treated tb"
-        ),
-        "death_rate_adult_treated": Parameter(
-            Types.REAL, "probability of death in adult aged >=15 years with treated tb"
-        ),
-        "rr_death_diabetes": Parameter(
-            Types.REAL, "additional risk of death if person has diabetes (treated/untreated)"
-        ),
-        # timing
-        "death_timing_hiv_positive_min_months": Parameter(
-            Types.INT, "Minimum months to death for HIV positive patients"
-        ),
-        "death_timing_hiv_positive_max_months": Parameter(
-            Types.INT, "Maximum months to death for HIV positive patients"
-        ),
-        "death_timing_hiv_negative_min_months": Parameter(
-            Types.INT, "Minimum months to death for HIV negative patients"
-        ),
-        "death_timing_hiv_negative_max_months": Parameter(
-            Types.INT, "Maximum months to death for HIV negative patients"
-        ),
-        # ------------------ progression to active disease ------------------ #
-        "rr_tb_bcg": Parameter(
-            Types.REAL,
-            "relative risk of progression to active disease for children with BCG vaccine",
-        ),
-        "rr_tb_hiv": Parameter(
-            Types.REAL, "relative risk of progression to active disease for PLHIV"
-        ),
-        "rr_tb_aids": Parameter(
-            Types.REAL,
-            "relative risk of progression to active disease for PLHIV with AIDS",
-        ),
-        "rr_tb_art_adult": Parameter(
-            Types.REAL,
-            "relative risk of progression to active disease for adults with HIV on ART",
-        ),
-        "rr_tb_art_child": Parameter(
-            Types.REAL,
-            "relative risk of progression to active disease for adults with HIV on ART",
-        ),
-        "rr_tb_obese": Parameter(
-            Types.REAL, "relative risk of progression to active disease if obese"
-        ),
-        "rr_tb_diabetes": Parameter(
-            Types.REAL,
-            "relative risk of progression to active disease with any type diabetes",
-        ),
-        "rr_tb_alcohol": Parameter(
-            Types.REAL,
-            "relative risk of progression to active disease with heavy alcohol use",
-        ),
-        "rr_tb_smoking": Parameter(
-            Types.REAL, "relative risk of progression to active disease with smoking"
-        ),
-        "rr_ipt_adult": Parameter(
-            Types.REAL, "relative risk of active TB with IPT in adults"
-        ),
-        "rr_ipt_child": Parameter(
-            Types.REAL, "relative risk of active TB with IPT in children"
-        ),
-        "rr_ipt_adult_hiv": Parameter(
-            Types.REAL, "relative risk of active TB with IPT in adults with hiv"
-        ),
-        "rr_ipt_child_hiv": Parameter(
-            Types.REAL, "relative risk of active TB with IPT in children with hiv"
-        ),
-        "rr_ipt_art_adult": Parameter(
-            Types.REAL, "relative risk of active TB with IPT and ART in adults"
-        ),
-        "rr_ipt_art_child": Parameter(
-            Types.REAL, "relative risk of active TB with IPT and ART in children"
-        ),
-        # ------------------ diagnostic tests ------------------ #
-        "sens_xpert_smear_negative": Parameter(
-            Types.REAL, "sensitivity of Xpert test in smear negative TB cases"),
-        "sens_xpert_smear_positive": Parameter(
-            Types.REAL, "sensitivity of Xpert test in smear positive TB cases"),
-        "spec_xpert_smear_negative": Parameter(
-            Types.REAL, "specificity of Xpert test in smear negative TB cases"),
-        "spec_xpert_smear_positive": Parameter(
-            Types.REAL, "specificity of Xpert test in smear positive TB cases"),
-        "sens_sputum_smear_positive": Parameter(
-            Types.REAL,
-            "sensitivity of sputum smear microscopy in sputum positive cases",
-        ),
-        "spec_sputum_smear_positive": Parameter(
-            Types.REAL,
-            "specificity of sputum smear microscopy in sputum positive cases",
-        ),
-        "sens_clinical": Parameter(
-            Types.REAL, "sensitivity of clinical diagnosis in detecting active TB"
-        ),
-        "spec_clinical": Parameter(
-            Types.REAL, "specificity of clinical diagnosis in detecting TB"
-        ),
-        "sens_xray_smear_negative": Parameter(
-            Types.REAL, "sensitivity of x-ray diagnosis in smear negative TB cases"
-        ),
-        "sens_xray_smear_positive": Parameter(
-            Types.REAL, "sensitivity of x-ray diagnosis in smear positive TB cases"
-        ),
-        "spec_xray_smear_negative": Parameter(
-            Types.REAL, "specificity of x-ray diagnosis in smear negative TB cases"
-        ),
-        "spec_xray_smear_positive": Parameter(
-            Types.REAL, "specificity of x-ray diagnosis in smear positive TB cases"
-        ),
-        "sensitivity_sputum_test_smear_negative": Parameter(
-            Types.REAL, "Sensitivity of sputum test for smear negative cases"
-        ),
-        "specificity_sputum_test_smear_negative": Parameter(
-            Types.REAL, "Specificity of sputum test for smear negative cases"
-        ),
-        "sensitivity_culture_test": Parameter(
-            Types.REAL, "Sensitivity of culture test"
-        ),
-        "specificity_culture_test": Parameter(
-            Types.REAL, "Specificity of culture test"
-        ),
-        # ------------------ treatment success rates ------------------ #
-        "prob_tx_success_ds": Parameter(
-            Types.REAL, "Probability of treatment success for new and relapse TB cases"
-        ),
-        "prob_tx_success_mdr": Parameter(
-            Types.REAL, "Probability of treatment success for MDR-TB cases"
-        ),
-        "prob_tx_success_0_4": Parameter(
-            Types.REAL, "Probability of treatment success for children aged 0-4 years"
-        ),
-        "prob_tx_success_5_14": Parameter(
-            Types.REAL, "Probability of treatment success for children aged 5-14 years"
-        ),
-        # ------------------ testing rates ------------------ #
-        "rate_testing_general_pop": Parameter(
-            Types.REAL,
-            "rate of screening / testing per month in general population",
-        ),
-        "rate_testing_active_tb": Parameter(
-            Types.DATA_FRAME,
-            "rate of screening / testing per month in population with active tb",
-        ),
-        # ------------------ treatment regimens ------------------ #
-        "ds_treatment_length": Parameter(
-            Types.REAL,
-            "length of treatment for drug-susceptible tb (first case) in months",
-        ),
-        "ds_retreatment_length": Parameter(
-            Types.REAL,
-            "length of treatment for drug-susceptible tb (secondary case) in months",
-        ),
-        "mdr_treatment_length": Parameter(
-            Types.REAL, "length of treatment for mdr-tb in months"
-        ),
-        "prob_retained_ipt_6_months": Parameter(
-            Types.REAL,
-            "probability of being retained on IPT every 6 months if still eligible",
-        ),
-        "age_eligibility_for_ipt": Parameter(
-            Types.REAL,
-            "eligibility criteria (years of age) for IPT given to contacts of TB cases",
-        ),
-        "ipt_start_date": Parameter(
-            Types.INT,
-            "year from which IPT is available for paediatric contacts of diagnosed active TB cases",
-        ),
-        "first_line_test": Parameter(
-            Types.STRING,
-            "name of first test to be used for TB diagnosis"
-        ),
-        "second_line_test": Parameter(
-            Types.STRING,
-            "name of second test to be used for TB diagnosis"
-        ),
-        "number_high_risk_contacts":
-            Parameter(
-                Types.INT,
-                "number of high risk contacts given ipt"
-            ),
-        "data_end": Parameter(
-            Types.INT,
-            "last year for which data are available",
-        ),
-        "max_duration_ipt_continued_treatment_months": Parameter(
-            Types.INT,
-            "last year for which data are available",
-        ),
-        # todo check this
-        "prob_treatment_availability": Parameter(
-            Types.REAL,
-            "The average probability tb treatment available",
-        ),
-        "length_of_inpatient_stay_if_terminal": Parameter(
-            Types.LIST,
-            "length of inpatient stay for end-of-life TB patients. Minimum to maximum range.",
-        ),
-        "tb_healthseekingbehaviour_cap": Parameter(
-            Types.INT,
-            "number of repeat visits assumed for healthcare services",
-        ),
-        "odds_ratio_health_seeking_adults_fatigue": Parameter(
-            Types.REAL, "Odds ratio for health seeking in adults with fatigue"
-        ),
-        "odds_ratio_health_seeking_children_fatigue": Parameter(
-            Types.REAL, "Odds ratio for health seeking in children with fatigue"
-        ),
-        "odds_ratio_health_seeking_adults_night_sweats": Parameter(
-            Types.REAL, "Odds ratio for health seeking in adults with night sweats"
-        ),
-        "odds_ratio_health_seeking_children_night_sweats": Parameter(
-            Types.REAL, "Odds ratio for health seeking in children with night sweats"
-        ),
-        # ------------------ age thresholds ------------------ #
-        "age_threshold_adult_years": Parameter(
-            Types.INT, "Age threshold for adult classification"
-        ),
-        "age_threshold_ipt_dispensation": Parameter(
-            Types.INT, "Age threshold for IPT dispensation regimine"
-        ),
-        "age_threshold_infant_years": Parameter(
-            Types.INT, "Age threshold for infant/under-5 classification"
-        ),
-        # ------------------ scheduling intervals ------------------ #
-        "screening_scheduling_window_months": Parameter(
-            Types.INT, "Window for screening scheduling if selected for general screening in months"
-        ),
-        "ipt_scheduling_window_child_of_tb_mother_days": Parameter(
-            Types.INT, "Scheduling window for IPT in days for child of a mother with tb"
-        ),
-        "min_days_symptomatic_required_for_screening": Parameter(
-            Types.INT, "Minimum days required to be symptomatic for screening"
-        ),
-        "tb_min_days_between_tests": Parameter(
-            Types.INT, "Min days between TB tests"
-        ),
-        "hv_min_days_between_tests": Parameter(
-            Types.INT, "Min days between HIV tests"
-        ),
-        "xray_scheduling_weeks_level2": Parameter(
-            Types.INT, "Scheduling interval for level2 X-rays in weeks if consumables not available in level 1b"
-        ),
-        "TbActiveCasePoll_frequency_years": Parameter(
-            Types.INT, "Frequency of TbActiveCasePoll in years"
-        ),
-        "TbActiveEvent_frequency_days": Parameter(
-            Types.INT, "Frequency of TbActiveEvent in days"
-        ),
-        "TbSelfCureEvent_frequency_months": Parameter(
-            Types.INT, "Frequency of TbSelfCureEvent in years"
-        ),
-        "TbRegularEvents_frequency_months": Parameter(
-            Types.INT, "Frequency of TbRegularEvents in months"
-        ),
-        "relapse_early_late_cutoff_years": Parameter(
-            Types.INT, "Cut off between early and late relapse in years for which risk of relapse changes"
-        ),
-        "ipt_reevaluate_continuation_frequency_months": Parameter(
-            Types.INT, "Frequency to re-evaluate continuation of IPT in months"
-        ),
-        "active_disease_duration_months": Parameter(
-            Types.INT, "Duration for active disease monitoring in months"
-        ),
-        "follow_up_interval_months": Parameter(
-            Types.INT, "Follow-up interval in months"
-        ),
-        "treatment_retry_weeks": Parameter(
-            Types.INT, "Interval for treatment retry in weeks"
-        ),
-        "ipt_scheduling_delay_days_min": Parameter(
-            Types.INT, "Delay for ipt treatment HSI in days min"
-        ),
-        "ipt_scheduling_delay_days_max": Parameter(
-            Types.INT, "Delay for appointments in days max"
-        ),
-        "xpert_appointment_delay_days": Parameter(
-            Types.INT, "Delay for appointments in days"
-        ),
-        "mdr_level2_appt_delay_days": Parameter(
-            Types.INT, "Delay for MDR level 2 appointments in days"
-        ),
-        "screening_appointment_window_days": Parameter(
-            Types.INT, "Appointment window for TB screening in days"
-        ),
-        "ipt_appointment_window_days": Parameter(
-            Types.INT, "Appointment window for IPT in days"
-        ),
-        "number_doses_3hp_per_dispensation": Parameter(
-            Types.INT, "Number of 3hp doses per dispensation",
-        ),
-        "number_doses_ipt_per_dispensation": Parameter(
-            Types.INT, "Number of ipt doses per dispensation",
-        ),
-        # ------------------ scale-up parameters for scenario analysis ------------------ #
-        "type_of_scaleup": Parameter(
-            Types.STRING, "argument to determine type scale-up of program which will be implemented, "
-                          "can be 'none', 'target' or 'max'",
-        ),
-        "scaleup_start_year": Parameter(
-            Types.INT,
-            "the year when the scale-up starts (it will occur on 1st January of that year)"
-        ),
-        "scaleup_parameters": Parameter(
-            Types.DATA_FRAME,
-            "the parameters and values changed in scenario analysis"
-        )
-    }
-
-    def read_parameters(self, resourcefilepath: Optional[Path]=None):
-        """
-        * 1) Reads the ResourceFiles
-        * 2) Declares the DALY weights
-        * 3) Declares the Symptoms
-        """
-
-        # 1) Read the ResourceFiles
-        workbook = read_csv_files(resourcefilepath/"ResourceFile_TB", files=None)
-        self.load_parameters_from_dataframe(workbook["parameters"])
-
-        p = self.parameters
-
-        # assume cases distributed equally across districts
-        p["who_incidence_estimates"] = workbook["WHO_activeTB2023"]
-
-        # use NTP reported treatment rates as testing rates (perfect referral)
-        p["rate_testing_active_tb"] = workbook["NTP2019"]
-        p["followup_times"] = workbook["followup"]
-
-        # if using national-level model, include all districts in IPT coverage
-        # p['tb_high_risk_distr'] = workbook['IPTdistricts']
-        p["tb_high_risk_distr"] = workbook["all_districts"]
-
-        p["ipt_coverage"] = workbook["ipt_coverage"]
-
-        self.district_list = (
-            self.sim.modules["Demography"]
-            .parameters["pop_2010"]["District"]
-            .unique()
-            .tolist()
-        )
-
-        # load parameters for scale-up projections
-        p['scaleup_parameters'] = workbook["scaleup_parameters"]
-
-        # 2) Get the DALY weights
-        if "HealthBurden" in self.sim.modules.keys():
-            # HIV-negative
-            # Drug-susceptible tuberculosis, not HIV infected
-            self.daly_wts["daly_tb"] = self.sim.modules["HealthBurden"].get_daly_weight(
-                0
-            )
-            # multi-drug resistant tuberculosis, not HIV infected
-            self.daly_wts["daly_mdr_tb"] = self.sim.modules[
-                "HealthBurden"
-            ].get_daly_weight(1)
-
-            # HIV-positive
-            # Drug-susceptible Tuberculosis, HIV infected without anaemia
-            self.daly_wts["daly_tb_hiv"] = self.sim.modules[
-                "HealthBurden"
-            ].get_daly_weight(7)
-            # Multi-drug resistant Tuberculosis, HIV infected and anemia, moderate
-            self.daly_wts["daly_mdr_tb_hiv"] = self.sim.modules[
-                "HealthBurden"
-            ].get_daly_weight(9)
-
-        # 3) Declare the Symptoms
-        # additional healthcare-seeking behaviour with these symptoms
-        self.sim.modules["SymptomManager"].register_symptom(
-            Symptom(
-                name="fatigue",
-                odds_ratio_health_seeking_in_adults=p["odds_ratio_health_seeking_adults_fatigue"],
-                odds_ratio_health_seeking_in_children=p["odds_ratio_health_seeking_children_fatigue"],
-            )
-        )
-
-        self.sim.modules["SymptomManager"].register_symptom(
-            Symptom(
-                name="night_sweats",
-                odds_ratio_health_seeking_in_adults=p["odds_ratio_health_seeking_adults_night_sweats"],
-                odds_ratio_health_seeking_in_children=p["odds_ratio_health_seeking_children_night_sweats"],
-            )
-        )
-
-    def pre_initialise_population(self):
-        """Do things required before the population is created
-        * Build the LinearModels"""
-        self._build_linear_models()
-
-    def _build_linear_models(self):
-        """Establish the Linear Models"""
-
-        p = self.parameters
-
-        # risk of active tb
-        predictors = [
-            Predictor("age_years").when("<=15", p["rr_tb_child"]),
-            # -------------- LIFESTYLE -------------- #
-            Predictor().when(
-                'va_bcg_all_doses &'
-                '(hv_inf == False) &'
-                '(age_years <10)',
-                p["rr_tb_bcg"]  # child with bcg
-            ),
-            Predictor("li_bmi").when(">=4", p["rr_tb_obese"]),
-            Predictor("li_ex_alc").when(True, p["rr_tb_alcohol"]),
-            Predictor("li_tob").when(True, p["rr_tb_smoking"]),
-            # -------------- IPT -------------- #
-            Predictor().when(
-                '~hv_inf &'
-                'tb_on_ipt & '
-                'age_years <= 15',
-                p["rr_ipt_child"]),  # hiv- child on ipt
-            Predictor().when(
-                '~hv_inf &'
-                'tb_on_ipt & '
-                'age_years > 15',
-                p["rr_ipt_adult"]),  # hiv- adult on ipt
-            # -------------- PLHIV -------------- #
-            Predictor("hv_inf").when(True, p["rr_tb_hiv"]),
-            Predictor("sy_aids_symptoms").when(">0", p["rr_tb_aids"]),
-            # on ART, no IPT
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "on_VL_suppressed") &'
-                '~tb_on_ipt & '
-                'age_years <= 15',
-                p["rr_tb_art_child"]),  # hiv+ child on ART
-            Predictor().when(
-                'hv_inf & '
-                '(hv_art == "on_VL_suppressed") &'
-                '~tb_on_ipt & '
-                'age_years > 15',
-                p["rr_tb_art_adult"]),  # hiv+ adult on ART
-            # on ART, on IPT
-            Predictor().when(
-                'tb_on_ipt & '
-                'hv_inf & '
-                'age_years <= 15 &'
-                '(hv_art == "on_VL_suppressed")',
-                (p["rr_tb_art_child"] * p["rr_ipt_art_child"]),  # hiv+ child on ART+IPT
-            ),
-            Predictor().when(
-                'tb_on_ipt & '
-                'hv_inf & '
-                'age_years > 15 &'
-                '(hv_art == "on_VL_suppressed")',
-                (p["rr_tb_art_adult"] * p["rr_ipt_art_adult"]),  # hiv+ adult on ART+IPT
-            ),
-            # not on ART, on IPT
-            Predictor().when(
-                'tb_on_ipt & '
-                'hv_inf & '
-                'age_years <= 15 &'
-                '(hv_art != "on_VL_suppressed")',
-                p["rr_ipt_child_hiv"],  # hiv+ child IPT only
-            ),
-            Predictor().when(
-                'tb_on_ipt & '
-                'hv_inf & '
-                'age_years > 15 &'
-                '(hv_art != "on_VL_suppressed")',
-                p["rr_ipt_adult_hiv"],  # hiv+ adult IPT only
-            ),
-        ]
-        conditional_predictors = [
-            Predictor("nc_diabetes").when(True, p['rr_tb_diabetes']),
-        ] if "CardioMetabolicDisorders" in self.sim.modules else []
-
-        self.lm["active_tb"] = LinearModel.multiplicative(
-            *(predictors + conditional_predictors))
-
-        # risk of relapse <2 years following treatment
-        predictors = [
-            Predictor("hv_inf").when(True, p["rr_relapse_hiv"]),
-            Predictor("tb_treatment_failure")
-            .when(True, (p["monthly_prob_relapse_tx_incomplete"] / p["monthly_prob_relapse_tx_complete"])),
-            Predictor().when(
-                'tb_on_ipt & '
-                'age_years <= 15',
-                p["rr_ipt_child"]),
-            Predictor().when(
-                'tb_on_ipt & '
-                'age_years > 15',
-                p["rr_ipt_adult"]),
-        ]
-
-        conditional_predictors = [
-            Predictor("nc_diabetes").when(True, p['rr_relapse_diabetes']),
-        ] if "CardioMetabolicDisorders" in self.sim.modules else []
-
-        self.lm["risk_relapse_early"] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p["monthly_prob_relapse_tx_complete"],
-            *(predictors + conditional_predictors))
-
-        # risk of relapse if >=2 years post treatment
-        self.lm["risk_relapse_late"] = LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            p["monthly_prob_relapse_2yrs"],
-            Predictor("hv_inf").when(True, p["rr_relapse_hiv"]),
-            Predictor().when(
-                'tb_on_ipt & '
-                'age_years <= 15',
-                p["rr_ipt_child"]),
-            Predictor().when(
-                'tb_on_ipt & '
-                'age_years > 15',
-                p["rr_ipt_adult"]),
-        )
-
-        # probability of death
-        predictors = [
-            Predictor().when(
-                "(tb_on_treatment == True) & "
-                "(age_years <=4)",
-                p["death_rate_child0_4_treated"],
-            ),
-            Predictor().when(
-                "(tb_on_treatment == True) & "
-                "(age_years <=14)",
-                p["death_rate_child5_14_treated"],
-            ),
-            Predictor().when(
-                "(tb_on_treatment == True) & "
-                "(age_years >=15)",
-                p["death_rate_adult_treated"],
-            ),
-            Predictor().when(
-                "(tb_on_treatment == False) & "
-                "(tb_smear == True)",
-                p["death_rate_smear_pos_untreated"],
-            ),
-            Predictor().when(
-                "(tb_on_treatment == False) & "
-                "(tb_smear == False)",
-                p["death_rate_smear_neg_untreated"],
-            ),
-        ]
-
-        conditional_predictors = [
-            Predictor("nc_diabetes").when(True, p['rr_death_diabetes']),
-        ] if "CardioMetabolicDisorders" in self.sim.modules else []
-
-        self.lm["death_rate"] = LinearModel.multiplicative(
-            *(predictors + conditional_predictors))
-
-    def send_for_screening_general(self, population):
-
-        df = population.props
-        p = self.parameters
-        rng = self.rng
-
-        random_draw = rng.random_sample(size=len(df))
-
-        # randomly select some individuals for screening and testing
-        # this may include some newly infected active tb cases (that's fine)
-        screen_idx = df.index[
-            df.is_alive
-            & ~df.tb_diagnosed
-            & ~df.tb_on_treatment
-            & (random_draw < p["rate_testing_general_pop"])
-            ]
-
-        for person in screen_idx:
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_ScreeningAndRefer(person_id=person, module=self),
-                topen=random_date(
-                    self.sim.date,
-                    self.sim.date + DateOffset(months=p["screening_scheduling_window_months"]),
-                    self.rng
-                ),
-                tclose=None,
-                priority=0,
-            )
-
-    def select_tb_test(self, person_id):
-
-        df = self.sim.population.props
-        p = self.parameters
-        person = df.loc[person_id]
-
-        # xpert tests limited to 60% coverage
-        # if selected test is xpert, check for availability
-        # give sputum smear as back-up
-        # assume sputum smear always available
-
-        # previously diagnosed/treated or hiv+ -> xpert
-        if person["tb_ever_treated"] or person["hv_diagnosed"] or (p["first_line_test"] == 'xpert'):
-            return "xpert"
-        else:
-            return "sputum"
-
-    def get_consumables_for_dx_and_tx(self):
-        p = self.parameters
-        # consumables = self.sim.modules["HealthSystem"].parameters["Consumables"]
-        hs = self.sim.modules["HealthSystem"]
-
-        # TB Sputum smear test
-        # assume that if smear-positive, sputum smear test is 100% specific and sensitive
-        self.item_codes_for_consumables_required['sputum_test'] = hs.get_item_code_from_item_name("ZN Stain")
-        self.item_codes_for_consumables_required['sputum_container'] = hs.get_item_code_from_item_name(
-            "Sputum container")
-        self.item_codes_for_consumables_required['slides'] = hs.get_item_code_from_item_name(
-            "Microscope slides, lime-soda-glass, pack of 50")
-        self.item_codes_for_consumables_required['gloves'] = hs.get_item_code_from_item_name(
-            "Disposables gloves, powder free, 100 pieces per box")
-
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            tb_sputum_test_smear_positive=DxTest(
-                property='tb_inf',
-                target_categories=["active"],
-                sensitivity=p["sens_sputum_smear_positive"],
-                specificity=p["spec_sputum_smear_positive"],
-                item_codes=self.item_codes_for_consumables_required['sputum_test'],
-                optional_item_codes=[self.item_codes_for_consumables_required['sputum_container'],
-                                     self.item_codes_for_consumables_required['slides'],
-                                     self.item_codes_for_consumables_required['gloves']]
-            )
-        )
-        self.sim.modules['HealthSystem'].dx_manager.register_dx_test(
-            tb_sputum_test_smear_negative=DxTest(
-                property='tb_inf',
-                target_categories=["active"],
-                sensitivity=p["sensitivity_sputum_test_smear_negative"],
-                specificity=p["specificity_sputum_test_smear_negative"],
-                item_codes=self.item_codes_for_consumables_required['sputum_test'],
-                optional_item_codes=[self.item_codes_for_consumables_required['sputum_container'],
-                                     self.item_codes_for_consumables_required['slides'],
-                                     self.item_codes_for_consumables_required['gloves']]
-            )
-        )
-
-        # TB GeneXpert
-        self.item_codes_for_consumables_required['xpert_test'] = \
-            hs.get_item_code_from_item_name("Xpert")
-
-        # sensitivity/specificity set for smear status of cases
-        self.sim.modules["HealthSystem"].dx_manager.register_dx_test(
-            tb_xpert_test_smear_positive=DxTest(
-                property="tb_inf",
-                target_categories=["active"],
-                sensitivity=p["sens_xpert_smear_positive"],
-                specificity=p["spec_xpert_smear_positive"],
-                item_codes=self.item_codes_for_consumables_required['xpert_test'],
-                optional_item_codes=[self.item_codes_for_consumables_required['sputum_container'],
-                                     self.item_codes_for_consumables_required['slides'],
-                                     self.item_codes_for_consumables_required['gloves']]
-            )
-        )
-        self.sim.modules["HealthSystem"].dx_manager.register_dx_test(
-            tb_xpert_test_smear_negative=DxTest(
-                property="tb_inf",
-                target_categories=["active"],
-                sensitivity=p["sens_xpert_smear_negative"],
-                specificity=p["spec_xpert_smear_negative"],
-                item_codes=self.item_codes_for_consumables_required['xpert_test'],
-                optional_item_codes=[self.item_codes_for_consumables_required['sputum_container'],
-                                     self.item_codes_for_consumables_required['slides'],
-                                     self.item_codes_for_consumables_required['gloves']]
-            )
-        )
-
-        # TB Chest x-ray
-        self.item_codes_for_consumables_required['chest_xray'] = hs.get_item_code_from_item_name("X-ray")
-        self.item_codes_for_consumables_required['lead_apron'] = hs.get_item_code_from_item_name(
-            "Lead rubber x-ray protective aprons up to 150kVp 0.50mm_each_CMST")
-
-        # sensitivity/specificity set for smear status of cases
-        self.sim.modules["HealthSystem"].dx_manager.register_dx_test(
-            tb_xray_smear_positive=DxTest(
-                property="tb_inf",
-                target_categories=["active"],
-                sensitivity=p["sens_xray_smear_positive"],
-                specificity=p["spec_xray_smear_positive"],
-                item_codes=self.item_codes_for_consumables_required['chest_xray'],
-                optional_item_codes=self.item_codes_for_consumables_required['lead_apron']
-            )
-        )
-        self.sim.modules["HealthSystem"].dx_manager.register_dx_test(
-            tb_xray_smear_negative=DxTest(
-                property="tb_inf",
-                target_categories=["active"],
-                sensitivity=p["sens_xray_smear_negative"],
-                specificity=p["spec_xray_smear_negative"],
-                item_codes=self.item_codes_for_consumables_required['chest_xray'],
-                optional_item_codes=self.item_codes_for_consumables_required['lead_apron']
-            )
-        )
-
-        # TB clinical diagnosis
-        self.sim.modules["HealthSystem"].dx_manager.register_dx_test(
-            tb_clinical=DxTest(
-                property="tb_inf",
-                target_categories=["active"],
-                sensitivity=p["sens_clinical"],
-                specificity=p["spec_clinical"],
-                item_codes=[]
-            )
-        )
-
-        # TB Culture
-        self.item_codes_for_consumables_required['culture_test'] = \
-            hs.get_item_code_from_item_name("MGIT960 Culture and DST")
-
-        # sensitivity/specificity set for smear status of cases
-        self.sim.modules["HealthSystem"].dx_manager.register_dx_test(
-            tb_culture_test=DxTest(
-                property="tb_inf",
-                target_categories=["active"],
-                sensitivity=p["sensitivity_culture_test"],
-                specificity=p["specificity_culture_test"],
-                item_codes=self.item_codes_for_consumables_required['culture_test']
-            )
-        )
-
-        # 4) -------- Define the treatment options --------
-        # treatment supplied as full kits for duration of treatment
-        # adult treatment - primary
-        self.item_codes_for_consumables_required['tb_tx_adult'] = \
-            hs.get_item_code_from_item_name("Cat. I & III Patient Kit A")
-
-        # child treatment - primary
-        self.item_codes_for_consumables_required['tb_tx_child'] = \
-            hs.get_item_code_from_item_name("Cat. I & III Patient Kit B")
-
-        # adult treatment - secondary
-        self.item_codes_for_consumables_required['tb_retx_adult'] = \
-            hs.get_item_code_from_item_name("Cat. II Patient Kit A1")
-
-        # child treatment - secondary
-        self.item_codes_for_consumables_required['tb_retx_child'] = \
-            hs.get_item_code_from_item_name("Cat. II Patient Kit A2")
-
-        # mdr treatment
-        self.item_codes_for_consumables_required['tb_mdrtx'] = \
-            hs.get_item_code_from_item_name("Treatment: second-line drugs")
-
-        # ipt
-        self.item_codes_for_consumables_required['tb_ipt'] = \
-            hs.get_item_code_from_item_name("Isoniazid/Pyridoxine, tablet 300 mg")
-
-        # 3hp
-        self.item_codes_for_consumables_required['tb_3HP'] = \
-            hs.get_item_code_from_item_name("Isoniazid/Rifapentine")
-
-    def initialise_population(self, population):
-
-        df = population.props
-        p = self.parameters
-
-        # if HIV is not registered, create a dummy property
-        if "Hiv" not in self.sim.modules:
-            population.make_test_property("hv_inf", Types.BOOL)
-            population.make_test_property("sy_aids_symptoms", Types.INT)
-            population.make_test_property("hv_art", Types.STRING)
-
-            df["hv_inf"] = False
-            df["sy_aids_symptoms"] = 0
-            df["hv_art"] = "not"
-
-        # Set our property values for the initial population
-        df["tb_inf"].values[:] = "uninfected"
-        df["tb_strain"].values[:] = "none"
-
-        df["tb_date_latent"] = pd.NaT
-        df["tb_scheduled_date_active"] = pd.NaT
-        df["tb_date_active"] = pd.NaT
-        df["tb_smear"] = False
-
-        # ------------------ testing status ------------------ #
-        df["tb_date_tested"] = pd.NaT
-        df["tb_diagnosed"] = False
-        df["tb_date_diagnosed"] = pd.NaT
-        df["tb_diagnosed_mdr"] = False
-
-        # ------------------ treatment status ------------------ #
-        df["tb_on_treatment"] = False
-        df["tb_date_treated"] = pd.NaT
-        df["tb_treatment_regimen"].values[:] = "none"
-        df["tb_ever_treated"] = False
-        df["tb_treatment_failure"] = False
-
-        df["tb_on_ipt"] = False
-        df["tb_date_ipt"] = pd.NaT
-
-        # # ------------------ infection status ------------------ #
-        # WHO estimates of active TB for 2010 to get infected initial population
-        # don't need to scale or include treated proportion as no-one on treatment yet
-        inc_estimates = p["who_incidence_estimates"]
-        incidence_year = (inc_estimates.loc[
-            (inc_estimates.year == self.sim.date.year), "incidence_per_100k"
-        ].values[0]) / 100_000
-
-        incidence_year = incidence_year * p["scaling_factor_WHO"]
-
-        self.assign_active_tb(
-            population,
-            strain="ds",
-            incidence=incidence_year)
-
-        self.assign_active_tb(
-            population,
-            strain="mdr",
-            incidence=incidence_year * p['prop_mdr2010'])
-
-    def initialise_simulation(self, sim):
-        """
-        * 1) Schedule the regular TB events
-        * 2) schedule logging
-        * 3) Define the DxTests and treatment options
-        """
-
-        # 1) Regular events
-        sim.schedule_event(TbActiveEvent(self), sim.date)
-        sim.schedule_event(TbRegularEvents(self), sim.date)
-        sim.schedule_event(TbSelfCureEvent(self), sim.date)
-        sim.schedule_event(
-            TbActiveCasePoll(self),
-            sim.date + DateOffset(years=self.parameters["TbActiveCasePoll_frequency_years"])
-        )
-
-        # 2) log at the end of the year
-        # Optional: Schedule the scale-up of programs
-        if self.parameters["type_of_scaleup"] != 'none':
-            scaleup_start_date = Date(self.parameters["scaleup_start_year"], 1, 1)
-            assert scaleup_start_date >= self.sim.start_date, f"Date {scaleup_start_date} is before simulation starts."
-            sim.schedule_event(TbScaleUpEvent(self), scaleup_start_date)
-
-        # 2) log at the end of the year
-        sim.schedule_event(TbLoggingEvent(self), sim.date + DateOffset(years=1))
-
-        # 3) Define the DxTests and get the consumables required
-        self.get_consumables_for_dx_and_tx()
-
-        # 4) (Optionally) Schedule the event to check the configuration of all properties
-        if self.run_with_checks:
-            sim.schedule_event(
-                TbCheckPropertiesEvent(self), sim.date + pd.DateOffset(months=1)
-            )
-
-        # 5) send some baseline population for screening
-        self.send_for_screening_general(
-            sim.population
-        )
-
-    def update_parameters_for_program_scaleup(self):
-        """ options for program scale-up are 'target' or 'max' """
-        p = self.parameters
-        scaled_params_workbook = p["scaleup_parameters"]
-        for col in scaled_params_workbook.columns:
-            scaled_params_workbook[col] = scaled_params_workbook[col].apply(
-                parse_csv_values_for_columns_with_mixed_datatypes
-            )
-
-        if p['type_of_scaleup'] == 'target':
-            scaled_params = scaled_params_workbook.set_index('parameter_name')['value'].to_dict()
-        else:
-            scaled_params = scaled_params_workbook.set_index('parameter_name')['prior_max'].to_dict()
-
-        # scale-up TB program
-        # use NTP treatment rates
-        p["rate_testing_active_tb"]["treatment_coverage"] = scaled_params["tb_treatment_coverage"]
-
-        # increase tb treatment success rates
-        p["prob_tx_success_ds"] = scaled_params["tb_prob_tx_success_ds"]
-        p["prob_tx_success_mdr"] = scaled_params["tb_prob_tx_success_mdr"]
-        p["prob_tx_success_0_4"] = scaled_params["tb_prob_tx_success_0_4"]
-        p["prob_tx_success_5_14"] = scaled_params["tb_prob_tx_success_5_14"]
-
-        # change first-line testing for TB to xpert
-        p["first_line_test"] = scaled_params["first_line_test"]
-        p["second_line_test"] = scaled_params["second_line_test"]
-
-        # increase coverage of IPT
-        p["ipt_coverage"]["coverage_plhiv"] = scaled_params["ipt_coverage_plhiv"]
-        p["ipt_coverage"]["coverage_paediatric"] = scaled_params["ipt_coverage_paediatric"]
-
-        # update exising linear models to use new scaled-up paramters
-        self._build_linear_models()
-
-    def on_birth(self, mother_id, child_id):
-        """Initialise properties for a newborn individual
-        allocate IPT for child if mother diagnosed with TB
-        """
-
-        df = self.sim.population.props
-        now = self.sim.date
-
-        df.at[child_id, "tb_inf"] = "uninfected"
-        df.at[child_id, "tb_strain"] = "none"
-
-        df.at[child_id, "tb_date_latent"] = pd.NaT
-        df.at[child_id, "tb_scheduled_date_active"] = pd.NaT
-        df.at[child_id, "tb_date_active"] = pd.NaT
-        df.at[child_id, "tb_smear"] = False
-
-        # ------------------ testing status ------------------ #
-        df.at[child_id, "tb_date_tested"] = pd.NaT
-
-        df.at[child_id, "tb_diagnosed"] = False
-        df.at[child_id, "tb_date_diagnosed"] = pd.NaT
-        df.at[child_id, "tb_diagnosed_mdr"] = False
-
-        # ------------------ treatment status ------------------ #
-        df.at[child_id, "tb_on_treatment"] = False
-        df.at[child_id, "tb_date_treated"] = pd.NaT
-        df.at[child_id, "tb_treatment_regimen"] = "none"
-        df.at[child_id, "tb_treatment_failure"] = False
-        df.at[child_id, "tb_ever_treated"] = False
-
-        df.at[child_id, "tb_on_ipt"] = False
-        df.at[child_id, "tb_date_ipt"] = pd.NaT
-
-        if "Hiv" not in self.sim.modules:
-            df.at[child_id, "hv_inf"] = False
-            df.at[child_id, "sy_aids_symptoms"] = 0
-            df.at[child_id, "hv_art"] = "not"
-
-        # Not interested in whether true or direct birth
-        # give IPT to child of TB diagnosed mother if 2014 or later
-        if df.at[abs(mother_id), "tb_diagnosed"] and (now.year >= self.parameters["ipt_start_date"]):
-            event = HSI_Tb_Start_or_Continue_Ipt(self, person_id=child_id)
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                event,
-                priority=1,
-                topen=now,
-                tclose=now + DateOffset(days=self.parameters["ipt_scheduling_window_child_of_tb_mother_days"]),
-            )
-
-    def report_daly_values(self):
-        """
-        This must send back a pd.Series or pd.DataFrame that reports on the average daly-weights that have been
-        experienced by persons in the previous month. Only rows for alive-persons must be returned.
-        The names of the series of columns is taken to be the label of the cause of this disability.
-        It will be recorded by the healthburden module as <ModuleName>_<Cause>.
-        """
-        df = self.sim.population.props  # shortcut to population properties dataframe
-
-        # to avoid errors when hiv module not running
-        df_tmp = df.loc[df.is_alive]
-        health_values = pd.Series(0.0, index=df_tmp.index, dtype=float)
-
-        # hiv-negative
-        health_values.loc[
-            (df_tmp.tb_inf == "active")
-            & (df_tmp.tb_strain == "ds")
-            & ~df_tmp.hv_inf
-            ] = self.daly_wts["daly_tb"]
-
-        health_values.loc[
-            (df_tmp.tb_inf == "active")
-            & (df_tmp.tb_strain == "mdr")
-            & ~df_tmp.hv_inf
-            ] = self.daly_wts["daly_tb"]
-
-        # hiv-positive
-        health_values.loc[
-            (df_tmp.tb_inf == "active")
-            & (df_tmp.tb_strain == "ds")
-            & df_tmp.hv_inf
-            ] = self.daly_wts["daly_tb_hiv"]
-
-        health_values.loc[
-            (df_tmp.tb_inf == "active")
-            & (df_tmp.tb_strain == "mdr")
-            & df_tmp.hv_inf
-            ] = self.daly_wts["daly_mdr_tb_hiv"]
-
-        return health_values.loc[df.is_alive]
-
-    def report_summary_stats(self):
-        # This reports age- and sex-specific prevalence of active TB for all individuals
-        df = self.sim.population.props
-        number_by_age_group_sex = get_counts_by_sex_and_age_group(df, 'tb_inf', 'active')
-        return {'number_with_active_tb': number_by_age_group_sex}
-
-    def calculate_untreated_proportion(self, population, strain):
-        """
-        calculate the proportion of active TB cases not on correct treatment
-        if mdr-tb and on first-line treatment, count case as untreated
-        they will continue to contribute to transmission
-        """
-        df = population.props
-
-        # sum active tb cases
-        num_active_tb_cases = len(df[(df.tb_inf == "active") &
-                                     (df.tb_strain == strain) &
-                                     df.is_alive])
-
-        # sum treated active tb cases
-        # if mdr-tb must be on mdr treatment, otherwise consider as untreated case
-        if strain == "mdr":
-            num_treated_tb_cases = len(df[(df.tb_inf == "active") &
-                                          (df.tb_strain == strain) &
-                                          df.tb_on_treatment &
-                                          (df.tb_treatment_regimen == "tb_mdrtx") &
-                                          df.is_alive])
-        else:
-            num_treated_tb_cases = len(df[(df.tb_inf == "active") &
-                                          (df.tb_strain == strain) &
-                                          df.tb_on_treatment &
-                                          df.is_alive])
-
-        prop_untreated = 1 - (num_treated_tb_cases / num_active_tb_cases) if num_active_tb_cases else 1
-
-        return prop_untreated
-
-    def assign_active_tb(self, population, strain, incidence):
-        """
-        select individuals to be infected
-        assign scheduled date of active tb onset
-        update properties as needed
-        symptoms and smear status are assigned in the TbActiveEvent
-        """
-
-        df = population.props
-        rng = self.rng
-        now = self.sim.date
-
-        # identify eligible people, not currently with active tb infection
-        eligible = df.loc[
-            df.is_alive
-            & (df.tb_inf != "active")
-            ].index
-
-        # weight risk by individual characteristics
-        # Compute chance that each susceptible person becomes infected:
-        rr_of_infection = self.lm["active_tb"].predict(
-            df.loc[eligible]
-        )
-
-        #  probability of infection
-        p_infection = (rr_of_infection * incidence)
-
-        # New infections:
-        will_be_infected = (
-            self.rng.random_sample(len(p_infection)) < p_infection
-        )
-        idx_new_infection = will_be_infected[will_be_infected].index
-
-        df.loc[idx_new_infection, "tb_strain"] = strain
-
-        # schedule onset of active tb, time now up to 1 year
-        for person_id in idx_new_infection:
-            date_progression = now + pd.DateOffset(
-                days=rng.randint(0, 365)
-            )
-
-            # set date of active tb - properties will be updated at TbActiveEvent poll daily
-            df.at[person_id, "tb_scheduled_date_active"] = date_progression
-
-    def consider_ipt_for_those_initiating_art(self, person_id):
-        """
-        this is called by HIV when person is initiating ART
-        checks whether person is eligible for IPT
-        """
-        df = self.sim.population.props
-
-        if df.loc[person_id, "tb_diagnosed"] or df.loc[person_id, "tb_diagnosed_mdr"]:
-            pass
-
-        eligible = df.at[person_id, "tb_inf"] != "active"
-
-        # select coverage rate by year:
-        now = self.sim.date
-        year = now.year if now.year <= 2050 else 2050
-
-        ipt = self.parameters["ipt_coverage"]
-        ipt_year = ipt.loc[ipt.year == year]
-        ipt_coverage_plhiv = ipt_year.coverage_plhiv
-
-        if eligible & (self.rng.rand() < ipt_coverage_plhiv.values):
-            # Schedule the TB treatment event:
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_Start_or_Continue_Ipt(self, person_id=person_id),
-                priority=1,
-                topen=self.sim.date,
-                tclose=None,
-            )
-
-    def relapse_event(self, population):
-        """The Tb Regular Relapse Event
-        runs every month to randomly sample amongst those previously infected with active tb
-        * Schedules persons who have previously been infected to relapse with a set probability
-        * Sets a scheduled_date_active which is picked up by TbActiveEvent
-        """
-
-        df = population.props
-        rng = self.rng
-        now = self.sim.date
-        p = self.parameters
-
-        # need a monthly relapse for every person in df
-        # should return risk=0 for everyone not eligible for relapse
-
-        # risk of relapse if <2 years post treatment start, includes risk if HIV+
-        risk_of_relapse_early = self.lm["risk_relapse_early"].predict(
-            df.loc[df.is_alive
-                   & df.tb_ever_treated
-                   & (df.tb_inf == "latent")
-                   & (now < (df.tb_date_treated +
-                             pd.DateOffset(years=p["relapse_early_late_cutoff_years"])))]
-        )
-
-        will_relapse = (
-            rng.random_sample(len(risk_of_relapse_early)) < risk_of_relapse_early
-        )
-        idx_will_relapse_early = will_relapse[will_relapse].index
-
-        # risk of relapse if >=2 years post treatment start, includes risk if HIV+
-        risk_of_relapse_later = self.lm["risk_relapse_late"].predict(
-            df.loc[df.is_alive
-                   & df.tb_ever_treated
-                   & (df.tb_inf == "latent")
-                   & (now >= (df.tb_date_treated +
-                              pd.DateOffset(years=p["relapse_early_late_cutoff_years"])))]
-        )
-
-        will_relapse_later = (
-            rng.random_sample(len(risk_of_relapse_later)) < risk_of_relapse_later
-        )
-        idx_will_relapse_late2 = will_relapse_later[will_relapse_later].index
-
-        # join both indices
-        idx_will_relapse = idx_will_relapse_early.union(
-            idx_will_relapse_late2
-        ).drop_duplicates()
-
-        # set date of scheduled active tb
-        # properties will be updated at TbActiveEvent every month
-        df.loc[idx_will_relapse, "tb_scheduled_date_active"] = now
-
-    def end_treatment(self, population):
-        """
-         * check for those eligible to finish treatment
-         * sample for treatment failure and refer for follow-up screening/testing
-         * if treatment has finished, change individual properties
-         """
-
-        df = population.props
-        rng = self.rng
-        now = self.sim.date
-        p = self.parameters
-
-        # check across population on tb treatment and end treatment if required
-        # if current date is after (treatment start date + treatment length) -> end tx
-
-        # ---------------------- treatment end: first case ds-tb (6 months) ---------------------- #
-        # end treatment for new tb (ds) cases
-        end_ds_tx_idx = df.loc[
-            df.is_alive
-            & df.tb_on_treatment
-            & ((df.tb_treatment_regimen == "tb_tx_adult") | (df.tb_treatment_regimen == "tb_tx_child"))
-            & (
-                now
-                > (df.tb_date_treated + pd.DateOffset(months=p["ds_treatment_length"]))
-            )
-            ].index
-
-        # ---------------------- treatment end: retreatment ds-tb (7 months) ---------------------- #
-        # end treatment for retreatment cases
-        end_ds_retx_idx = df.loc[
-            df.is_alive
-            & df.tb_on_treatment
-            & ((df.tb_treatment_regimen == "tb_retx_adult") | (df.tb_treatment_regimen == "tb_retx_child"))
-            & (
-                now
-                > (
-                    df.tb_date_treated
-                    + pd.DateOffset(months=p["ds_retreatment_length"])
-                )
-            )
-            ].index
-
-        # ---------------------- treatment end: mdr-tb (24 months) ---------------------- #
-        # end treatment for mdr-tb cases
-        end_mdr_tx_idx = df.loc[
-            df.is_alive
-            & df.tb_on_treatment
-            & (df.tb_treatment_regimen == "tb_mdrtx")
-            & (
-                now
-                > (df.tb_date_treated + pd.DateOffset(months=p["mdr_treatment_length"]))
-            )
-            ].index
-
-        # join indices
-        end_tx_idx = end_ds_tx_idx.union(end_ds_retx_idx)
-        end_tx_idx = end_tx_idx.union(end_mdr_tx_idx)
-
-        # ---------------------- treatment failure ---------------------- #
-        # sample some to have treatment failure
-        # assume all retreatment cases will cure
-        random_var = rng.random_sample(size=len(df))
-
-        # children aged 0-4 ds-tb
-        ds_tx_failure0_4_idx = df.loc[
-            (df.index.isin(end_ds_tx_idx))
-            & (df.age_years < p["age_threshold_infant_years"])
-            & (random_var < (1 - p["prob_tx_success_0_4"]))
-            ].index
-
-        # children aged 5-14 ds-tb
-        ds_tx_failure5_14_idx = df.loc[
-            (df.index.isin(end_ds_tx_idx))
-            & (df.age_years.between(p["age_threshold_infant_years"], p["age_threshold_adult_years"], inclusive="left"))
-            & (random_var < (1 - p["prob_tx_success_5_14"]))
-            ].index
-
-        # adults ds-tb
-        ds_tx_failure_adult_idx = df.loc[
-            (df.index.isin(end_ds_tx_idx))
-            & (df.age_years >= p["age_threshold_adult_years"])
-            & (random_var < (1 - p["prob_tx_success_ds"]))
-            ].index
-
-        # all mdr cases on ds tx will fail
-        failure_in_mdr_with_ds_tx_idx = df.loc[
-            (df.index.isin(end_ds_tx_idx))
-            & (df.tb_strain == "mdr")
-            ].index
-
-        # some mdr cases on mdr treatment will fail
-        failure_due_to_mdr_idx = df.loc[
-            (df.index.isin(end_mdr_tx_idx))
-            & (df.tb_strain == "mdr")
-            & (random_var < (1 - p["prob_tx_success_mdr"]))
-            ].index
-
-        # join indices of failing cases together
-        tx_failure = reduce(
-            pd.Index.union,
-            (
-                ds_tx_failure0_4_idx,
-                ds_tx_failure5_14_idx,
-                ds_tx_failure_adult_idx,
-                failure_in_mdr_with_ds_tx_idx,
-                failure_due_to_mdr_idx,
-            )
-        )
-
-        if not tx_failure.empty:
-            df.loc[tx_failure, "tb_treatment_failure"] = True
-            df.loc[
-                tx_failure, "tb_ever_treated"
-            ] = True  # ensure classed as retreatment case
-
-            for person in tx_failure:
-                self.sim.modules["HealthSystem"].schedule_hsi_event(
-                    HSI_Tb_ScreeningAndRefer(person_id=person, module=self),
-                    topen=self.sim.date,
-                    tclose=None,
-                    priority=0,
-                )
-
-        # remove any treatment failure indices from the treatment end indices
-        cure_idx = end_tx_idx.difference(tx_failure)
-
-        # change individual properties for all to off treatment
-        df.loc[end_tx_idx, "tb_diagnosed"] = False
-        df.loc[end_tx_idx, "tb_on_treatment"] = False
-        df.loc[end_tx_idx, "tb_treated_mdr"] = False
-        # this will indicate that this person has had one complete course of tb treatment
-        # subsequent infections will be classified as retreatment
-        df.loc[end_tx_idx, "tb_ever_treated"] = True
-
-        # if cured, move infection status back to latent
-        # leave tb_strain property set in case of relapse
-        df.loc[cure_idx, "tb_inf"] = "latent"
-        df.loc[cure_idx, "tb_date_latent"] = now
-        df.loc[cure_idx, "tb_smear"] = False
-
-        # this will clear all tb symptoms
-        self.sim.modules["SymptomManager"].clear_symptoms(
-            person_id=cure_idx, disease_module=self
-        )
-
-        # if HIV+ and on ART (virally suppressed), remove AIDS symptoms if cured of TB
-        hiv_tb_infected = cure_idx.intersection(
-            df.loc[
-                df.is_alive
-                & df.hv_inf
-                & (df.hv_art == "on_VL_suppressed")
-                ].index
-        )
-
-        self.sim.modules["SymptomManager"].clear_symptoms(
-            person_id=hiv_tb_infected, disease_module=self.sim.modules["Hiv"]
-        )
-
-    def check_config_of_properties(self):
-        """check that the properties are currently configured correctly"""
-        df = self.sim.population.props
-        df_alive = df.loc[df.is_alive]
-
-        # basic check types of columns and dtypes
-        orig = self.sim.population.new_row
-        assert (df.dtypes == orig.dtypes).all()
-
-        def is_subset(col_for_set, col_for_subset):
-            # Confirms that the series of col_for_subset is true only for a subset of the series for col_for_set
-            return set(col_for_subset.loc[col_for_subset].index).issubset(
-                col_for_set.loc[col_for_set].index
-            )
-
-        # Check that core properties of current status are never None/NaN/NaT
-        assert not df_alive.tb_inf.isna().any()
-        assert not df_alive.tb_strain.isna().any()
-        assert not df_alive.tb_smear.isna().any()
-        assert not df_alive.tb_on_treatment.isna().any()
-        assert not df_alive.tb_treatment_regimen.isna().any()
-        assert not df_alive.tb_ever_treated.isna().any()
-        assert not df_alive.tb_on_ipt.isna().any()
-
-        # Check that the core TB properties are 'nested' in the way expected.
-        assert is_subset(
-            col_for_set=(df_alive.tb_inf != "uninfected"), col_for_subset=df_alive.tb_diagnosed
-        )
-        assert is_subset(
-            col_for_set=df_alive.tb_diagnosed, col_for_subset=df_alive.tb_on_treatment
-        )
-
-        # Check that if person is infected, the dates of active TB is NOT missing
-        assert not df.loc[(df.tb_inf == "active"), "tb_date_active"].isna().all()
-
-
-# # ---------------------------------------------------------------------------
-# #   TB infection event
-# # ---------------------------------------------------------------------------
-
-
-class TbActiveCasePoll(RegularEvent, PopulationScopeEventMixin):
-    """The Tb Regular Poll Event for assigning active infections
-    * selects people for active infection and schedules onset of active tb
-    assign_active_tb uses a transmission model to assign new cases
-    import_tb simulates importation of active tb independent of current prevalence
     """
+    TB: each year, people at risk (by age, HIV, AIDS, ART, IPT, BCG, lifestyle) get active TB on a day in the next
+    year, drug-susceptible or MDR; it is then cured (by treatment or by itself, back to latent), relapses, or kills
+    (through AIDS for people with HIV). Screening (by chance, when active, at ART, after a failed treatment) leads to
+    tests and treatment, with monthly follow-ups, and IPT for children in contact and people starting ART.
+    """
+    INIT_DEPENDENCIES = {'Demography', 'Epi', 'HealthSystem', 'Lifestyle', 'SymptomManager'}
+    OPTIONAL_INIT_DEPENDENCIES = {'HealthBurden', 'Hiv'}
+    CAUSES_OF_DEATH = {'TB': Cause('TB (non-AIDS)', 'Tuberculosis'), 'AIDS_TB': Cause('AIDS', 'HIV/AIDS')}
+    CAUSES_OF_DISABILITY = {'TB': Cause('TB (non-AIDS)', 'Tuberculosis')}
 
-    def __init__(self, module):
-        super().__init__(module, frequency=DateOffset(years=module.parameters['TbActiveCasePoll_frequency_years']))
-
-    def apply(self, population):
-        p = self.module.parameters
-
-        current_year = min(self.sim.date.year, p["data_end"])
-
-        inc_estimates = p["who_incidence_estimates"]
-        incidence_year = (inc_estimates.loc[
-            (inc_estimates.year == current_year), "incidence_per_100k"
-        ].values[0]) / 100000
-
-        prop_untreated_ds = self.module.calculate_untreated_proportion(population, strain="ds")
-        prop_untreated_mdr = self.module.calculate_untreated_proportion(population, strain="mdr")
-
-        scaled_incidence_ds = (
-            incidence_year * p["scaling_factor_WHO"] * prop_untreated_ds
+    def __init__(self, name='tb', path=resources, **kwargs):
+        super().__init__(name=name)
+        d = path / 'ResourceFile_TB'
+        read = lambda f: (lambda df: df.drop(columns=df.filter(like='Unnamed').columns))(pd.read_csv(d / f'{f}.csv', encoding='utf-8-sig'))
+        self.define_pars(**read_pars(d / 'parameters.csv'), rate_testing_active_tb=read('NTP2019'), ipt_coverage=read('ipt_coverage'))
+        self.update_pars(**kwargs)
+        p = self.pars
+        self.who_incidence_estimates = read('WHO_activeTB2023')
+        self.followup_times = read('followup')
+        self.tb_high_risk_distr = read('all_districts')
+        self.scaleup_parameters = read('scaleup_parameters')
+        self.SYMPTOMS = [Symptom(s, odds_ratio_health_seeking_in_adults=p[f'odds_ratio_health_seeking_adults_{s}'],
+                                 odds_ratio_health_seeking_in_children=p[f'odds_ratio_health_seeking_children_{s}']) for s in ['fatigue', 'night_sweats']]
+        self.define_states(
+            ss.CatArr('tb_inf', TB_INF, default='uninfected'),
+            ss.CatArr('tb_strain', STRAINS, default='none'),
+            ss.FloatArr('tb_date_latent'),
+            ss.FloatArr('tb_scheduled_date_active'),
+            ss.FloatArr('tb_date_active'),
+            ss.BoolArr('tb_smear'),
+            ss.FloatArr('tb_date_tested'),
+            ss.BoolArr('tb_diagnosed'),
+            ss.FloatArr('tb_date_diagnosed'),
+            ss.BoolArr('tb_diagnosed_mdr'),
+            ss.BoolArr('tb_on_treatment'),
+            ss.FloatArr('tb_date_treated'),
+            ss.CatArr('tb_treatment_regimen', REGIMENS, default='none'),
+            ss.BoolArr('tb_ever_treated'),
+            ss.BoolArr('tb_treatment_failure'),
+            ss.BoolArr('tb_treated_mdr'),
+            ss.FloatArr('tb_date_treated_mdr'),
+            ss.BoolArr('tb_on_ipt'),
+            ss.FloatArr('tb_date_ipt'),
         )
-        scaled_incidence_mdr = (
-            incidence_year
-            * p["prop_mdr2010"]
-            * p["scaling_factor_WHO"]
-            * prop_untreated_mdr
-        )
-
-        # transmission ds-tb
-        self.module.assign_active_tb(population, strain="ds", incidence=scaled_incidence_ds)
-
-        # transmission mdr-tb, around 1% of total tb incidence
-        self.module.assign_active_tb(population, strain="mdr", incidence=scaled_incidence_mdr)
-
-
-class TbRegularEvents(RegularEvent, PopulationScopeEventMixin):
-    """This event runs each month and calls three functions:
-    * scheduling TB screening for the general population
-    * ending treatment if end of treatment regimen has been reached
-    * determining who will relapse after a primary infection
-    """
-
-    def __init__(self, module):
-        super().__init__(module, frequency=DateOffset(months=module.parameters['TbRegularEvents_frequency_months']))
-
-    def apply(self, population):
-        # schedule some background rates of tb testing (non-symptom-driven)
-        self.module.send_for_screening_general(population)
-
-        self.module.end_treatment(population)
-        self.module.relapse_event(population)
-
-
-class TbScaleUpEvent(Event, PopulationScopeEventMixin):
-    """ This event exists to change parameters or functions
-    depending on the scenario for projections which has been set
-    It only occurs once on date: scaleup_start_date,
-    called by initialise_simulation
-    """
-
-    def __init__(self, module):
-        super().__init__(module)
-
-    def apply(self, population):
-
-        self.module.update_parameters_for_program_scaleup()
-        # note also culture test used in target/max scale-up in place of clinical dx
-
-
-class TbActiveEvent(RegularEvent, PopulationScopeEventMixin):
-    """
-    * check for those with dates of active tb onset within last time-period
-    *1 change individual properties for active disease
-    *2 assign symptoms
-    *3 if HIV+, assign smear status and schedule AIDS onset
-    *4 if HIV-, assign smear status and schedule death
-    *5 schedule screening for symptomatic active cases
-    """
-
-    def __init__(self, module):
-        self.repeat = module.parameters['TbActiveEvent_frequency_days']
-        super().__init__(module, frequency=DateOffset(days=self.repeat))
-
-    def apply(self, population):
-        df = population.props
-        now = self.sim.date
-        p = self.module.parameters
-        rng = self.module.rng
-
-        # find people eligible for progression to active disease
-        # date of active disease scheduled to occur this week
-        # some will be scheduled for future dates
-        # if on IPT or treatment - do nothing
-        active_idx = df.loc[
-            df.is_alive
-            & (df.tb_scheduled_date_active < (now + DateOffset(days=self.repeat)))
-            & (df.tb_scheduled_date_active >= now)
-            & ~df.tb_on_ipt
-            & ~df.tb_on_treatment
-            ].index
-
-        if active_idx.empty:
-            return
-
-        # -------- 1) change individual properties for active disease --------
-        df.loc[active_idx, "tb_inf"] = "active"
-        df.loc[active_idx, "tb_date_active"] = now
-        df.loc[active_idx, "tb_smear"] = False  # default property
-
-        # -------- 2) assign symptoms --------
-        self.sim.modules["SymptomManager"].change_symptom(
-            person_id=active_idx,
-            symptom_string=self.module.symptom_list,
-            add_or_remove="+",
-            disease_module=self.module,
-            duration_in_days=None,
-        )
-
-        # -------- 3) if HIV+ assign smear status and schedule AIDS onset --------
-        active_and_hiv = df.loc[
-            (df.index.isin(active_idx) & df.hv_inf)].index
-
-        # lower probability of being smear positive than HIV-
-        smear_pos = (
-            rng.random_sample(len(active_and_hiv)) < p["prop_smear_positive_hiv"]
-        )
-        active_and_hiv_smear_pos = active_and_hiv[smear_pos]
-        df.loc[active_and_hiv_smear_pos, "tb_smear"] = True
-
-        if "Hiv" in self.sim.modules:
-            for person_id in active_and_hiv:
-                self.sim.schedule_event(
-                    hiv.HivAidsOnsetEvent(
-                        self.sim.modules["Hiv"], person_id, cause="AIDS_TB"
-                    ),
-                    now,
-                )
-        else:
-            # if Hiv not registered, give HIV+ person same time to death as HIV-
-            for person_id in active_and_hiv:
-                date_of_tb_death = self.sim.date + pd.DateOffset(
-                    months=int(rng.uniform(
-                        low=p["death_timing_hiv_positive_min_months"],
-                        high=p["death_timing_hiv_positive_max_months"]
-                    ))
-                )
-                self.sim.schedule_event(
-                    event=TbDecideDeathEvent(
-                        person_id=person_id, module=self.module, cause="AIDS_TB"
-                    ),
-                    date=date_of_tb_death,
-                )
-
-        # -------- 4) if HIV- assign smear status and schedule death --------
-        active_no_hiv = active_idx[~active_idx.isin(active_and_hiv)]
-        smear_pos = rng.random_sample(len(active_no_hiv)) < p["prop_smear_positive"]
-        active_no_hiv_smear_pos = active_no_hiv[smear_pos]
-        df.loc[active_no_hiv_smear_pos, "tb_smear"] = True
-
-        for person_id in active_no_hiv:
-            date_of_tb_death = self.sim.date + pd.DateOffset(
-                months=int(rng.uniform(
-                    low=p["death_timing_hiv_negative_min_months"],
-                    high=p["death_timing_hiv_negative_max_months"]
-                ))
-            )
-            self.sim.schedule_event(
-                event=TbDecideDeathEvent(
-                    person_id=person_id, module=self.module, cause="TB"
-                ),
-                date=date_of_tb_death,
-            )
-
-        # -------- 5) schedule screening for asymptomatic and symptomatic people --------
-        # sample from all NEW active cases (active_idx) and determine whether they will seek a test
-        year = min(2019, max(2011, now.year))
-
-        active_testing_rates = p["rate_testing_active_tb"]
-
-        # change to NTP testing rates
-        current_active_testing_rate = (
-            active_testing_rates.loc[
-                (active_testing_rates.year == year), "treatment_coverage"
-            ].values[0]
-            / 100
-        )
-
-        # multiply testing rate by average treatment availability to match treatment coverage
-        current_active_testing_rate = current_active_testing_rate * (1 / p['prob_treatment_availability'])
-
-        random_draw = rng.random_sample(size=len(df))
-
-        # randomly select some symptomatic individuals for screening and testing
-        # would only be screened if have symptoms for >= 14 days
-        # sample some of active_idx to go for screening
-        screen_active_idx = df.loc[
-            (df.index.isin(active_idx) & (random_draw < current_active_testing_rate))
-        ].index
-
-        # TB screening checks for symptoms lasting at least 14 days, so add delay
-        for person in screen_active_idx:
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_ScreeningAndRefer(person_id=person, module=self.module),
-                topen=self.sim.date + DateOffset(days=p["min_days_symptomatic_required_for_screening"]),
-                tclose=None,
-                priority=0,
-            )
-
-
-class TbSelfCureEvent(RegularEvent, PopulationScopeEventMixin):
-    """annual event which allows some individuals to self-cure
-    approximate time from infection to self-cure is 3 years
-    HIV+ and not virally suppressed cannot self-cure
-    note that frequency can't be changed here as parameters are set to annual values
-    """
-
-    def __init__(self, module):
-        # note frequency must remain at 12 months or edit code below for duration active disease
-        super().__init__(module, frequency=DateOffset(months=module.parameters['TbSelfCureEvent_frequency_months']))
-
-    def apply(self, population):
-        p = self.module.parameters
-        now = self.sim.date
-        rng = self.module.rng
-
-        df = population.props
-
-        prob_self_cure = 1 / p["duration_active_disease_years"]
-
-        # self-cure - move from active to latent, excludes cases that just became active
-        random_draw = rng.random_sample(size=len(df))
-
-        # hiv-negative
-        self_cure = df.loc[
-            (df.tb_inf == "active")
-            & df.is_alive
-            & ~df.hv_inf
-            & (df.tb_date_active < now)
-            & (random_draw < prob_self_cure)
-            ].index
-
-        # hiv-positive, on art and virally suppressed
-        self_cure_art = df.loc[
-            (df.tb_inf == "active")
-            & df.is_alive
-            & df.hv_inf
-            & (df.hv_art == "on_VL_suppressed")
-            & (df.tb_date_active < now)
-            & (random_draw < prob_self_cure)
-            ].index
-
-        # resolve symptoms and change properties
-        all_self_cure = [*self_cure, *self_cure_art]
-
-        # leave tb strain set in case of relapse
-        df.loc[all_self_cure, "tb_inf"] = "latent"
-        df.loc[all_self_cure, "tb_diagnosed"] = False
-        df.loc[all_self_cure, "tb_smear"] = False
-
-        # this will clear all tb symptoms
-        self.sim.modules["SymptomManager"].clear_symptoms(
-            person_id=all_self_cure, disease_module=self.module
-        )
-
-        # resolve AIDS symptoms if virally suppressed
-        self.sim.modules["SymptomManager"].clear_symptoms(
-            person_id=self_cure_art, disease_module=self.sim.modules["Hiv"]
-        )
-
-
-# ---------------------------------------------------------------------------
-#   Health System Interactions (HSI)
-# ---------------------------------------------------------------------------
-
-
-class HSI_Tb_ScreeningAndRefer(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is the Screening-and-Refer HSI.
-    A positive outcome from symptom-based screening will prompt referral to tb tests (sputum/xpert/xray)
-    no consumables are required for screening (4 clinical questions)
-
-    This event is scheduled by:
-        * the main event poll,
-        * when someone presents for care through a Generic HSI with tb-like symptoms
-        * active screening / contact tracing programmes
-
-    If this event is called within another HSI, it may be desirable to limit the functionality of the HSI: do this
-    using the arguments:
-        * suppress_footprint=True : the HSI will not have any footprint
-
-    This event will:
-    * screen individuals for TB symptoms
-    * administer appropriate TB test
-    * schedule treatment if needed
-    * give IPT for paediatric contacts of diagnosed case
-    """
-
-    def __init__(self, module, person_id, suppress_footprint=False, facility_level='1a'):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, Tb)
-        self.facility_level = facility_level
-
-        assert isinstance(suppress_footprint, bool)
-        self.suppress_footprint = suppress_footprint
-
-        self.TREATMENT_ID = "Tb_Test_Screening"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = "1a" if self.facility_level == "1a" else "2"
-
-    def apply(self, person_id, squeeze_factor):
-        """Do the screening and referring to next tests"""
-
-        df = self.sim.population.props
-        now = self.sim.date
-        p = self.module.parameters
-        person = df.loc[person_id]
-
-        if not person["is_alive"]:
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-        # If the person is already diagnosed, do nothing do not occupy any resources
-        if person["tb_diagnosed"]:
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-        # If the person is already on treatment and not failing, do nothing do not occupy any resources
-        if person["tb_on_treatment"] and not person["tb_treatment_failure"]:
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-        # if person has tested within last 14 days, do nothing
-        if person["tb_date_tested"] >= (
-            self.sim.date - DateOffset(days=p["tb_min_days_between_tests"])
-        ):
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-        logger.debug(
-            key="message", data=f"HSI_Tb_ScreeningAndRefer: person {person_id}"
-        )
-
-        smear_status = person["tb_smear"]
-
-        # ------------------------- screening ------------------------- #
-
-        # check if patient has: cough, fever, night sweat, weight loss
-        # if none of the above conditions are present, no further action
-        persons_symptoms = self.sim.modules["SymptomManager"].has_what(person_id=person_id)
-        person_has_tb_symptoms = all(symptom in persons_symptoms for symptom in self.module.symptom_list)
-
-        if not any(x in self.module.symptom_list for x in persons_symptoms):
-            return self.make_appt_footprint({})
-
-        # ------------------------- testing ------------------------- #
-        # if screening indicates presumptive tb
-        test = None
-        test_result = None
-        ACTUAL_APPT_FOOTPRINT = self.EXPECTED_APPT_FOOTPRINT
-
-        # ------------------------- x-ray for children ------------------------- #
-
-        # child under 5 -> chest x-ray, but access is limited
-        # if xray not available, HSI_Tb_Xray_level1b will refer
-        if person["age_years"] < p['age_threshold_infant_years']:
-            ACTUAL_APPT_FOOTPRINT = self.make_appt_footprint(
-                {"Under5OPD": 1}
-            )
-
-            # this HSI will choose relevant sensitivity/specificity depending on person's smear status
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_Xray_level1b(person_id=person_id, module=self.module),
-                topen=now,
-                tclose=None,
-                priority=0,
-            )
-            test_result = False  # to avoid calling a clinical diagnosis
-
-        # ------------------------- select test for adults ------------------------- #
-
-        # for all presumptive cases over 5 years of age
-        else:
-            # this selects a test for the person
-            # if selection is xpert, will check for availability and return sputum if xpert not available
-            test = self.module.select_tb_test(person_id)
-            assert test in ["sputum", "xpert"]
-
-            if test == "sputum":
-                ACTUAL_APPT_FOOTPRINT = self.make_appt_footprint(
-                    {"Over5OPD": 1, "LabTBMicro": 1}
-                )
-
-                # relevant test depends on smear status (changes parameters on sensitivity/specificity
-                if smear_status:
-                    test_result = self.sim.modules[
-                        "HealthSystem"
-                    ].dx_manager.run_dx_test(
-                        dx_tests_to_run="tb_sputum_test_smear_positive", hsi_event=self
-                    )
-                else:
-                    # if smear-negative, sputum smear should always return negative
-                    # run the dx test to log the consumable
-                    test_result = self.sim.modules[
-                        "HealthSystem"
-                    ].dx_manager.run_dx_test(
-                        dx_tests_to_run="tb_sputum_test_smear_negative", hsi_event=self
-                    )
-                    # if negative, check for presence of all symptoms (clinical diagnosis)
-                    if all(x in self.module.symptom_list for x in persons_symptoms):
-                        test_result = self.sim.modules[
-                            "HealthSystem"
-                        ].dx_manager.run_dx_test(
-                            dx_tests_to_run="tb_clinical", hsi_event=self
-                        )
-                if test_result is not None:
-                    # Add used equipment
-                    self.add_equipment({'Sputum Collection box', 'Ordinary Microscope', 'Centrifuge'})
-
-            elif test == "xpert":
-
-                # this can only be performed at level 1b/2, refer if necessary
-                if self.facility_level == "1a":
-                    self.sim.modules["HealthSystem"].schedule_hsi_event(
-                        hsi_event=HSI_Tb_ScreeningAndRefer(
-                            person_id=person_id, module=self.module, facility_level="1b"
-                        ),
-                        topen=self.sim.date + DateOffset(days=p["xpert_appointment_delay_days"]),
-                        tclose=None,
-                        priority=0,
-                    )
-                    return self.make_appt_footprint({"Over5OPD": 1})
-
-                else:
-                    if smear_status:
-                        # relevant test depends on smear status (changes parameters on sensitivity/specificity
-                        test_result = self.sim.modules[
-                            "HealthSystem"
-                        ].dx_manager.run_dx_test(
-                            dx_tests_to_run="tb_xpert_test_smear_positive",
-                            hsi_event=self,
-                        )
-                    # for smear-negative people
-                    else:
-                        test_result = self.sim.modules[
-                            "HealthSystem"
-                        ].dx_manager.run_dx_test(
-                            dx_tests_to_run="tb_xpert_test_smear_negative",
-                            hsi_event=self,
-                        )
-                    if test_result is not None:
-                        # Add used equipment
-                        self.add_equipment({'Sputum Collection box', 'Gene Expert (16 Module)'})
-
-        # ------------------------- testing referrals ------------------------- #
-
-        # if none of the tests are available, try again for sputum
-        # requires another appointment - added in ACTUAL_APPT_FOOTPRINT
-        if test_result is None:
-            if smear_status:
-                test_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                    dx_tests_to_run="tb_sputum_test_smear_positive", hsi_event=self
-                )
-            else:
-                test_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                    dx_tests_to_run="tb_sputum_test_smear_negative", hsi_event=self
-                )
-
-            ACTUAL_APPT_FOOTPRINT = self.make_appt_footprint(
-                {"Over5OPD": 2, "LabTBMicro": 1}
-            )
-            if test_result is not None:
-                # Add used equipment
-                self.add_equipment({'Sputum Collection box', 'Ordinary Microscope'})
-
-        # if still no result available, rely on clinical diagnosis
-        if test_result is None:
-            test_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                dx_tests_to_run="tb_clinical", hsi_event=self
-            )
-
-        # ------------------------- testing outcomes ------------------------- #
-
-        # diagnosed with mdr-tb - only if xpert used
-        if test_result and (test == "xpert") and (person["tb_strain"] == "mdr"):
-            df.at[person_id, "tb_diagnosed_mdr"] = True
-
-        # if a test has been performed, update person's properties
-        if test_result is not None:
-            df.at[person_id, "tb_date_tested"] = now
-
-        # if any test returns positive result, refer for appropriate treatment
-        if test_result:
-            df.at[person_id, "tb_diagnosed"] = True
-            df.at[person_id, "tb_date_diagnosed"] = now
-
-            logger.debug(
-                key="message",
-                data=f"schedule HSI_Tb_StartTreatment for person {person_id}",
-            )
-
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_StartTreatment(person_id=person_id, module=self.module),
-                topen=now,
-                tclose=None,
-                priority=0,
-            )
-
-            # ------------------------- give IPT to contacts ------------------------- #
-            # if diagnosed, trigger ipt outreach event for up to "number_high_risk_contacts"  of case
-            # only high-risk districts are eligible
-            year = now.year if now.year < 2020 else 2019
-
-            district = person["district_of_residence"]
-            ipt = self.module.parameters["ipt_coverage"]
-            ipt_year = ipt.loc[ipt.year == year]
-            ipt_coverage_paed = ipt_year.coverage_paediatric.values[0] / 100
-
-            if (district in p["tb_high_risk_distr"].district_name.values) & (
-                self.module.rng.rand() < ipt_coverage_paed
-            ):
-                # randomly sample from eligible population within district
-                ipt_eligible = df.loc[
-                    (df.age_years <= p["age_eligibility_for_ipt"])
-                    & ~df.tb_diagnosed
-                    & df.is_alive
-                    & (df.district_of_residence == district)
-                    ].index
-
-                if ipt_eligible.any():
-
-                    # select persons at highest risk of tb
-                    rr_of_tb = self.module.lm["active_tb"].predict(df.loc[ipt_eligible])
-
-                    # choose top 5 highest risk contacts
-                    ipt_sample = rr_of_tb.sort_values(ascending=False).head(p['number_high_risk_contacts']).index
-
-                    for person_id in ipt_sample:
-                        logger.debug(
-                            key="message",
-                            data=f"HSI_Tb_ScreeningAndRefer: scheduling IPT for person {person_id}",
-                        )
-
-                        ipt_event = HSI_Tb_Start_or_Continue_Ipt(
-                            self.module, person_id=person_id
-                        )
-                        self.sim.modules["HealthSystem"].schedule_hsi_event(
-                            ipt_event,
-                            priority=1,
-                            topen=now,
-                            tclose=None,
-                        )
-
-        # ------------------------- Culture testing if program scale-up ------------------------- #
-        # under program scale-up, if a person tests negative but still has symptoms
-        # indicative of TB, they are referred for culture test which has perfect sensitivity
-        # this has the effect to reduce false negatives
-        if not test_result and person_has_tb_symptoms:
-            if p['type_of_scaleup'] != 'none' and self.sim.date.year >= p['scaleup_start_year']:
-                logger.debug(
-                    key="message",
-                    data=f"HSI_Tb_ScreeningAndRefer: scheduling culture for person {person_id}",
-                )
-
-                culture_event = HSI_Tb_Culture(
-                    self.module, person_id=person_id
-                )
-                self.sim.modules["HealthSystem"].schedule_hsi_event(
-                    culture_event,
-                    priority=0,
-                    topen=now,
-                    tclose=None,
-                )
-
-        # Return the footprint. If it should be suppressed, return a blank footprint.
-        if self.suppress_footprint:
-            return self.make_appt_footprint({})
-        else:
-            return ACTUAL_APPT_FOOTPRINT
-
-
-class HSI_Tb_ClinicalDiagnosis(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is a clinical diagnosis appt which is called when other tests have not been
-    available and only a clinical diagnosis is required
-
-    * it does not include any of the routine tests for TB or HIV
-    therefore property tb_date_tested is not updated
-    * It only requires 0.5 footprint of Under5OPD since it will almost exclusively
-    be used for children unable to get xrays following initial diagnostic consultations
-    """
-
-    def __init__(self, module, person_id, suppress_footprint=False):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, Tb)
-
-        assert isinstance(suppress_footprint, bool)
-        self.suppress_footprint = suppress_footprint
-
-        self.TREATMENT_ID = "Tb_Test_Clinical"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Under5OPD": 0.5})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        """ Do the screening and referring process """
-
-        df = self.sim.population.props
-        now = self.sim.date
-        person = df.loc[person_id]
-        p = self.module.parameters
-        test_result = None
-
-        # If the person is dead or already diagnosed, do nothing do not occupy any resources
-        if not person["is_alive"] or person["tb_diagnosed"]:
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-        logger.debug(
-            key="message", data=f"HSI_Tb_ClinicalDiagnosis: person {person_id}"
-        )
-
-        # check if patient has: cough, fever, night sweat, weight loss
-        set_of_symptoms_that_indicate_tb = set(self.module.symptom_list)
-        persons_symptoms = self.sim.modules["SymptomManager"].has_what(person_id=person_id)
-
-        if not set_of_symptoms_that_indicate_tb.intersection(persons_symptoms):
-            # if none of the above conditions are present, no further action
-            return self.make_appt_footprint({})
-
-        elif set_of_symptoms_that_indicate_tb.issubset(persons_symptoms):
-            # All symptoms present (clinical diagnosis)
-            test_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                dx_tests_to_run="tb_clinical", hsi_event=self
-            )
-
-            # if clinical diagnosis returns positive result, refer for appropriate treatment
-            if test_result:
-                df.at[person_id, "tb_diagnosed"] = True
-                df.at[person_id, "tb_date_diagnosed"] = now
-
-                logger.debug(
-                    key="message",
-                    data=f"schedule HSI_Tb_StartTreatment for person {person_id}",
-                )
-
-                self.sim.modules["HealthSystem"].schedule_hsi_event(
-                    HSI_Tb_StartTreatment(
-                        person_id=person_id, module=self.module, facility_level="1a"
-                    ),
-                    topen=now,
-                    tclose=None,
-                    priority=0,
-                )
-        # ------------------------- Culture testing if program scale-up ------------------------- #
-        # under program scale-up, if a person tests negative but still has all symptoms
-        # indicative of TB, they are referred for culture test which has perfect sensitivity
-        # this has the effect to reduce false negatives
-        person_has_tb_symptoms = all(symptom in persons_symptoms for symptom in self.module.symptom_list)
-
-        if not test_result and person_has_tb_symptoms:
-            if p['type_of_scaleup'] != 'none' and self.sim.date.year >= p['scaleup_start_year']:
-
-                logger.debug(
-                    key="message",
-                    data=f"HSI_Tb_ClinicalDiagnosis: scheduling culture for person {person_id}",
-                )
-
-                culture_event = HSI_Tb_Culture(
-                    self.module, person_id=person_id
-                )
-                self.sim.modules["HealthSystem"].schedule_hsi_event(
-                    culture_event,
-                    priority=0,
-                    topen=now,
-                    tclose=None,
-                )
-
-
-class HSI_Tb_Culture(HSI_Event, IndividualScopeEventMixin):
-    """
-    This the TB culture HSI used for microbiological diagnosis of TB
-    results (MGIT) are available after 2-6 weeks
-    will return drug-susceptibility
-    100% sensitivity in smear-positive
-    80-90% sensitivity in smear-negative
-    if this test is not available, not further action as this is
-    already preceded by a sequence of tests
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, Tb)
-
-        self.TREATMENT_ID = "Tb_Test_Culture"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"LabTBMicro": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1b'
-
-    def apply(self, person_id, squeeze_factor):
-
-        df = self.sim.population.props
-
-        if not df.at[person_id, "is_alive"] or df.at[person_id, "tb_diagnosed"]:
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-        test_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                dx_tests_to_run="tb_culture_test", hsi_event=self)
-
-        # todo equipment required: MGIT instrument, MGIT tube, reagent kit included in consumables
-        if test_result is not None:
-            self.add_equipment({'Autoclave', 'Blood culture incubator', 'Vortex mixer',
-                                'Dispensing pumps for culture media preparation', 'Biosafety Cabinet (Class II)',
-                                'Centrifuge'})
-
-        # if test returns positive result, refer for appropriate treatment
-        if test_result:
-            df.at[person_id, "tb_diagnosed"] = True
-            df.at[person_id, "tb_date_diagnosed"] = self.sim.date
-
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_StartTreatment(
-                    person_id=person_id, module=self.module, facility_level="1a"
-                ),
-                topen=self.sim.date,
-                tclose=None,
-                priority=0,
-            )
-
-
-class HSI_Tb_Xray_level1b(HSI_Event, IndividualScopeEventMixin):
-    """
-    The is the x-ray HSI
-    usually used for testing children unable to produce sputum
-    positive result will prompt referral to start treatment
-
-    """
-
-    def __init__(self, module, person_id, suppress_footprint=False):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, Tb)
-
-        assert isinstance(suppress_footprint, bool)
-        self.suppress_footprint = suppress_footprint
-
-        self.TREATMENT_ID = "Tb_Test_Xray"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"DiagRadio": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1b'
-
-    def apply(self, person_id, squeeze_factor):
-
-        df = self.sim.population.props
-        p = self.module.parameters
-
-        if not df.at[person_id, "is_alive"] or df.at[person_id, "tb_diagnosed"]:
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-        ACTUAL_APPT_FOOTPRINT = self.EXPECTED_APPT_FOOTPRINT
-
-        smear_status = df.at[person_id, "tb_smear"]
-
-        # select sensitivity/specificity of test based on smear status
-        if smear_status:
-            test_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                dx_tests_to_run="tb_xray_smear_positive", hsi_event=self
-            )
-        else:
-            test_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                dx_tests_to_run="tb_xray_smear_negative", hsi_event=self
-            )
-        if test_result is not None:
-            self.add_equipment(self.healthcare_system.equipment.from_pkg_names('X-ray'))
-
-        # if consumables not available, refer to level 2
-        # return blank footprint as xray did not occur
-        if test_result is None:
-
-            ACTUAL_APPT_FOOTPRINT = self.make_appt_footprint({})
-
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_Xray_level2(person_id=person_id, module=self.module),
-                topen=self.sim.date + pd.DateOffset(weeks=p["xray_scheduling_weeks_level2"]),
-                tclose=None,
-                priority=0,
-            )
-
-        # if test returns positive result, refer for appropriate treatment
-        if test_result:
-            df.at[person_id, "tb_diagnosed"] = True
-            df.at[person_id, "tb_date_diagnosed"] = self.sim.date
-
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_StartTreatment(
-                    person_id=person_id, module=self.module, facility_level="1a"
-                ),
-                topen=self.sim.date,
-                tclose=None,
-                priority=0,
-            )
-
-        # Return the footprint. If it should be suppressed, return a blank footprint.
-        if self.suppress_footprint:
-            return self.make_appt_footprint({})
-        else:
-            return ACTUAL_APPT_FOOTPRINT
-
-
-class HSI_Tb_Xray_level2(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is the x-ray HSI performed at level 2
-    usually used for testing children unable to produce sputum
-    positive result will prompt referral to start treatment
-    """
-
-    def __init__(self, module, person_id, suppress_footprint=False):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, Tb)
-
-        assert isinstance(suppress_footprint, bool)
-        self.suppress_footprint = suppress_footprint
-
-        self.TREATMENT_ID = "Tb_Test_Xray"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"DiagRadio": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '2'
-
-    def apply(self, person_id, squeeze_factor):
-
-        df = self.sim.population.props
-
-        if not df.at[person_id, "is_alive"] or df.at[person_id, "tb_diagnosed"]:
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-        ACTUAL_APPT_FOOTPRINT = self.EXPECTED_APPT_FOOTPRINT
-
-        smear_status = df.at[person_id, "tb_smear"]
-
-        # select sensitivity/specificity of test based on smear status
-        if smear_status:
-            test_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                dx_tests_to_run="tb_xray_smear_positive", hsi_event=self
-            )
-        else:
-            test_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                dx_tests_to_run="tb_xray_smear_negative", hsi_event=self
-            )
-        if test_result is not None:
-            self.add_equipment(self.healthcare_system.equipment.from_pkg_names('X-ray'))
-
-        # if consumables not available, rely on clinical diagnosis
-        # return blank footprint as xray was not available
-        if test_result is None:
-
-            ACTUAL_APPT_FOOTPRINT = self.make_appt_footprint({})
-
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_ClinicalDiagnosis(person_id=person_id, module=self.module),
-                topen=self.sim.date,
-                tclose=None,
-                priority=0,
-            )
-
-        # if test returns positive result, refer for appropriate treatment
-        if test_result:
-            df.at[person_id, "tb_diagnosed"] = True
-            df.at[person_id, "tb_date_diagnosed"] = self.sim.date
-
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_StartTreatment(
-                    person_id=person_id, module=self.module, facility_level="1a"
-                ),
-                topen=self.sim.date,
-                tclose=None,
-                priority=0,
-            )
-
-        # Return the footprint. If it should be suppressed, return a blank footprint.
-        if self.suppress_footprint:
-            return self.make_appt_footprint({})
-        else:
-            return ACTUAL_APPT_FOOTPRINT
-
-
-# # ---------------------------------------------------------------------------
-# #   Treatment
-# # ---------------------------------------------------------------------------
-# # the consumables at treatment initiation include the cost for the full course of treatment
-# # so the follow-up appts don't need to account for consumables, just appt time
-
-
-class HSI_Tb_StartTreatment(HSI_Event, IndividualScopeEventMixin):
-    def __init__(self, module, person_id, facility_level="1a"):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, Tb)
-
-        self.facility_level = facility_level
-
-        self.TREATMENT_ID = "Tb_Treatment"
-        self.number_of_occurrences = 0
-        self.ACCEPTED_FACILITY_LEVEL = "1a" if (self.facility_level == "1a") else "2"
+        self.rng = ss.random(name='tb')
+        self.events = Events()
+        self.tb_outputs = {}
+        self.screening_hsi = HSI_Tb_ScreeningAndRefer(self)
+        self.clinical_hsi = HSI_Tb_ClinicalDiagnosis(self)
+        self.culture_hsi = HSI_Tb_Culture(self)
+        self.xray_1b_hsi = HSI_Tb_Xray_level1b(self)
+        self.xray_2_hsi = HSI_Tb_Xray_level2(self)
+        self.treatment_hsi = HSI_Tb_StartTreatment(self)
+        self.followup_hsi = HSI_Tb_FollowUp(self)
+        self.ipt_hsi = HSI_Tb_Start_or_Continue_Ipt(self)
+        self.eol_hsi = HSI_Tb_EndOfLifeCare(self)
+        return
 
     @property
-    def EXPECTED_APPT_FOOTPRINT(self):
-        """
-        Return the expected appt footprint based on whether the HSI has been rescheduled due to unavailable treatment.
-        """
-        if self.number_of_occurrences == 0:
-            return self.make_appt_footprint({'TBNew': 1})
-        else:
-            return self.make_appt_footprint({'PharmDispensing': 1})
+    def rate_testing_active_tb(self):
+        return self.pars.rate_testing_active_tb
 
-    def apply(self, person_id, squeeze_factor):
-        """This is a Health System Interaction Event - start TB treatment
-        select appropriate treatment and request
-        if available, change person's properties
-        """
-        df = self.sim.population.props
-        p = self.module.parameters
-        now = self.sim.date
-        person = df.loc[person_id]
-        self.number_of_occurrences += 1  # The current appointment is included in the count.
+    @property
+    def ipt_coverage(self):
+        return self.pars.ipt_coverage
 
-        if not person["is_alive"]:
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
+    def parameters_changed(self):
+        self.ipt_plhiv = dict(zip(self.ipt_coverage.year, self.ipt_coverage.coverage_plhiv))
 
-        # if person already on treatment or not yet diagnosed, do nothing
-        if person["tb_on_treatment"] or not person["tb_diagnosed"]:
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
-
-        # ------------------------- HIV test referral ------------------------- #
-        # refer for HIV testing: all ages
-        # do not run if already HIV diagnosed or had test in last week
-        if not person["hv_diagnosed"] or (person["hv_last_test_date"] >= (now - DateOffset(days=7))):
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                hsi_event=hiv.HSI_Hiv_TestAndRefer(
-                    person_id=person_id,
-                    module=self.sim.modules["Hiv"],
-                    referred_from="Tb",
-                ),
-                priority=1,
-                topen=now,
-                tclose=None,
-            )
-
-        treatment_regimen = self.select_treatment(person_id)
-        # treatment supplied in kits, one kit per treatment course
-        treatment_available = self.get_consumables(
-            item_codes={self.module.item_codes_for_consumables_required[treatment_regimen]: 1}
+    def init_post(self):
+        super().init_post()
+        p = self.pars
+        self.hiv = self.other('hiv')
+        assert self.hiv is not None, 'Tb needs Hiv (TLO fails without it once anyone is cured)'
+        hb = self.other('healthburden')
+        if hb is not None:
+            self.daly_wts = dict(daly_tb=hb.get_daly_weight(0), daly_mdr_tb=hb.get_daly_weight(1), daly_tb_hiv=hb.get_daly_weight(7), daly_mdr_tb_hiv=hb.get_daly_weight(9))
+        hs = self.sim.healthsystem
+        code = hs.get_item_code_from_item_name
+        names = dict(sputum_test='ZN Stain', sputum_container='Sputum container', slides='Microscope slides, lime-soda-glass, pack of 50',
+                     gloves='Disposables gloves, powder free, 100 pieces per box', xpert_test='Xpert', chest_xray='X-ray',
+                     lead_apron='Lead rubber x-ray protective aprons up to 150kVp 0.50mm_each_CMST', culture_test='MGIT960 Culture and DST',
+                     tb_tx_adult='Cat. I & III Patient Kit A', tb_tx_child='Cat. I & III Patient Kit B', tb_retx_adult='Cat. II Patient Kit A1',
+                     tb_retx_child='Cat. II Patient Kit A2', tb_mdrtx='Treatment: second-line drugs', tb_ipt='Isoniazid/Pyridoxine, tablet 300 mg',
+                     tb_3HP='Isoniazid/Rifapentine')
+        self.items = {k: code(v) for k, v in names.items()}
+        it = self.items
+        sputum_extras = [it['sputum_container'], it['slides'], it['gloves']]
+        tests = dict( # Name: (property sensitivity, specificity, essential items, optional items)
+            tb_sputum_test_smear_positive=('sens_sputum_smear_positive', 'spec_sputum_smear_positive', it['sputum_test'], sputum_extras),
+            tb_sputum_test_smear_negative=('sensitivity_sputum_test_smear_negative', 'specificity_sputum_test_smear_negative', it['sputum_test'], sputum_extras),
+            tb_xpert_test_smear_positive=('sens_xpert_smear_positive', 'spec_xpert_smear_positive', it['xpert_test'], sputum_extras),
+            tb_xpert_test_smear_negative=('sens_xpert_smear_negative', 'spec_xpert_smear_negative', it['xpert_test'], sputum_extras),
+            tb_xray_smear_positive=('sens_xray_smear_positive', 'spec_xray_smear_positive', it['chest_xray'], it['lead_apron']),
+            tb_xray_smear_negative=('sens_xray_smear_negative', 'spec_xray_smear_negative', it['chest_xray'], it['lead_apron']),
+            tb_clinical=('sens_clinical', 'spec_clinical', None, None), # TLO: no items (it logs an empty request)
+            tb_culture_test=('sensitivity_culture_test', 'specificity_culture_test', it['culture_test'], None),
         )
+        self.tests = {k: (items, optional) for k, (_, _, items, optional) in tests.items()}
+        hs.dx_manager.register_dx_test(**{k: DxTest('tb_inf', target_categories=['active'], sensitivity=p[sens], specificity=p[spec])
+                                          for k, (sens, spec, _, _) in tests.items()}) # Consumables requested by run_test(), as TLO
+        self.districts_at_high_risk = set(self.tb_high_risk_distr.district_name)
+        self.ipt_plhiv = dict(zip(self.ipt_coverage.year, self.ipt_coverage.coverage_plhiv))
 
-        # if require MDR treatment, and not currently at level 2, refer to level 2
-        if (treatment_regimen == "tb_mdrtx") and (self.facility_level != "2"):
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                hsi_event=HSI_Tb_StartTreatment(
-                    person_id=person_id, module=self.module, facility_level="2"
-                ),
-                topen=self.sim.date + DateOffset(days=p["mdr_level2_appt_delay_days"]),
-                tclose=None,
-                priority=0,
-            )
-            return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
+        # TLO's initialise_population(), which comes before Hiv imposes the AIDS symptoms
+        incidence = self.incidence(self.date.year) * p.scaling_factor_WHO
+        self.assign_active_tb('ds', incidence, aids=False)
+        self.assign_active_tb('mdr', incidence * p.prop_mdr2010, aids=False)
+        self.send_for_screening_general()
+        n_years = int(p.TbActiveCasePoll_frequency_years)
+        self.regular(self.become_active, days=int(p.TbActiveEvent_frequency_days))
+        self.regular(self.regular_events, months=int(p.TbRegularEvents_frequency_months))
+        self.regular(self.self_cure, months=int(p.TbSelfCureEvent_frequency_months))
+        self.regular(self.active_case_poll, years=n_years, start=pd.DateOffset(years=n_years))
+        if p.type_of_scaleup != 'none':
+            self.regular(self.update_parameters_for_program_scaleup, years=1000, start=pd.Timestamp(int(p.scaleup_start_year), 1, 1)) # Once
+        self.regular(self.log, months=12, start=pd.DateOffset(years=1))
+        return
 
-        if treatment_available:
-            # start person on tb treatment - update properties
-            df.at[person_id, "tb_on_treatment"] = True
-            df.at[person_id, "tb_date_treated"] = now
-            df.at[person_id, "tb_treatment_regimen"] = treatment_regimen
+    # --- Linear models and helpers
 
-            if person["tb_diagnosed_mdr"]:
-                df.at[person_id, "tb_treated_mdr"] = True
-                df.at[person_id, "tb_date_treated_mdr"] = now
+    def randint(self, low, high, uids):
+        return int(low) + np.floor(self.rng.rvs(uids, repeats=True) * (int(high) - int(low))).astype(int)
 
-            # schedule first follow-up appointment
-            logger.debug(
-                key="message",
-                data=f"HSI_Tb_StartTreatment: scheduling first follow-up "
-                f"for person {person_id}",
-            )
+    def incidence(self, year):
+        inc = self.who_incidence_estimates
+        return inc.loc[inc.year == year, 'incidence_per_100k'].values[0] / 100_000
 
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_FollowUp(person_id=person_id, module=self.module),
-                topen=self.sim.date + DateOffset(months=p["follow_up_interval_months"]),
-                tclose=None,
-                priority=0,
-            )
+    def has_diabetes(self, uids):
+        cmd = self.other('cardiometabolicdisorders')
+        return cmd.nc_diabetes[uids] if cmd is not None else np.zeros(len(uids), dtype=bool)
 
-        # if treatment not available, return for treatment start in 1 week
-        # cap repeated visits at 5
-        else:
+    def active_tb_risk(self, uids, aids=True):
+        """ TLO's `active_tb` linear model (without the AIDS term when `aids` is False) """
+        p = self.pars
+        h = self.hiv
+        ls = self.sim.lifestyle
+        age = self.sim.demography.age_years[uids]
+        child = age <= 15
+        inf = h.hv_inf[uids]
+        ipt = self.tb_on_ipt[uids]
+        sup = h.hv_art[uids] == SUPP
+        epi = self.other('epi')
+        bcg = epi.va_bcg_all_doses[uids] if epi is not None else np.zeros(len(uids), dtype=bool)
+        rr = np.where(child, p.rr_tb_child, 1.0)
+        rr *= np.where(bcg & ~inf & (age < 10), p.rr_tb_bcg, 1.0)
+        rr *= np.where(ls.li_bmi[uids] >= ls.li_bmi.code(4), p.rr_tb_obese, 1.0)
+        rr *= np.where(ls.li_ex_alc[uids], p.rr_tb_alcohol, 1.0)
+        rr *= np.where(ls.li_tob[uids], p.rr_tb_smoking, 1.0)
+        rr *= np.where(~inf & ipt, np.where(child, p.rr_ipt_child, p.rr_ipt_adult), 1.0)
+        rr *= np.where(inf, p.rr_tb_hiv, 1.0)
+        if aids:
+            rr *= np.where(self.sim.symptommanager.has(uids, 'aids_symptoms'), p.rr_tb_aids, 1.0)
+        rr *= np.where(inf & sup & ~ipt, np.where(child, p.rr_tb_art_child, p.rr_tb_art_adult), 1.0)
+        rr *= np.where(inf & sup & ipt, np.where(child, p.rr_tb_art_child * p.rr_ipt_art_child, p.rr_tb_art_adult * p.rr_ipt_art_adult), 1.0)
+        rr *= np.where(inf & ~sup & ipt, np.where(child, p.rr_ipt_child_hiv, p.rr_ipt_adult_hiv), 1.0)
+        rr *= np.where(self.has_diabetes(uids), p.rr_tb_diabetes, 1.0)
+        return rr
 
-            if (
-                self.number_of_occurrences
-                <= self.module.parameters["tb_healthseekingbehaviour_cap"]
-            ):
+    def relapse_risk(self, uids, early):
+        """ TLO's `risk_relapse_early` (under 2 years since treatment) and `risk_relapse_late` linear models """
+        p = self.pars
+        child = self.sim.demography.age_years[uids] <= 15
+        ipt = self.tb_on_ipt[uids]
+        rr = np.where(self.hiv.hv_inf[uids], p.rr_relapse_hiv, 1.0) * np.where(ipt, np.where(child, p.rr_ipt_child, p.rr_ipt_adult), 1.0)
+        if not early:
+            return p.monthly_prob_relapse_2yrs * rr
+        rr *= np.where(self.tb_treatment_failure[uids], p.monthly_prob_relapse_tx_incomplete / p.monthly_prob_relapse_tx_complete, 1.0)
+        rr *= np.where(self.has_diabetes(uids), p.rr_relapse_diabetes, 1.0)
+        return p.monthly_prob_relapse_tx_complete * rr
 
-                self.sim.modules["HealthSystem"].schedule_hsi_event(
-                    self,
-                    topen=self.sim.date + DateOffset(weeks=p["treatment_retry_weeks"]),
-                    tclose=None,
-                    priority=0,
-                )
+    def death_rate(self, uids):
+        """ TLO's `death_rate` linear model """
+        p = self.pars
+        age = self.sim.demography.age_years[uids]
+        tx, smear = self.tb_on_treatment[uids], self.tb_smear[uids]
+        # TLO bug (kept to match TLO): the rates for treated children are separate predictors, so both apply to those
+        # aged 0-4 (0.05 * 0.06); fix: one predictor with .when(age <= 4).when(age <= 14)
+        r = np.where(tx & (age <= 4), p.death_rate_child0_4_treated, 1.0) * np.where(tx & (age <= 14), p.death_rate_child5_14_treated, 1.0)
+        r *= np.where(tx & (age >= 15), p.death_rate_adult_treated, 1.0)
+        r *= np.where(~tx, np.where(smear, p.death_rate_smear_pos_untreated, p.death_rate_smear_neg_untreated), 1.0)
+        return r * np.where(self.has_diabetes(uids), p.rr_death_diabetes, 1.0)
 
-    def select_treatment(self, person_id):
-        """
-        helper function to select appropriate treatment and check whether
-        consumables are available to start drug course
-        treatment will always be for ds-tb unless mdr has been identified
-        :return: drug_available [BOOL]
-        """
-        df = self.sim.population.props
-        p = self.module.parameters
-        person = df.loc[person_id]
+    def symptoms(self, uids):
+        """ Which of TB's symptoms each person has (any cause), [person, symptom], and whether they have any other """
+        sm = self.sim.symptommanager
+        tb = np.column_stack([sm.has(uids, s) for s in SYMPTOM_LIST])
+        other = np.zeros(len(uids), dtype=bool)
+        for s in sm.symptoms:
+            if s not in SYMPTOM_LIST:
+                other |= sm.has(uids, s)
+        return tb, other
 
-        treatment_regimen = None  # default return value
+    def refer_for_hiv_test(self, uids):
+        """ An HIV test for those not diagnosed with HIV, or tested in the past week """
+        # TLO bug (kept to match TLO): meant to skip those diagnosed or tested in the past week, it tests those tested
+        # in the past week; fix: ~hv_diagnosed & ~(hv_last_test_date >= today - 7)
+        h = self.hiv
+        refer = ~h.hv_diagnosed[uids] | (h.hv_last_test_date[uids] >= self.day - int(self.pars.hv_min_days_between_tests))
+        h.test_hsi.schedule(uids[refer], topen=self.day, priority=1, ref=REFERRED_FROM.index('Tb'))
 
-        # -------- MDR-TB -------- #
+    # --- Each day
 
-        if person["tb_diagnosed_mdr"]:
+    def step(self):
+        self.do_events()
+        return
 
-            treatment_regimen = "tb_mdrtx"
+    def regular_events(self):
+        """ TLO's `TbRegularEvents`: background screening, the end of treatment, and relapse """
+        self.send_for_screening_general()
+        self.end_treatment()
+        self.relapse()
 
-        # -------- First TB infection -------- #
-        # could be undiagnosed mdr or ds-tb: treat as ds-tb
+    def do_events(self):
+        today = self.day
+        while self.events.due(today):
+            for kind in ['decide_death', 'tb_death', 'continue_ipt']:
+                uids, data = self.events.pop(kind, today)
+                if len(uids):
+                    keep = alive_now(self.sim, uids)
+                    getattr(self, f'on_{kind}')(uids[keep], data[keep])
 
-        elif not person["tb_ever_treated"]:
+    def assign_active_tb(self, strain, incidence, aids=True):
+        """ Active TB, with a chance by risk, on a day in the next year (TLO's `assign_active_tb()`) """
+        alive = self.sim.people.alive.uids
+        eligible = alive[self.tb_inf[alive] != ACTIVE]
+        new = eligible[self.rng.rvs(eligible, repeats=True) < self.active_tb_risk(eligible, aids=aids) * incidence]
+        self.tb_strain[new] = strain
+        self.tb_scheduled_date_active[new] = self.day + self.randint(0, 365, new)
 
-            if person["age_years"] >= p['age_threshold_adult_years']:
-                # treatment for ds-tb: adult
-                treatment_regimen = "tb_tx_adult"
-            else:
-                # treatment for ds-tb: child
-                treatment_regimen = "tb_tx_child"
+    def untreated_share(self, strain):
+        """ The share of active cases of a strain not on (the right) treatment """
+        alive = self.sim.people.alive.uids
+        active = alive[(self.tb_inf[alive] == ACTIVE) & (self.tb_strain[alive] == self.tb_strain.code(strain))]
+        treated = self.tb_on_treatment[active]
+        if strain == 'mdr':
+            treated &= self.tb_treatment_regimen[active] == self.tb_treatment_regimen.code('tb_mdrtx')
+        return 1 - treated.sum() / len(active) if len(active) else 1
 
-        # -------- Secondary TB infection -------- #
-        # person has been treated before
-        # possible treatment failure or subsequent reinfection
-        else:
+    def active_case_poll(self):
+        """ TLO's `TbActiveCasePoll`: the year's new active cases, by WHO's incidence scaled by the share untreated """
+        p = self.pars
+        incidence = self.incidence(min(self.date.year, p.data_end)) * p.scaling_factor_WHO
+        ds, mdr = self.untreated_share('ds'), self.untreated_share('mdr')
+        self.assign_active_tb('ds', incidence * ds)
+        self.assign_active_tb('mdr', incidence * p.prop_mdr2010 * mdr)
 
-            if person["age_years"] >= p['age_threshold_adult_years']:
-                # treatment for reinfection ds-tb: adult
-                treatment_regimen = "tb_retx_adult"
+    def send_for_screening_general(self):
+        """ Screening, by chance, of those not diagnosed or on treatment, on a day in the next month """
+        p = self.pars
+        alive = self.sim.people.alive.uids
+        these = alive[~self.tb_diagnosed[alive] & ~self.tb_on_treatment[alive] & (self.rng.rvs(alive, repeats=True) < p.rate_testing_general_pop)]
+        n_days = self.days_from_now(months=int(p.screening_scheduling_window_months)) - self.day
+        self.screening_hsi.schedule(these, topen=self.day + self.randint(0, n_days, these), priority=0, level='1a', facility=0)
 
-            else:
-                # treatment for reinfection ds-tb: child
-                treatment_regimen = "tb_retx_child"
+    def end_treatment(self):
+        """ The end of treatment courses: failure (back to screening) or cure (latent) """
+        p = self.pars
+        alive = self.sim.people.alive.uids
+        on = alive[self.tb_on_treatment[alive]]
+        regimen = self.tb_treatment_regimen[on]
+        R = self.tb_treatment_regimen.code
+        ds = (regimen == R('tb_tx_adult')) | (regimen == R('tb_tx_child'))
+        retx = (regimen == R('tb_retx_adult')) | (regimen == R('tb_retx_child'))
+        mdr = regimen == R('tb_mdrtx')
+        months = np.where(ds, p.ds_treatment_length, np.where(retx, p.ds_retreatment_length, p.mdr_treatment_length))
+        ends = (ds | retx | mdr) & (self.day > add_months(self.sim, self.tb_date_treated[on], months))
+        u = self.rng.rvs(on, repeats=True)
+        age = self.sim.demography.age_years[on]
+        strain_mdr = self.tb_strain[on] == self.tb_strain.code('mdr')
+        fail_ds = np.where(age < p.age_threshold_infant_years, 1 - p.prob_tx_success_0_4,
+                           np.where(age < p.age_threshold_adult_years, 1 - p.prob_tx_success_5_14, 1 - p.prob_tx_success_ds))
+        failure = ends & ((ds & ((u < fail_ds) | strain_mdr)) | (mdr & strain_mdr & (u < 1 - p.prob_tx_success_mdr))) # Retreatment always cures
+        fail = on[failure]
+        self.tb_treatment_failure[fail] = True
+        self.tb_ever_treated[fail] = True
+        self.screening_hsi.schedule(fail, topen=self.day, priority=0, level='1a', facility=0)
+        cure = on[ends & ~failure]
+        end = on[ends]
+        self.tb_diagnosed[end] = False
+        self.tb_on_treatment[end] = False
+        self.tb_treated_mdr[end] = False
+        self.tb_ever_treated[end] = True
+        self.tb_inf[cure] = 'latent'
+        self.tb_date_latent[cure] = self.day
+        self.tb_smear[cure] = False
+        self.sim.symptommanager.clear_symptoms(cure, self)
+        h = self.hiv
+        self.sim.symptommanager.clear_symptoms(cure[h.hv_inf[cure] & (h.hv_art[cure] == SUPP)], h)
 
-        return treatment_regimen
+    def relapse(self):
+        """ TLO's `relapse_event()`: active again (today) with a monthly chance after treatment, higher in the first 2 years """
+        p = self.pars
+        alive = self.sim.people.alive.uids
+        prior = alive[self.tb_ever_treated[alive] & (self.tb_inf[alive] == LATENT)]
+        early = self.day < add_months(self.sim, self.tb_date_treated[prior], 12 * int(p.relapse_early_late_cutoff_years))
+        relapse = np.zeros(len(prior), dtype=bool)
+        for rows, is_early in [(early, True), (~early, False)]:
+            relapse[rows] = self.rng.rvs(prior[rows], repeats=True) < self.relapse_risk(prior[rows], is_early)
+        self.tb_scheduled_date_active[prior[relapse]] = self.day
 
+    def self_cure(self):
+        """ TLO's `TbSelfCureEvent`: a third of active cases a year (not just started) cure themselves, unless HIV-positive and not suppressed """
+        p = self.pars
+        h = self.hiv
+        alive = self.sim.people.alive.uids
+        u = self.rng.rvs(alive, repeats=True)
+        can = (self.tb_inf[alive] == ACTIVE) & (self.tb_date_active[alive] < self.day) & (u < 1 / p.duration_active_disease_years)
+        inf = h.hv_inf[alive]
+        art = alive[can & inf & (h.hv_art[alive] == SUPP)]
+        cured = alive[can & (~inf | (h.hv_art[alive] == SUPP))]
+        self.tb_inf[cured] = 'latent' # TLO leaves tb_date_latent, and any treatment, as they were
+        self.tb_diagnosed[cured] = False
+        self.tb_smear[cured] = False
+        self.sim.symptommanager.clear_symptoms(cured, self)
+        self.sim.symptommanager.clear_symptoms(art, h)
 
-# # ---------------------------------------------------------------------------
-# #   Follow-up appts
-# # ---------------------------------------------------------------------------
-class HSI_Tb_FollowUp(HSI_Event, IndividualScopeEventMixin):
-    """
-    This is a Health System Interaction Event
-    clinical monitoring for tb patients on treatment
-    will schedule sputum smear test if needed
-    if positive sputum smear, schedule xpert test for drug sensitivity
-    then schedule the next follow-up appt if needed
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, Tb)
-
-        self.TREATMENT_ID = "Tb_Test_FollowUp"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"TBFollowUp": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-
-    def apply(self, person_id, squeeze_factor):
-        p = self.module.parameters
-        df = self.sim.population.props
-        person = df.loc[person_id]
-
-        # Do not run if the person is not alive, or is not currently on treatment
-        if (not person["is_alive"]) or (not person["tb_on_treatment"]):
+    def become_active(self):
+        """ TLO's `TbActiveEvent`: active TB for those scheduled today (unless on IPT or treatment), with symptoms, death or AIDS, and testing """
+        p = self.pars
+        h = self.hiv
+        alive = self.sim.people.alive.uids
+        when = self.tb_scheduled_date_active[alive]
+        new = alive[(when >= self.day) & (when < self.day + int(p.TbActiveEvent_frequency_days)) & ~self.tb_on_ipt[alive] & ~self.tb_on_treatment[alive]]
+        if not len(new):
             return
+        self.tb_inf[new] = 'active'
+        self.tb_date_active[new] = self.day
+        self.tb_smear[new] = False
+        self.sim.symptommanager.change_symptom(new, SYMPTOM_LIST, '+', self)
+        inf = h.hv_inf[new]
+        hiv_pos, hiv_neg = new[inf], new[~inf]
+        self.tb_smear[hiv_pos[self.rng.rvs(hiv_pos, repeats=True) < p.prop_smear_positive_hiv]] = True
+        self.tb_smear[hiv_neg[self.rng.rvs(hiv_neg, repeats=True) < p.prop_smear_positive]] = True
+        months = self.randint(p.death_timing_hiv_negative_min_months, p.death_timing_hiv_negative_max_months, hiv_neg) # TLO: int(uniform(1, 6))
+        self.events.add('decide_death', hiv_neg, add_months(self.sim, self.day, months))
+        year = min(2019, max(2011, self.date.year))
+        rates = self.rate_testing_active_tb
+        rate = rates.loc[rates.year == year, 'treatment_coverage'].values[0] / 100 / p.prob_treatment_availability
+        screen = new[self.rng.rvs(new, repeats=True) < rate]
+        self.screening_hsi.schedule(screen, topen=self.day + int(p.min_days_symptomatic_required_for_screening), priority=0, level='1a', facility=0)
+        hiv_pos = hiv_pos[alive_now(self.sim, hiv_pos)]
+        if hasattr(h, 'on_aids_onset'):
+            h.on_aids_onset(hiv_pos, np.full(len(hiv_pos), TB)) # TLO's HivAidsOnsetEvent, today
+        else: # Without Hiv (e.g. with its dummy), the same as those without HIV
+            months = self.randint(p.death_timing_hiv_positive_min_months, p.death_timing_hiv_positive_max_months, hiv_pos)
+            self.events.add('decide_death', hiv_pos, add_months(self.sim, self.day, months))
 
-        ACTUAL_APPT_FOOTPRINT = self.EXPECTED_APPT_FOOTPRINT
+    def on_decide_death(self, uids, data):
+        """ TLO's `TbDecideDeathEvent`: if still active, death with a chance, after 5-9 days in hospital """
+        p = self.pars
+        uids = uids[self.tb_inf[uids] == ACTIVE]
+        dies = uids[self.rng.rvs(uids, repeats=True) < self.death_rate(uids)]
+        beddays = self.randint(p.length_of_inpatient_stay_if_terminal[0], p.length_of_inpatient_stay_if_terminal[1], dies)
+        self.eol_hsi.schedule(dies, topen=self.day, priority=0, info=beddays)
+        self.events.add('tb_death', dies, self.day + beddays)
 
-        # months since treatment start - to compare with monitoring schedule
-        # make sure it's an integer value
-        months_since_tx = int(
-            (self.sim.date - df.at[person_id, "tb_date_treated"]).days / 30.5
-        )
+    def on_tb_death(self, uids, data):
+        """ TLO's `TbDeathEvent` (if still active) """
+        self.sim.demography.do_death(uids[self.tb_inf[uids] == ACTIVE], 'TB')
 
-        logger.debug(
-            key="message",
-            data=f"HSI_Tb_FollowUp: person {person_id} on month {months_since_tx} of treatment",
-        )
+    def on_continue_ipt(self, uids, data):
+        """ TLO's `Tb_DecisionToContinueIPT`: off IPT, with more for some people with HIV """
+        p = self.pars
+        h = self.hiv
+        self.tb_on_ipt[uids] = False
+        # TLO bug (kept to match TLO): continues only those who started IPT over 36 months ago, which none who just
+        # finished 6 months have; fix: tb_date_ipt > today - 36 months
+        maybe = uids[h.hv_diagnosed[uids] & ~self.tb_diagnosed[uids] & (self.tb_date_ipt[uids] < self.day - int(p.max_duration_ipt_continued_treatment_months * 30.5))]
+        cont = maybe[self.rng.rvs(maybe, repeats=True) < p.prob_retained_ipt_6_months]
+        self.ipt_hsi.schedule(cont, topen=self.day, tclose=self.day + int(p.ipt_appointment_window_days), priority=0, info=0)
 
-        # default clinical monitoring schedule for first infection ds-tb
-        xperttest_result = None
-        follow_up_times = p["followup_times"]
-        sputum_fup = follow_up_times["ds_sputum"].dropna()
-        treatment_length = p["ds_treatment_length"]
+    def consider_ipt_for_those_initiating_art(self, uids):
+        """ IPT, with the year's coverage, for people starting ART without active TB (called by Hiv) """
+        year = min(self.date.year, 2050)
+        coverage = self.ipt_plhiv[year]
+        u = self.rng.rvs(uids, repeats=True)
+        ipt = uids[(self.tb_inf[uids] != ACTIVE) & (u < coverage)]
+        self.ipt_hsi.schedule(ipt, topen=self.day, priority=1, info=0)
 
-        # if previously treated:
-        if ((person["tb_treatment_regimen"] == "tb_retx_adult") or
-                (person["tb_treatment_regimen"] == "tb_retx_child")):
+    def ipt_for_contacts(self, uids):
+        """ IPT for the five children (5 or under) at highest risk in the district of each newly diagnosed person, with the year's coverage """
+        p = self.pars
+        d = self.sim.demography
+        cov = self.ipt_coverage
+        year = self.date.year if self.date.year < 2020 else 2019
+        coverage = cov.loc[cov.year == year, 'coverage_paediatric'].values[0] / 100
+        alive = self.sim.people.alive.uids
+        for uid in uids:
+            district = d.district_of_residence.labels(ss.uids([uid]))[0]
+            if not ((district in self.districts_at_high_risk) & (self.rng.rvs(1)[0] < coverage)):
+                continue
+            eligible = alive[(d.age_years[alive] <= p.age_eligibility_for_ipt) & ~self.tb_diagnosed[alive] & (d.district_of_residence[alive] == d.district_of_residence[ss.uids([uid])][0])]
+            if len(eligible):
+                top = eligible[np.argsort(-self.active_tb_risk(eligible), kind='stable')[:int(p.number_high_risk_contacts)]]
+                self.ipt_hsi.schedule(top, topen=self.day, priority=1, info=0)
 
-            # if strain is ds and person previously treated:
-            sputum_fup = follow_up_times["ds_retreatment_sputum"].dropna()
-            treatment_length = p["ds_retreatment_length"]
+    def diagnosed(self, uids):
+        """ Diagnosed with active TB today, and referred to start treatment """
+        self.tb_diagnosed[uids] = True
+        self.tb_date_diagnosed[uids] = self.day
+        self.treatment_hsi.schedule(uids, topen=self.day, priority=0, level='1a', info=0)
 
-        # if person diagnosed with mdr - this treatment schedule takes precedence
-        elif person["tb_treatment_regimen"] == "tb_mdrtx":
+    def update_parameters_for_program_scaleup(self):
+        """ TLO's `TbScaleUpEvent`: the parameters of a 'target' or 'max' scale-up """
+        from tlo.util import parse_csv_values_for_columns_with_mixed_datatypes
+        p = self.pars
+        table = self.scaleup_parameters.copy()
+        for col in table.columns:
+            table[col] = table[col].apply(parse_csv_values_for_columns_with_mixed_datatypes)
+        sp = table.set_index('parameter_name')['value' if p.type_of_scaleup == 'target' else 'prior_max'].to_dict()
+        self.rate_testing_active_tb['treatment_coverage'] = sp['tb_treatment_coverage']
+        for k in ['prob_tx_success_ds', 'prob_tx_success_mdr', 'prob_tx_success_0_4', 'prob_tx_success_5_14']:
+            p[k] = sp[f'tb_{k}']
+        p.first_line_test, p.second_line_test = sp['first_line_test'], sp['second_line_test']
+        self.ipt_coverage['coverage_plhiv'] = sp['ipt_coverage_plhiv']
+        self.ipt_plhiv = dict(zip(self.ipt_coverage.year, self.ipt_coverage.coverage_plhiv))
+        self.ipt_coverage['coverage_paediatric'] = sp['ipt_coverage_paediatric']
 
-            sputum_fup = follow_up_times["mdr_sputum"].dropna()
-            treatment_length = p["mdr_treatment_length"]
+    def scaled_up(self):
+        p = self.pars
+        return p.type_of_scaleup != 'none' and self.date.year >= p.scaleup_start_year
 
-        # check schedule for sputum test and perform if necessary
-        if months_since_tx in sputum_fup:
-            ACTUAL_APPT_FOOTPRINT = self.make_appt_footprint(
-                {"TBFollowUp": 1, "LabTBMicro": 1}
-            )
+    def on_birth(self, mothers, children):
+        """ IPT for the children of mothers diagnosed with TB (from 2014) """
+        p = self.pars
+        if self.date.year >= p.ipt_start_date:
+            these = children[self.tb_diagnosed[mothers]]
+            self.ipt_hsi.schedule(these, topen=self.day, tclose=self.day + int(p.ipt_scheduling_window_child_of_tb_mother_days), priority=1, info=0)
 
-            # choose test parameters based on smear status
-            if person["tb_smear"]:
-                test_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                    dx_tests_to_run="tb_sputum_test_smear_positive", hsi_event=self
-                )
-            else:
-                test_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                    dx_tests_to_run="tb_sputum_test_smear_negative", hsi_event=self
-                )
-            if test_result is not None:
-                # Add used equipment
-                self.add_equipment({'Sputum Collection box', 'Ordinary Microscope'})
+    def report_daly_values(self):
+        alive = self.sim.people.alive.uids
+        active = self.tb_inf[alive] == ACTIVE
+        mdr = self.tb_strain[alive] == self.tb_strain.code('mdr')
+        ds = self.tb_strain[alive] == self.tb_strain.code('ds')
+        inf = self.hiv.hv_inf[alive]
+        w = np.zeros(len(alive))
+        # TLO bug (kept to match TLO): MDR-TB without HIV gets the weight of drug-susceptible TB; fix: daly_mdr_tb
+        w[active & (ds | mdr) & ~inf] = self.daly_wts['daly_tb']
+        w[active & ds & inf] = self.daly_wts['daly_tb_hiv']
+        w[active & mdr & inf] = self.daly_wts['daly_mdr_tb_hiv']
+        return w
 
-            # if sputum test was available and returned positive and not diagnosed with mdr, schedule xpert test
-            if test_result and not person["tb_diagnosed_mdr"]:
-                ACTUAL_APPT_FOOTPRINT = self.make_appt_footprint(
-                    {"TBFollowUp": 1, "LabTBMicro": 1, "LabMolec": 1}
-                )
-                if person["tb_smear"]:
-                    xperttest_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                        dx_tests_to_run="tb_xpert_test_smear_positive", hsi_event=self
-                    )
-                else:
-                    xperttest_result = self.sim.modules["HealthSystem"].dx_manager.run_dx_test(
-                        dx_tests_to_run="tb_xpert_test_smear_negative", hsi_event=self
-                    )
-                if xperttest_result is not None:
-                    # Add used equipment
-                    self.add_equipment({'Sputum Collection box', 'Gene Expert (16 Module)'})
+    # --- Logging
 
-        # if xpert test returns new mdr-tb diagnosis
-        if xperttest_result and (df.at[person_id, "tb_strain"] == "mdr"):
-            df.at[person_id, "tb_diagnosed_mdr"] = True
-            # already diagnosed with active tb so don't update tb_date_diagnosed
-            df.at[person_id, "tb_treatment_failure"] = True
+    def log(self):
+        """ TLO's `TbLoggingEvent` (it counts the dead too, where it doesn't say alive) """
+        n = self.sim.people.uid.len_used
+        age, alive = ages_ever(self.sim)
+        raw = lambda arr: arr.raw[:n]
+        year_ago = self.days_from_now(months=-12)
+        new_active = raw(self.tb_date_active) >= year_ago
+        inf = raw(self.hiv.hv_inf)
+        tb = raw(self.tb_inf)
+        n_new = int(new_active.sum())
+        n_hiv = int((new_active & inf).sum())
+        for k, v in dict(date=self.date.year, num_new_active_tb=n_new).items():
+            self.tb_outputs.setdefault(k, []).append(v) # For calibration
+        logger.info(key='tb_incidence', description='Number new active and latent TB cases, total and in PLHIV',
+                    data={'num_new_active_tb': n_new, 'num_new_latent_tb': int((raw(self.tb_date_latent) >= year_ago).sum()),
+                          'num_new_active_tb_in_hiv': n_hiv, 'prop_active_tb_in_plhiv': n_hiv / n_new if n_new else 0.0})
+        frac = lambda num, den: num.sum() / den.sum() if den.sum() else 0.0
+        adult, child = alive & (age >= 15), alive & (age < 15)
+        active, latent = tb == ACTIVE, tb == LATENT
+        logger.info(key='tb_prevalence', description='Prevalence of active and latent TB cases, total and in PLHIV',
+                    data={'tbPrevActive': (active & alive).sum() / alive.sum(), 'tbPrevActiveAdult': frac(active & adult, adult),
+                          'tbPrevActiveChild': frac(active & child, child), 'tbPrevLatent': (latent & alive).sum() / alive.sum(),
+                          'tbPrevLatentAdult': frac(latent & adult, adult), 'tbPrevLatentChild': frac(latent & child, child)})
+        new_mdr = int(((raw(self.tb_strain) == self.tb_strain.code('mdr')) & new_active).sum())
+        logger.info(key='tb_mdr', description='Incidence of new active MDR cases and the proportion of TB cases that are MDR',
+                    data={'tbNewActiveMdrCases': new_mdr, 'tbPropActiveCasesMdr': new_mdr / n_new if new_mdr else 0.0})
+        treated = raw(self.tb_date_treated) >= year_ago
+        new_dx = int((new_active & (raw(self.tb_date_diagnosed) >= year_ago)).sum())
+        new_ipt = int((raw(self.tb_date_ipt) >= year_ago).sum())
+        logger.info(key='tb_treatment', description='TB treatment coverage',
+                    data={'tbNewDiagnosis': new_dx, 'tbPropDiagnosed': new_dx / n_new if new_dx else 0.0,
+                          'tbTreatmentCoverage': (new_active & treated).sum() / n_new if n_new else 0.0,
+                          'tbIptCoverage': new_ipt / alive.sum() if new_ipt else 0.0})
+        delays = raw(self.tb_date_treated) - raw(self.tb_date_active)
+        logger.info(key='tb_treatment_delays', description='TB time from onset to treatment',
+                    data={'tbTreatmentDelayAdults': delays[(age >= 16) & treated].tolist(), 'tbTreatmentDelayChildren': delays[(age < 16) & treated].tolist()})
+        false_pos = ~(raw(self.tb_date_active) >= self.days_from_now(months=-36)) & treated
+        fp_a, fp_c = int((false_pos & (age >= 16)).sum()), int((false_pos & (age < 16)).sum())
+        tx_a, tx_c = int((treated & (age >= 16)).sum()), int((treated & (age < 16)).sum())
+        logger.info(key='tb_false_positive', description='TB numbers on treatment without disease',
+                    data={'tbNumFalsePositiveAdults': fp_a, 'tbNumFalsePositiveChildren': fp_c,
+                          'tbPropFalsePositiveAdults': fp_a / tx_a if fp_a else 0.0, 'tbPropFalsePositiveChildren': fp_c / tx_c if fp_c else 0.0})
 
-            # restart treatment (new regimen) if newly diagnosed with mdr-tb
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_StartTreatment(person_id=person_id, module=self.module),
-                topen=self.sim.date,
-                tclose=None,
-                priority=0,
-            )
-
-        # for all ds cases and known mdr cases:
-        # schedule next clinical follow-up appt if still within treatment length
-        elif months_since_tx < treatment_length:
-            follow_up_date = self.sim.date + DateOffset(months=p["follow_up_interval_months"])
-            logger.debug(
-                key="message",
-                data=f"HSI_Tb_FollowUp: scheduling next follow-up "
-                     f"for person {person_id} on {follow_up_date}",
-            )
-
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_FollowUp(person_id=person_id, module=self.module),
-                topen=follow_up_date,
-                tclose=None,
-                priority=0,
-            )
-
-        return ACTUAL_APPT_FOOTPRINT
+    def report_summary_stats(self):
+        alive = self.sim.people.alive.uids
+        return {'number_with_active_tb': self.count_by_sex_and_age(self.tb_inf[alive] == self.tb_inf.code('active'))}
 
 
-# ---------------------------------------------------------------------------
-#   IPT
-# ---------------------------------------------------------------------------
-class HSI_Tb_Start_or_Continue_Ipt(HSI_Event, IndividualScopeEventMixin):
+# --- HSIs
+
+class HSI_Tb_ScreeningAndRefer(StatefulHSI):
     """
-    This is a Health System Interaction Event - give ipt to reduce risk of active TB
-    It can be scheduled by:
-    * HIV.HSI_Hiv_StartOrContinueTreatment for PLHIV, diagnosed and on ART
-    * Tb.HSI_Tb_StartTreatment for up to 5 contacts of diagnosed active TB case
-
-    Isoniazid preventive therapy for HIV-infected children : 6 months, 180 doses
-    3HP (Isoniazid/Rifapentine) for adults: 12 weeks, 12 doses
-    3HP for children ages >2 yrs hiv-
+    Screening for TB symptoms, then a test: x-ray for children under 5; sputum smear (then clinical) or Xpert (at level
+    1b/2, referring there from 1a) for others; sputum smear then clinical diagnosis if those aren't available. Field
+    `facility`: 0 at level 1a, 1 referred to 1b (TLO's level '2', as 1b and 2 are merged).
     """
+    TREATMENT_ID = 'Tb_Test_Screening'
+    FACILITY_LEVEL = '1a'
+    APPTS = [{'Over5OPD': 1}, {}, {'Under5OPD': 1}, {'Over5OPD': 1, 'LabTBMicro': 1}, {'Over5OPD': 2, 'LabTBMicro': 1}]
+    FIELDS = dict(facility=0)
 
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-        self.TREATMENT_ID = "Tb_Prevention_Ipt"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({"Over5OPD": 1})
-        self.ACCEPTED_FACILITY_LEVEL = '1a'
-        self.number_of_occurrences = 0
-
-    def apply(self, person_id, squeeze_factor):
-
-        logger.debug(key="message", data=f"Starting IPT for person {person_id}")
-        self.number_of_occurrences += 1
-
-        df = self.sim.population.props  # shortcut to the dataframe
-        p = self.module.parameters
-        now = self.sim.date
-
-        person = df.loc[person_id]
-
-        # Do not run if the person is not alive or already on IPT or diagnosed active infection
-        if (
-            (not person["is_alive"])
-            or person["tb_on_ipt"]
-            or person["tb_diagnosed"]
-        ):
-            return
-
-        # refer for HIV testing: all ages
-        # do not run if already HIV diagnosed or had test in last week
-        if not person["hv_diagnosed"] or (
-            person["hv_last_test_date"] >= (now - DateOffset(days=p["hv_min_days_between_tests"]))
-        ):
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                hsi_event=hiv.HSI_Hiv_TestAndRefer(
-                    person_id=person_id,
-                    module=self.sim.modules["Hiv"],
-                    referred_from="Tb",
-                ),
-                priority=1,
-                topen=now,
-                tclose=None,
-            )
-        # if currently have symptoms of TB, refer for screening/testing
-        persons_symptoms = self.sim.modules["SymptomManager"].has_what(person_id=person_id)
-        if any(x in self.module.symptom_list for x in persons_symptoms):
-
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_ScreeningAndRefer(person_id=person_id, module=self.module),
-                topen=self.sim.date,
-                tclose=self.sim.date + pd.DateOffset(days=p["screening_appointment_window_days"]),
-                priority=0,
-            )
-
-        else:
-            # Check/log use of consumables, and give IPT if available
-            # from 2019, 3HP given if eligible, no follow-up
-            if (self.sim.date.year >= 2019) and (person["age_years"] >= p["age_threshold_adult_years"]):
-                # 12 weeks dispensation, once weekly
-                drugs_available = self.get_consumables(
-                    item_codes={
-                        self.module.item_codes_for_consumables_required["tb_3HP"]:
-                            p['number_doses_3hp_per_dispensation']}
-                )
-                days_to_follow_up = p['number_doses_3hp_per_dispensation'] * 7  # dosage is weekly
-
-            else:
-                # 6 months dispensation, once daily
-                drugs_available = self.get_consumables(
-                    item_codes={
-                        self.module.item_codes_for_consumables_required["tb_ipt"]:
-                            p['number_doses_ipt_per_dispensation']})
-                days_to_follow_up = p['number_doses_ipt_per_dispensation']
-
-            # if available, schedule IPT decision
-            if drugs_available:
-                # Update properties
-                df.at[person_id, "tb_on_ipt"] = True
-                df.at[person_id, "tb_date_ipt"] = self.sim.date
-
-                # schedule decision to continue or end IPT after prescription ends
-                self.sim.schedule_event(
-                    Tb_DecisionToContinueIPT(self.module, person_id),
-                    self.sim.date + DateOffset(days=days_to_follow_up),
-                )
-
-            else:
-                # Reschedule this HSI to occur again, up to 5 times in total
-                if (
-                    self.number_of_occurrences
-                    <= self.module.parameters["tb_healthseekingbehaviour_cap"]
-                ):
-                    self.sim.modules["HealthSystem"].schedule_hsi_event(
-                        self,
-                        topen=self.sim.date + pd.DateOffset(days=p["ipt_scheduling_delay_days_min"]),
-                        tclose=self.sim.date + pd.DateOffset(days=p["ipt_scheduling_delay_days_max"]),
-                        priority=0,
-                    )
-
-
-class HSI_Tb_EndOfLifeCare(HSI_Event, IndividualScopeEventMixin):
-    """
-    this is a hospital stay for terminally-ill patients with TB
-    it does not affect disability weight or probability of death
-    no consumables are logged but health system capacity (HR) is allocated
-    there are no consequences if hospital bed is not available as person has scheduled death
-    already within 2 weeks
-    """
-
-    def __init__(self, module, person_id, beddays=None):
-        super().__init__(module, person_id=person_id)
-        assert isinstance(module, Tb)
-
-        p = self.module.parameters
-        self.TREATMENT_ID = "Tb_PalliativeCare"
-        self.EXPECTED_APPT_FOOTPRINT = self.make_appt_footprint({})
-        self.ACCEPTED_FACILITY_LEVEL = "2"
-
-        if beddays is None:
-            beddays_avg = round((p['length_of_inpatient_stay_if_terminal'][0] +
-                                 p['length_of_inpatient_stay_if_terminal'][1]) /
-                                len(p['length_of_inpatient_stay_if_terminal']), 1)
-            beddays = beddays_avg
-        self.beddays = beddays
-        self.BEDDAYS_FOOTPRINT = self.make_beddays_footprint({"general_bed": self.beddays})
-
-    def apply(self, person_id, squeeze_factor):
-        df = self.sim.population.props
-        hs = self.sim.modules["HealthSystem"]
-
-        if not df.at[person_id, "is_alive"]:
-            return hs.get_blank_appt_footprint()
-
-        logger.debug(
-            key="message",
-            data=f"HSI_Tb_EndOfLifeCare: inpatient admission for {person_id}",
-        )
-
-
-class Tb_DecisionToContinueIPT(Event, IndividualScopeEventMixin):
-    """Helper event that is used to 'decide' if someone on IPT should continue or end
-    This event is scheduled by 'HSI_Tb_Start_or_Continue_Ipt' after 6 months
-
-    * end IPT for all
-    * schedule further IPT for HIV+ if still eligible (no active TB diagnosed, <36 months IPT)
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-    def apply(self, person_id):
-        df = self.sim.population.props
-        p = self.module.parameters
-        person = df.loc[person_id]
+    def run(self, uids, keys):
         m = self.module
+        p = m.pars
+        t = self.t
+        today = m.day
+        fp = np.zeros(len(uids), dtype=int)
+        skip = m.tb_diagnosed[uids] | (m.tb_on_treatment[uids] & ~m.tb_treatment_failure[uids]) | (m.tb_date_tested[uids] >= today - int(p.tb_min_days_between_tests))
+        tb_sym, other_sym = m.symptoms(uids)
+        has_all = tb_sym.all(axis=1)
+        skip |= ~tb_sym.any(axis=1) # No symptoms of TB: no tests (and no footprint)
+        fp[skip] = 1
+        go = ~skip
+        smear = m.tb_smear[uids]
+        result, done = np.zeros(len(uids), dtype=bool), np.zeros(len(uids), dtype=bool)
+        test = lambda name, rows: run_test(self, m.tests, name, uids[rows]) if rows.any() else (np.zeros(0, bool), np.zeros(0, bool))
 
-        if not (person["is_alive"]):
-            return
+        def by_smear(kind, rows):
+            for s, name in [(True, f'tb_{kind}_smear_positive'), (False, f'tb_{kind}_smear_negative')]:
+                these = rows & (smear == s)
+                result[these], done[these] = test(name, these)
 
-        # default update properties for all
-        df.at[person_id, "tb_on_ipt"] = False
+        child = go & (m.sim.demography.age_years[uids] < p.age_threshold_infant_years)
+        fp[child] = 2
+        m.xray_1b_hsi.schedule(uids[child], topen=today, priority=0, info=0)
+        done[child] = True # TLO's result False, which counts as a test (so no other test follows)
+        h = m.hiv
+        xpert = go & ~child & (m.tb_ever_treated[uids] | h.hv_diagnosed[uids] | (p.first_line_test == 'xpert'))
+        sputum = go & ~child & ~xpert
+        fp[sputum] = 3
+        by_smear('sputum_test', sputum)
+        # TLO bug (kept to match TLO): meant for those with all the symptoms of TB, the clinical diagnosis after a
+        # negative smear is for those with no symptoms but TB's; fix: has_all
+        clinical = sputum & ~smear & ~other_sym
+        result[clinical], done[clinical] = test('tb_clinical', clinical)
+        self.add_equipment(uids[sputum & done], {'Sputum Collection box', 'Ordinary Microscope', 'Centrifuge'}) # After the clinical diagnosis, as TLO
+        refer = xpert & (t['facility'][keys] == 0) # Xpert is at level 1b/2: referred there tomorrow
+        self.schedule(uids[refer], topen=today + int(p.xpert_appointment_delay_days), priority=0, level='2', facility=1)
+        fp[refer] = 0
+        xpert &= ~refer
+        by_smear('xpert_test', xpert)
+        self.add_equipment(uids[xpert & done], {'Sputum Collection box', 'Gene Expert (16 Module)'})
+        again = (sputum | xpert) & ~done # Neither available: sputum smear, needing another appointment
+        fp[again] = 4
+        by_smear('sputum_test', again)
+        self.add_equipment(uids[again & done], {'Sputum Collection box', 'Ordinary Microscope'})
+        last = (sputum | xpert) & ~done
+        result[last], done[last] = test('tb_clinical', last)
 
-        # decide whether PLHIV will continue
-        if (
-            person["hv_diagnosed"]
-            and (not person["tb_diagnosed"])
-            and (person["tb_date_ipt"] < (self.sim.date -
-                                          pd.DateOffset(days=p['max_duration_ipt_continued_treatment_months'] * 30.5)))
-            and (m.rng.random_sample() < m.parameters["prob_retained_ipt_6_months"])
-        ):
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                HSI_Tb_Start_or_Continue_Ipt(person_id=person_id, module=m),
-                topen=self.sim.date,
-                tclose=self.sim.date + pd.DateOffset(days=p["ipt_appointment_window_days"]),
-                priority=0,
-            )
+        m.tb_diagnosed_mdr[uids[result & xpert & (m.tb_strain[uids] == m.tb_strain.code('mdr'))]] = True
+        m.tb_date_tested[uids[done & (sputum | xpert | child)]] = today
+        pos = uids[result & (sputum | xpert)]
+        m.diagnosed(pos)
+        m.ipt_for_contacts(pos)
+        if m.scaled_up(): # Culture for those still negative with all the symptoms of TB
+            m.culture_hsi.schedule(uids[(sputum | xpert | child) & ~result & has_all], topen=today, priority=0, info=0)
+        t['fp'][keys] = fp
 
 
-# ---------------------------------------------------------------------------
-#   Deaths
-# ---------------------------------------------------------------------------
+class HSI_Tb_ClinicalDiagnosis(OnePassHSI):
+    """ A clinical diagnosis, for those with all the symptoms of TB (children whose x-rays weren't available) """
+    TREATMENT_ID = 'Tb_Test_Clinical'
+    FACILITY_LEVEL = '1a'
+    FOOTPRINTS = [{'Under5OPD': 0.5}]
+
+    def run(self, uids, info):
+        m = self.module
+        blank = m.tb_diagnosed[uids]
+        tb_sym, _ = m.symptoms(uids)
+        blank |= ~tb_sym.any(axis=1)
+        test = ~blank & tb_sym.all(axis=1)
+        result = np.zeros(len(uids), dtype=bool)
+        if test.any():
+            result[test], _ = run_test(self, m.tests, 'tb_clinical', uids[test])
+        pos = uids[result]
+        m.tb_diagnosed[pos] = True
+        m.tb_date_diagnosed[pos] = m.day
+        m.treatment_hsi.schedule(pos, topen=m.day, priority=0, level='1a', info=0)
+        if m.scaled_up():
+            m.culture_hsi.schedule(uids[~blank & ~result & tb_sym.all(axis=1)], topen=m.day, priority=0, info=0)
+        return blank
 
 
-class TbDecideDeathEvent(Event, IndividualScopeEventMixin):
+class HSI_Tb_Culture(OnePassHSI):
+    """ A culture test (used under a scale-up) """
+    TREATMENT_ID = 'Tb_Test_Culture'
+    FACILITY_LEVEL = '1b'
+    FOOTPRINTS = [{'LabTBMicro': 1}]
+    EQUIPMENT_USED = {'Autoclave', 'Blood culture incubator', 'Vortex mixer', 'Dispensing pumps for culture media preparation',
+                      'Biosafety Cabinet (Class II)', 'Centrifuge'}
+
+    def run(self, uids, info):
+        m = self.module
+        blank = m.tb_diagnosed[uids]
+        result, done = np.zeros(len(uids), dtype=bool), np.zeros(len(uids), dtype=bool)
+        if (~blank).any():
+            result[~blank], done[~blank] = run_test(self, m.tests, 'tb_culture_test', uids[~blank])
+        self.add_equipment(uids[done], self.EQUIPMENT_USED)
+        pos = uids[result]
+        m.tb_diagnosed[pos] = True
+        m.tb_date_diagnosed[pos] = m.day
+        m.treatment_hsi.schedule(pos, topen=m.day, priority=0, level='1a', info=0)
+        return blank
+
+
+class HSI_Tb_Xray_level1b(OnePassHSI):
+    """ A chest x-ray (mostly for children); if not available, at level 2 a week later """
+    TREATMENT_ID = 'Tb_Test_Xray'
+    FACILITY_LEVEL = '1b'
+    FOOTPRINTS = [{'DiagRadio': 1}]
+
+    def run(self, uids, info):
+        m = self.module
+        blank = m.tb_diagnosed[uids]
+        smear = m.tb_smear[uids]
+        result, done = np.zeros(len(uids), dtype=bool), np.zeros(len(uids), dtype=bool)
+        for s, name in [(True, 'tb_xray_smear_positive'), (False, 'tb_xray_smear_negative')]:
+            rows = ~blank & (smear == s)
+            if rows.any():
+                result[rows], done[rows] = run_test(self, m.tests, name, uids[rows])
+        self.add_equipment(uids[done], self.hs.equipment.from_pkg_names('X-ray'))
+        none = ~blank & ~done
+        self.not_available(uids[none])
+        pos = uids[result]
+        m.tb_diagnosed[pos] = True
+        m.tb_date_diagnosed[pos] = m.day
+        m.treatment_hsi.schedule(pos, topen=m.day, priority=0, level='1a', info=0)
+        return blank | none
+
+    def not_available(self, uids):
+        m = self.module
+        m.xray_2_hsi.schedule(uids, topen=m.day + 7 * int(m.pars.xray_scheduling_weeks_level2), priority=0, info=0)
+
+
+class HSI_Tb_Xray_level2(HSI_Tb_Xray_level1b):
+    """ A chest x-ray at level 2; if not available, a clinical diagnosis """
+    FACILITY_LEVEL = '2'
+
+    def not_available(self, uids):
+        m = self.module
+        m.clinical_hsi.schedule(uids, topen=m.day, priority=0, info=0)
+
+
+class HSI_Tb_StartTreatment(OnePassHSI):
     """
-    The scheduled hospitalisation and subsequent death for a tb case
-    check whether death should occur using a linear model
-    will depend on treatment status, smear status and age
-    then schedule a hospital stay prior to that death
-    hospital stay will not affect outcomes
+    The start of treatment, with an HIV test: the regimen by MDR diagnosis, previous treatment and age (MDR treatment
+    only at level 2); tried again in a week if not available. `info`: the times tried so far (a retry's footprint is
+    PharmDispensing); its level ('1a' or '2') is the entry's.
     """
-
-    def __init__(self, module, person_id, cause):
-        super().__init__(module, person_id=person_id)
-        self.cause = cause
-
-    def apply(self, person_id):
-        df = self.sim.population.props
-        p = self.module.parameters
-
-        if not df.at[person_id, "is_alive"]:
-            return
-
-        if not df.at[person_id, "tb_inf"] == "active":
-            return
-
-        logger.debug(
-            key="message",
-            data=f"TbDecideDeathEvent: checking whether death should occur for person {person_id}",
-        )
-
-        # use linear model to determine whether this person will die:
-        rng = self.module.rng
-        will_die = self.module.lm["death_rate"].predict(df.loc[[person_id]], rng=rng)
-
-        if will_die:
-            # schedule hospital stay for this person
-            # schedule hospital stay
-            beddays = self.module.rng.randint(
-                low=p['length_of_inpatient_stay_if_terminal'][0],
-                high=p['length_of_inpatient_stay_if_terminal'][1])
-
-            self.sim.modules["HealthSystem"].schedule_hsi_event(
-                hsi_event=HSI_Tb_EndOfLifeCare(
-                    person_id=person_id, module=self.sim.modules["Tb"], beddays=beddays
-                ),
-                priority=0,
-                topen=self.sim.date,
-                tclose=None,
-            )
-
-            # schedule death for this person after hospital stay
-            self.sim.schedule_event(
-                event=TbDeathEvent(person_id=person_id, module=self.module),
-                date=self.sim.date + pd.DateOffset(days=beddays),
-            )
-
-
-class TbDeathEvent(Event, IndividualScopeEventMixin):
-    """
-    The scheduled death for a tb case
-    check whether this death should occur using a linear model
-    will depend on treatment status, smear status and age
-    """
-
-    def __init__(self, module, person_id):
-        super().__init__(module, person_id=person_id)
-
-    def apply(self, person_id):
-        df = self.sim.population.props
-
-        if not df.at[person_id, "is_alive"]:
-            return
-
-        if not df.at[person_id, "tb_inf"] == "active":
-            return
-
-        logger.debug(
-            key="message",
-            data=f"TbDeathEvent: cause this death for person {person_id}",
-        )
-
-        self.sim.modules["Demography"].do_death(
-            individual_id=person_id,
-            cause="TB",
-            originating_module=self.module,
-        )
-
-
-# ---------------------------------------------------------------------------
-#   Logging
-# ---------------------------------------------------------------------------
-
-
-class TbLoggingEvent(RegularEvent, PopulationScopeEventMixin):
-    def __init__(self, module):
-        """produce some outputs to check"""
-        # run this event every 12 months
-        self.repeat = 12
-        super().__init__(module, frequency=DateOffset(months=self.repeat))
-
-    def apply(self, population):
-        # get some summary statistics
-        df = population.props
-        now = self.sim.date
-
-        # ------------------------------------ INCIDENCE ------------------------------------
-        # total number of new active cases in last year - ds + mdr
-        # may have died in the last year but still counted as active case for the year
-
-        # number of new active cases
-        new_tb_cases = len(
-            df[(df.tb_date_active >= (now - DateOffset(months=self.repeat)))]
-        )
-
-        # number of latent cases
-        new_latent_cases = len(
-            df[(df.tb_date_latent >= (now - DateOffset(months=self.repeat)))]
-        )
-
-        # number of new active cases in HIV+
-        inc_active_hiv = len(
-            df[
-                (df.tb_date_active >= (now - DateOffset(months=self.repeat)))
-                & df.hv_inf
-                ]
-        )
-
-        # proportion of active TB cases in the last year who are HIV-positive
-        prop_hiv = inc_active_hiv / new_tb_cases if new_tb_cases else 0.0
-
-        logger.info(
-            key="tb_incidence",
-            description="Number new active and latent TB cases, total and in PLHIV",
-            data={
-                "num_new_active_tb": new_tb_cases,
-                "num_new_latent_tb": new_latent_cases,
-                "num_new_active_tb_in_hiv": inc_active_hiv,
-                "prop_active_tb_in_plhiv": prop_hiv,
-            },
-        )
-
-        # save outputs to dict for calibration
-        self.module.tb_outputs["date"] += [self.sim.date.year]
-        self.module.tb_outputs["num_new_active_tb"] += [new_tb_cases]
-
-        # ------------------------------------ PREVALENCE ------------------------------------
-        # number of current active cases divided by population alive
-
-        # ACTIVE
-        num_active_tb_cases = len(df[(df.tb_inf == "active") & df.is_alive])
-        prev_active = num_active_tb_cases / len(df[df.is_alive])
-
-        assert prev_active <= 1
-
-        # prevalence of active TB in adults
-        num_active_adult = len(
-            df[(df.tb_inf == "active") & (df.age_years >= 15) & df.is_alive]
-        )
-        prev_active_adult = num_active_adult / len(
-            df[(df.age_years >= 15) & df.is_alive]
-        ) if len(
-            df[(df.age_years >= 15) & df.is_alive]
-        ) else 0.0
-        assert prev_active_adult <= 1
-
-        # prevalence of active TB in children
-        num_active_child = len(
-            df[(df.tb_inf == "active") & (df.age_years < 15) & df.is_alive]
-        )
-        prev_active_child = num_active_child / len(
-            df[(df.age_years < 15) & df.is_alive]
-        ) if len(
-            df[(df.age_years < 15) & df.is_alive]
-        ) else 0.0
-        assert prev_active_child <= 1
-
-        # LATENT
-        # proportion of population with latent TB - all pop
-        num_latent = len(df[(df.tb_inf == "latent") & df.is_alive])
-        prev_latent = num_latent / len(df[df.is_alive])
-        assert prev_latent <= 1
-
-        # proportion of population with latent TB - adults
-        num_latent_adult = len(
-            df[(df.tb_inf == "latent") & (df.age_years >= 15) & df.is_alive]
-        )
-        prev_latent_adult = num_latent_adult / len(
-            df[(df.age_years >= 15) & df.is_alive]
-        ) if len(
-            df[(df.age_years >= 15) & df.is_alive]
-        ) else 0.0
-        assert prev_latent_adult <= 1
-
-        # proportion of population with latent TB - children
-        num_latent_child = len(
-            df[(df.tb_inf == "latent") & (df.age_years < 15) & df.is_alive]
-        )
-        prev_latent_child = num_latent_child / len(
-            df[(df.age_years < 15) & df.is_alive]
-        ) if len(
-            df[(df.age_years < 15) & df.is_alive]
-        ) else 0
-        assert prev_latent_child <= 1
-
-        logger.info(
-            key="tb_prevalence",
-            description="Prevalence of active and latent TB cases, total and in PLHIV",
-            data={
-                "tbPrevActive": prev_active,
-                "tbPrevActiveAdult": prev_active_adult,
-                "tbPrevActiveChild": prev_active_child,
-                "tbPrevLatent": prev_latent,
-                "tbPrevLatentAdult": prev_latent_adult,
-                "tbPrevLatentChild": prev_latent_child,
-            },
-        )
-
-        # save outputs to dict for calibration
-        self.module.tb_outputs["tbPrevLatent"] += [prev_latent]
-
-        # ------------------------------------ MDR ------------------------------------
-        # number new mdr tb cases
-        new_mdr_cases = len(
-            df[
-                (df.tb_strain == "mdr")
-                & (df.tb_date_active >= (now - DateOffset(months=self.repeat)))
-                ]
-        )
-
-        if new_mdr_cases:
-            prop_mdr = new_mdr_cases / new_tb_cases
-        else:
-            prop_mdr = 0.0
-
-        logger.info(
-            key="tb_mdr",
-            description="Incidence of new active MDR cases and the proportion of TB cases that are MDR",
-            data={
-                "tbNewActiveMdrCases": new_mdr_cases,
-                "tbPropActiveCasesMdr": prop_mdr,
-            },
-        )
-
-        # ------------------------------------ CASE NOTIFICATIONS ------------------------------------
-        # number diagnoses (new, relapse, reinfection) in last timeperiod
-        new_tb_diagnosis = len(
-            df[
-                (df.tb_date_active >= (now - DateOffset(months=self.repeat)))
-                & (df.tb_date_diagnosed >= (now - DateOffset(months=self.repeat)))]
-        )
-
-        if new_tb_diagnosis:
-            prop_dx = new_tb_diagnosis / new_tb_cases
-        else:
-            prop_dx = 0.0
-
-        # ------------------------------------ TREATMENT ------------------------------------
-        # number of tb cases who became active in last timeperiod and initiated treatment
-        new_tb_tx = len(
-            df[
-                (df.tb_date_active >= (now - DateOffset(months=self.repeat)))
-                & (df.tb_date_treated >= (now - DateOffset(months=self.repeat)))
-                ]
-        )
-
-        # treatment coverage: if became active and was treated in last timeperiod
-        if new_tb_cases:
-            tx_coverage = new_tb_tx / new_tb_cases
-            # assert tx_coverage <= 1
-        else:
-            tx_coverage = 0.0
-
-        # ipt coverage
-        new_tb_ipt = len(
-            df[
-                (df.tb_date_ipt >= (now - DateOffset(months=self.repeat)))
-            ]
-        )
-
-        # this will give ipt among whole population - not just eligible pop
-        if new_tb_ipt:
-            current_ipt_coverage = new_tb_ipt / len(df[df.is_alive])
-        else:
-            current_ipt_coverage = 0.0
-
-        logger.info(
-            key="tb_treatment",
-            description="TB treatment coverage",
-            data={
-                "tbNewDiagnosis": new_tb_diagnosis,
-                "tbPropDiagnosed": prop_dx,
-                "tbTreatmentCoverage": tx_coverage,
-                "tbIptCoverage": current_ipt_coverage,
-            },
-        )
-
-        # ------------------------------------ TREATMENT DELAYS ------------------------------------
-        # for every person initiated on treatment, record time from onset to treatment
-        # each year a series of intervals in days (treatment date - onset date) are recorded
-        # convert to list
-        # this will include false positives as Nan or negative or delay > 3 years
-
-        # adults
-        # get index of adults starting tx in last time-period
-        # note tb onset may have been up to 3 years prior to treatment
-        adult_tx_idx = df.loc[(df.age_years >= 16) &
-                              (df.tb_date_treated >= (now - DateOffset(months=self.repeat)))].index
-
-        # calculate treatment_date - onset_date for each person in index
-        adult_tx_delays = (df.loc[adult_tx_idx, "tb_date_treated"] - df.loc[adult_tx_idx, "tb_date_active"]).dt.days
-        adult_tx_delays = adult_tx_delays.tolist()
-
-        # children
-        child_tx_idx = df.loc[(df.age_years < 16) &
-                              (df.tb_date_treated >= (now - DateOffset(months=self.repeat)))].index
-        child_tx_delays = (df.loc[child_tx_idx, "tb_date_treated"] - df.loc[child_tx_idx, "tb_date_active"]).dt.days
-        child_tx_delays = child_tx_delays.tolist()
-
-        logger.info(
-            key="tb_treatment_delays",
-            description="TB time from onset to treatment",
-            data={
-                "tbTreatmentDelayAdults": adult_tx_delays,
-                "tbTreatmentDelayChildren": child_tx_delays,
-            },
-        )
-
-        # ------------------------------------ FALSE POSITIVES ------------------------------------
-        # from the numbers on treatment, extract those who did not have active TB infection
-        # they will be diagnosed as positive, but tb_inf != active
-        # proportion of new treatments which are false positives
-
-        # adults
-        # tb_date_active is not within last 3 years (or pd.NaT)
-        adult_num_false_positive = len(
-            df[
-                ~(df.tb_date_active >= (now - DateOffset(months=36)))
-                & (df.tb_date_treated >= (now - DateOffset(months=self.repeat)))
-                & (df.age_years >= 16)
-                ]
-        )
-
-        # these are all new adults treated, regardless of tb status
-        new_tb_tx_adult = len(
-            df[
-                (df.tb_date_treated >= (now - DateOffset(months=self.repeat)))
-                & (df.age_years >= 16)
-                ]
-        )
-
-        # proportion of adults starting on treatment who are false positive
-        if adult_num_false_positive:
-            adult_prop_false_positive = adult_num_false_positive / new_tb_tx_adult
-        else:
-            adult_prop_false_positive = 0.0
-
-        # children
-        child_num_false_positive = len(
-            df[
-                ~(df.tb_date_active >= (now - DateOffset(months=36)))
-                & (df.tb_date_treated >= (now - DateOffset(months=self.repeat)))
-                & (df.age_years < 16)
-                ]
-        )
-
-        # these are all new children treated, regardless of tb status
-        new_tb_tx_child = len(
-            df[
-                (df.tb_date_treated >= (now - DateOffset(months=self.repeat)))
-                & (df.age_years < 16)
-                ]
-        )
-
-        # proportion of children starting on treatment who are false positive
-        if child_num_false_positive:
-            child_prop_false_positive = child_num_false_positive / new_tb_tx_child
-        else:
-            child_prop_false_positive = 0.0
-
-        logger.info(
-            key="tb_false_positive",
-            description="TB numbers on treatment without disease",
-            data={
-                "tbNumFalsePositiveAdults": adult_num_false_positive,
-                "tbNumFalsePositiveChildren": child_num_false_positive,
-                "tbPropFalsePositiveAdults": adult_prop_false_positive,
-                "tbPropFalsePositiveChildren": child_prop_false_positive,
-            },
-        )
-
-
-# ---------------------------------------------------------------------------
-#   Debugging / Checking Events
-# ---------------------------------------------------------------------------
-
-
-class TbCheckPropertiesEvent(RegularEvent, PopulationScopeEventMixin):
-    def __init__(self, module):
-        super().__init__(module, frequency=DateOffset(months=1))  # runs every month
-
-    def apply(self, population):
-        self.module.check_config_of_properties()
-
-
-# ---------------------------------------------------------------------------
-#   Dummy Version of the Module
-# ---------------------------------------------------------------------------
+    TREATMENT_ID = 'Tb_Treatment'
+    FACILITY_LEVEL = '1a'
+    FOOTPRINTS = [{'TBNew': 1}, {'PharmDispensing': 1}]
+
+    def run(self, uids, info):
+        m = self.module
+        p = m.pars
+        occurrences = info + 1
+        blank = m.tb_on_treatment[uids] | ~m.tb_diagnosed[uids]
+        go = uids[~blank]
+        occurrences = occurrences[~blank]
+        m.refer_for_hiv_test(go)
+        adult = m.sim.demography.age_years[go] >= p.age_threshold_adult_years
+        regimen = np.where(m.tb_diagnosed_mdr[go], 'tb_mdrtx', np.where(~m.tb_ever_treated[go], np.where(adult, 'tb_tx_adult', 'tb_tx_child'),
+                                                                     np.where(adult, 'tb_retx_adult', 'tb_retx_child')))
+        avail = np.zeros(len(go), dtype=bool)
+        for r in np.unique(regimen):
+            rows = regimen == r
+            avail[rows] = self.get_consumables(go[rows], {m.items[r]: 1})
+        refer = (regimen == 'tb_mdrtx') & (self.level != '2')
+        self.schedule(go[refer], topen=m.day + int(p.mdr_level2_appt_delay_days), priority=0, level='2', info=0)
+        blank[np.flatnonzero(~blank)[refer]] = True
+        start = avail & ~refer
+        s = go[start]
+        m.tb_on_treatment[s] = True
+        m.tb_date_treated[s] = m.day
+        m.tb_treatment_regimen[s] = regimen[start]
+        mdr = s[m.tb_diagnosed_mdr[s]]
+        m.tb_treated_mdr[mdr] = True
+        m.tb_date_treated_mdr[mdr] = m.day
+        m.followup_hsi.schedule(s, topen=add_months(m.sim, m.day, int(p.follow_up_interval_months)), priority=0)
+        again = ~avail & ~refer & (occurrences <= p.tb_healthseekingbehaviour_cap)
+        self.schedule(go[again], topen=m.day + 7 * int(p.treatment_retry_weeks), priority=0, level=self.level, footprint=1, info=occurrences[again])
+        return blank
+
+
+class HSI_Tb_FollowUp(StatefulHSI):
+    """ Monthly monitoring during treatment, with sputum tests in some months, and Xpert if positive (finding MDR-TB) """
+    TREATMENT_ID = 'Tb_Test_FollowUp'
+    FACILITY_LEVEL = '1a'
+    APPTS = [{'TBFollowUp': 1}, {'TBFollowUp': 1, 'LabTBMicro': 1}, {'TBFollowUp': 1, 'LabTBMicro': 1, 'LabMolec': 1}]
+
+    def run(self, uids, keys):
+        m = self.module
+        p = m.pars
+        t = self.t
+        today = m.day
+        fp = np.zeros(len(uids), dtype=int)
+        on = m.tb_on_treatment[uids]
+        months = (np.nan_to_num(today - m.tb_date_treated[uids]) / 30.5).astype(int) # Of treatment so far
+        regimen = m.tb_treatment_regimen[uids]
+        R = m.tb_treatment_regimen.code
+        retx = (regimen == R('tb_retx_adult')) | (regimen == R('tb_retx_child'))
+        mdrtx = regimen == R('tb_mdrtx')
+        ft = m.followup_times
+        # TLO bug (kept to match TLO): `months in series` tests the series' index, not its values, so the sputum tests
+        # are in months 0-2 (0-11 for MDR), not those listed; fix: months in series.values
+        months_with_test = lambda col: set(ft[col].dropna().index)
+        sched = {'ds_sputum': months_with_test('ds_sputum'), 'ds_retreatment_sputum': months_with_test('ds_retreatment_sputum'), 'mdr_sputum': months_with_test('mdr_sputum')}
+        col = np.where(retx, 'ds_retreatment_sputum', np.where(mdrtx, 'mdr_sputum', 'ds_sputum'))
+        length = np.where(retx, p.ds_retreatment_length, np.where(mdrtx, p.mdr_treatment_length, p.ds_treatment_length))
+        sputum = on & np.array([mo in sched[c] for mo, c in zip(months, col)], dtype=bool)
+        fp[sputum] = 1
+        smear = m.tb_smear[uids]
+        result = np.zeros(len(uids), dtype=bool)
+        xresult = np.zeros(len(uids), dtype=bool)
+        for kind, rows_fn, res, eq in [('sputum_test', lambda: sputum, result, {'Sputum Collection box', 'Ordinary Microscope'}),
+                                       ('xpert_test', lambda: sputum & result & ~m.tb_diagnosed_mdr[uids], xresult, {'Sputum Collection box', 'Gene Expert (16 Module)'})]:
+            rows = rows_fn()
+            if kind == 'xpert_test':
+                fp[rows] = 2
+            done = np.zeros(len(uids), dtype=bool)
+            for s in [True, False]:
+                these = rows & (smear == s)
+                if these.any():
+                    res[these], done[these] = run_test(self, m.tests, f'tb_{kind}_smear_{"positive" if s else "negative"}', uids[these])
+            self.add_equipment(uids[done], eq)
+        mdr = xresult & (m.tb_strain[uids] == m.tb_strain.code('mdr'))
+        m.tb_diagnosed_mdr[uids[mdr]] = True
+        m.tb_treatment_failure[uids[mdr]] = True
+        # TLO bug (kept to match TLO): the new MDR regimen never starts, as the person is still on treatment (so the
+        # start HSI does nothing); fix: end the current treatment first
+        m.treatment_hsi.schedule(uids[mdr], topen=today, priority=0, level='1a', info=0)
+        nxt = on & ~mdr & (months < length)
+        self.schedule(uids[nxt], topen=add_months(m.sim, today, int(p.follow_up_interval_months)), priority=0)
+        t['fp'][keys] = fp
+
+
+class HSI_Tb_Start_or_Continue_Ipt(OnePassHSI):
+    """ Preventive therapy (IPT, or 3HP for adults from 2019), with an HIV test; screening instead for those with symptoms. `info`: times tried so far """
+    TREATMENT_ID = 'Tb_Prevention_Ipt'
+    FACILITY_LEVEL = '1a'
+    FOOTPRINTS = [{'Over5OPD': 1}]
+
+    def run(self, uids, info):
+        m = self.module
+        p = m.pars
+        occurrences = info + 1
+        ok = ~m.tb_on_ipt[uids] & ~m.tb_diagnosed[uids]
+        uids, occurrences = uids[ok], occurrences[ok]
+        m.refer_for_hiv_test(uids)
+        tb_sym, _ = m.symptoms(uids)
+        sym = tb_sym.any(axis=1)
+        m.screening_hsi.schedule(uids[sym], topen=m.day, tclose=m.day + int(p.screening_appointment_window_days), priority=0, level='1a', facility=0)
+        hp3 = ~sym & (m.date.year >= 2019) & (m.sim.demography.age_years[uids] >= p.age_threshold_adult_years)
+        avail = np.zeros(len(uids), dtype=bool)
+        days = np.where(hp3, p.number_doses_3hp_per_dispensation * 7, p.number_doses_ipt_per_dispensation)
+        for rows, item, doses in [(hp3, 'tb_3HP', p.number_doses_3hp_per_dispensation), (~sym & ~hp3, 'tb_ipt', p.number_doses_ipt_per_dispensation)]:
+            if rows.any():
+                avail[rows] = self.get_consumables(uids[rows], {m.items[item]: doses})
+        got = uids[avail]
+        m.tb_on_ipt[got] = True
+        m.tb_date_ipt[got] = m.day
+        m.events.add('continue_ipt', got, m.day + days[avail])
+        again = ~sym & ~avail & (occurrences <= p.tb_healthseekingbehaviour_cap)
+        self.schedule(uids[again], topen=m.day + int(p.ipt_scheduling_delay_days_min), tclose=m.day + int(p.ipt_scheduling_delay_days_max), priority=0, info=occurrences[again])
+
+
+class HSI_Tb_EndOfLifeCare(OnePassHSI):
+    """ A hospital stay before a TB death, with no effect on it (`info`: the days in a general bed) """
+    TREATMENT_ID = 'Tb_PalliativeCare'
+    FACILITY_LEVEL = '2'
+    FOOTPRINTS = [{}]
+    BEDDAYS_FOOTPRINT = {'general_bed': 7.5} # TLO's default; each stay has its own (see beddays())
+
+    def beddays(self, uids, info):
+        out = np.zeros((len(uids), len(self.hs.beds.types)), dtype=int)
+        out[:, self.hs.beds.types.index('general_bed')] = info
+        return out
+
+    def run(self, uids, info):
+        return None
 
 
 class DummyTbModule(Module):
-    """Dummy TB Module - it's only job is to create and maintain the 'tb_inf' property.
-    This can be used in test files."""
-
-    INIT_DEPENDENCIES = {"Demography"}
-    ALTERNATIVE_TO = {"Tb"}
-
-    PROPERTIES = {
-        "tb_inf": Property(
-            Types.CATEGORICAL,
-            categories=[
-                "uninfected",
-                "latent",
-                "active",
-            ],
-            description="tb status",
-        ),
-    }
-
-    def __init__(self, name=None, active_tb_prev=0.001):
-        super().__init__(name)
+    """ TLO's stand-in for Tb in tests: only `tb_inf`, active with a chance at the start and at birth """
+    INIT_DEPENDENCIES = {'Demography'}
+    ALTERNATIVE_TO = {'Tb'}
+    def __init__(self, name='dummytbmodule', active_tb_prev=0.001, **kwargs):
+        super().__init__(name=name)
         self.active_tb_prev = active_tb_prev
+        self.define_states(ss.CatArr('tb_inf', TB_INF, default='uninfected'))
+        self.rng = ss.random(name='dummy_tb')
 
-    def read_parameters(self, resourcefilepath: Optional[Path] = None):
-        pass
+    def init_post(self):
+        super().init_post()
+        uids = self.sim.people.alive.uids
+        self.tb_inf[uids[self.rng.rvs(uids, repeats=True) < self.active_tb_prev]] = 'active'
 
-    def initialise_population(self, population):
-        df = population.props
-
-        tb_idx = df.index[
-            df.is_alive & (self.rng.random_sample(len(df.is_alive)) < self.active_tb_prev)
-            ]
-        df.loc[tb_idx, "tb_inf"] = "active"
-
-    def initialise_simulation(self, sim):
-        pass
-
-    def on_birth(self, mother, child):
-        child_infected = (self.rng.random_sample() < self.active_tb_prev)
-        if child_infected:
-            self.sim.population.props.at[child, "tb_inf"] = "active"
+    def on_birth(self, mothers, children):
+        self.tb_inf[children[self.rng.rvs(children, repeats=True) < self.active_tb_prev]] = 'active'

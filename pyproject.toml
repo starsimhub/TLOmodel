@@ -14,7 +14,6 @@ classifiers = [
     'Operating System :: OS Independent',
     'Programming Language :: Python :: 3',
     'Programming Language :: Python :: 3 :: Only',
-    'Programming Language :: Python :: 3.11',
     'Programming Language :: Python :: 3.12',
 ]
 dependencies = [
@@ -24,8 +23,9 @@ dependencies = [
     "pyshp",
     "squarify",
     "numpy",
-    "pandas~=2.0",
+    "pandas>=3.0",
     "scipy",
+    "starsim>=4.0.0rc7",
     "openpyxl",
     # To submit jobs to Azure Batch
     "azure-batch",
@@ -39,7 +39,7 @@ description = "Thanzi la Onse Epidemiology Model"
 dynamic = ["version"]
 license = {file = "LICENSE.txt"}
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 
 [project.optional-dependencies]
 dev = [

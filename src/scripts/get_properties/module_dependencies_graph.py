@@ -5,13 +5,17 @@ from pathlib import Path
 from typing import Dict, Set
 
 from tlo.dependencies import DependencyGetter, get_all_dependencies, get_module_class_map
-from tlo.methods import Metadata
 
 try:
     import pydot
 except ImportError:
     pydot = None
 
+
+
+def is_disease_module(module_class):
+    """ Whether a module is of a disease: it declares causes of death or disability """
+    return bool(module_class.CAUSES_OF_DEATH or module_class.CAUSES_OF_DISABILITY)
 
 def construct_module_dependency_graph(
     excluded_modules: Set[str],
@@ -47,7 +51,7 @@ def construct_module_dependency_graph(
         # Determine attributes based on module type
         node_attributes = {}
 
-        if Metadata.DISEASE_MODULE in module_class.METADATA and name.endswith("Cancer"):
+        if is_disease_module(module_class) and name.endswith("Cancer"):
             node_attributes.update(disease_module_node_defaults)
             node_attributes["color"] = "lightblue"  # Color for disease modules and Cancer
         else:
@@ -58,7 +62,7 @@ def construct_module_dependency_graph(
         node = pydot.Node(name, **node_attributes)
 
         # Add the node to the appropriate subgraph
-        if Metadata.DISEASE_MODULE in module_class.METADATA or name.endswith("Cancer"):
+        if is_disease_module(module_class) or name.endswith("Cancer"):
             disease_module_subgraph.add_node(node)
         else:
             other_module_subgraph.add_node(node)

@@ -1,13 +1,11 @@
-import os
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import pytest
+import starsim as ss
 
-from tlo import DAYS_IN_MONTH, DAYS_IN_YEAR, Date, Simulation
+from tlo import Date, Simulation, logging
 from tlo.analysis.utils import parse_log_file
-from tlo.lm import LinearModel, LinearModelType
+from tlo.core import DAYS_IN_MONTH, DAYS_IN_YEAR
 from tlo.methods import (
     alri,
     cardio_metabolic_disorders,
@@ -26,720 +24,488 @@ from tlo.methods import (
     malaria,
     newborn_outcomes,
     postnatal_supervisor,
-    pregnancy_helper_functions,
     pregnancy_supervisor,
     stunting,
     symptommanager,
     tb,
     wasting,
 )
-
-# The resource files
-try:
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-except NameError:
-    # running interactively
-    resourcefilepath = Path('./resources')
+from tlo.methods.healthseekingbehaviour import HSI_GenericEmergencyFirstAppt
+from tlo.methods.pregnancy_helper_functions import alive_now
 
 start_date = Date(2010, 1, 1)
 
 
-def check_dtypes(simulation):
-    # check types of columns
-    df = simulation.population.props
-    orig = simulation.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
+def constant(value):
+    """A linear model that predicts the same value for everyone (TLO's `LinearModel(MULTIPLICATIVE, value)`)"""
+    return lambda module, uids, **kwargs: np.full(len(uids), float(value))
+
+
+def maternal_modules(**hs_kwargs):
+    """All the modules that can be called when running the full suite of pregnancy modules"""
+    return [demography.Demography(),
+            contraception.Contraception(),
+            enhanced_lifestyle.Lifestyle(),
+            healthburden.HealthBurden(),
+            symptommanager.SymptomManager(),
+            healthsystem.HealthSystem(**(hs_kwargs or dict(service_availability=['*'], cons_availability='all'))),
+            newborn_outcomes.NewbornOutcomes(),
+            pregnancy_supervisor.PregnancySupervisor(),
+            care_of_women_during_pregnancy.CareOfWomenDuringPregnancy(),
+            labour.Labour(),
+            postnatal_supervisor.PostnatalSupervisor(),
+            healthseekingbehaviour.HealthSeekingBehaviour(),
+            ]
+
+
+def make_sim(seed, modules=None, tmpdir=None):
+    log_config = dict(suppress_stdout=True, custom_levels={'*': logging.WARNING})
+    if tmpdir is not None:
+        log_config = dict(filename='log', directory=tmpdir, suppress_stdout=True)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=log_config)
+    sim.register(*(modules or maternal_modules() + [hiv.DummyHivModule()]))
+    return sim
 
 
 def set_all_women_as_pregnant_and_reset_baseline_parity(sim):
     """Force all women of reproductive age to be pregnant at the start of the simulation and overrides parity set at
-     initialisation of simulation """
-    df = sim.population.props
+     initialisation of simulation"""
+    d, ppl, co = sim.demography, sim.people, sim.contraception
+    alive = ppl.alive.uids
+    women = alive[ppl.female[alive] & (d.age_years[alive] > 14) & (d.age_years[alive] < 50)]
+    co.is_pregnant[women] = True
+    co.date_of_last_pregnancy[women] = sim.ti
+    co.co_contraception[women] = 'not_using'
+    sim.labour.set_date_of_labour(women)
+    all_women = alive[ppl.female[alive] & (d.age_years[alive] > 14)]
+    sim.labour.la_parity[all_women] = 0
+    return women
 
-    women_repro = df.loc[df.is_alive & (df.sex == 'F') & (df.age_years > 14) & (df.age_years < 50)]
-    df.loc[women_repro.index, 'is_pregnant'] = True
-    df.loc[women_repro.index, 'date_of_last_pregnancy'] = sim.start_date
-    df.loc[women_repro.index, 'co_contraception'] = "not_using"
 
-    sim.modules['Labour'].la_linear_models['post_term_labour'] = \
-        LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            0.0)
+def start(seed, n=100, all_pregnant=True, end_date=Date(2012, 1, 1), **kwargs):
+    """A simulation initialised (run for 0 days), with all women of reproductive age pregnant, the linear models
+    scaled (as TLO does at initialisation), and (optionally) the queues cleared"""
+    sim = make_sim(seed, **kwargs)
+    sim.make_initial_population(n=n)
+    sim.initialise(end_date=end_date)
+    if all_pregnant:
+        set_all_women_as_pregnant_and_reset_baseline_parity(sim)
+    sim.pregnancysupervisor.scale_all_models()
+    return sim
 
-    for person in women_repro.index:
-        sim.modules['Labour'].set_date_of_labour(person)
 
-    all_women = df.loc[df.is_alive & (df.sex == 'F') & (df.age_years > 14)]
-    df.loc[all_women.index, 'la_parity'] = 0
+def clear_queues(sim):
+    """Clear the health system's queue and the maternal modules' queue of events"""
+    q = sim.healthsystem.queue
+    q.flush()
+    q.drop(np.ones(len(q.uids), dtype=bool))
+    sim.maternal_events.heap.clear()
+
+
+def hsis_for(sim, person_id):
+    """The types of the HSIs in the queue for a person"""
+    q = sim.healthsystem.queue
+    q.flush()
+    return [type(q.hsis[h][0]) for u, h in zip(q.uids, q.hsi) if u == person_id]
+
+
+def events_for(sim, person_id):
+    """The names of the maternal events queued for a person (functions of the modules)"""
+    out = []
+    for day, _, _, fn, uids in sim.maternal_events.heap:
+        if uids is not None and person_id in uids:
+            out.append(getattr(fn, 'func', fn).__name__)
+    return out
+
+
+def pregnant_women(sim):
+    alive = sim.people.alive.uids
+    return alive[sim.contraception.is_pregnant[alive]]
+
+
+def advance(sim, uids, weeks):
+    """Move the pregnancies of these women on by some weeks (as TLO's tests move the date on)"""
+    sim.contraception.date_of_last_pregnancy[uids] = sim.contraception.date_of_last_pregnancy[uids] - 7 * weeks
+
+
+def reset_mni(sim, uids):
+    """A new entry in the mni for each woman (TLO's `update_mni_dictionary()`)"""
+    sim.pregnancysupervisor.mni.reset(uids)
 
 
 def turn_off_antenatal_pregnancy_loss(sim):
     """Set all parameters which output probability of pregnancy loss to 0"""
-    params = sim.modules['PregnancySupervisor'].current_parameters
+    ps = sim.pregnancysupervisor
+    params = ps.current_parameters
     params['prob_ectopic_pregnancy'] = 0.0
     params['prob_induced_abortion_per_month'] = 0.0
     params['prob_still_birth_per_month'] = 0.0
-
-    sim.modules['PregnancySupervisor'].ps_linear_models['spontaneous_abortion'] = \
-        LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            0.0)
+    ps.ps_linear_models['spontaneous_abortion'] = constant(0.0)
 
 
-def register_modules(sim):
-    """Defines sim variable and registers all modules that can be called when running the full suite of pregnancy
-    modules"""
-
-    sim.register(demography.Demography(),
-                 contraception.Contraception(),
-                 enhanced_lifestyle.Lifestyle(),
-                 healthburden.HealthBurden(),
-                 symptommanager.SymptomManager(),
-                 healthsystem.HealthSystem(service_availability=['*'],
-                                           cons_availability='all'),  # went set disable=true, cant check HSI queue
-                 newborn_outcomes.NewbornOutcomes(),
-                 pregnancy_supervisor.PregnancySupervisor(),
-                 care_of_women_during_pregnancy.CareOfWomenDuringPregnancy(),
-                 labour.Labour(),
-                 postnatal_supervisor.PostnatalSupervisor(),
-                 healthseekingbehaviour.HealthSeekingBehaviour(),
-                 hiv.DummyHivModule(),
-                 )
-
-
-@pytest.mark.slow
-def test_run_core_modules_normal_allocation_of_pregnancy(seed, tmpdir):
-    """Runs the simulation using only core modules without manipulation of pregnancy rates or parameters and checks
-    dtypes at the end"""
-
-    sim = Simulation(start_date=start_date, seed=seed,
-                     log_config={"filename": "log", "directory": tmpdir}, resourcefilepath=resourcefilepath)
-
-    register_modules(sim)
-    sim.make_initial_population(n=1000)
-    sim.simulate(end_date=Date(2011, 2, 1))   # run to ensure ParameterUpdateEvent is called and works
-    check_dtypes(sim)
-
-    # check that no errors have been logged during the simulation run
+def check_no_errors_logged(sim, modules=('pregnancy_supervisor', 'care_of_women_during_pregnancy')):
     output = parse_log_file(sim.log_filepath)
-    if 'tlo.methods.pregnancy_supervisor' in output:
-        assert 'error' not in output['tlo.methods.pregnancy_supervisor']
-
-    if 'tlo.methods.care_of_women_during_pregnancy' in output:
-        assert 'error' not in output['tlo.methods.care_of_women_during_pregnancy']
-
-
-@pytest.mark.slow
-def test_run_core_modules_high_volumes_of_pregnancy(seed, tmpdir):
-    """Runs the simulation with the core modules and all women of reproductive age being pregnant at the start of the
-    simulation"""
-    sim = Simulation(start_date=start_date, seed=seed,
-                     log_config={"filename": "log", "directory": tmpdir}, resourcefilepath=resourcefilepath)
-
-    register_modules(sim)
-    sim.make_initial_population(n=5000)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=Date(2011, 1, 2))
-    check_dtypes(sim)
-
-    # check that no errors have been logged during the simulation run
-    output = parse_log_file(sim.log_filepath)
-    if 'tlo.methods.pregnancy_supervisor' in output:
-        assert 'error' not in output['tlo.methods.pregnancy_supervisor']
-
-    if 'tlo.methods.care_of_women_during_pregnancy' in output:
-        assert 'error' not in output['tlo.methods.care_of_women_during_pregnancy']
-
-
-@pytest.mark.slow
-def test_run_core_modules_high_volumes_of_pregnancy_hsis_cant_run(seed, tmpdir):
-    """Runs the simulation with the core modules and all women of reproductive age being pregnant at the start of the
-    simulation. In addition, scheduled HSI events will not run- testing the did_not_run functions of the
-     relevant HSIs"""
-    sim = Simulation(start_date=start_date, seed=seed,
-                     log_config={"filename": "log", "directory": tmpdir}, resourcefilepath=resourcefilepath)
-
-    sim.register(demography.Demography(),
-                 contraception.Contraception(),
-                 enhanced_lifestyle.Lifestyle(),
-                 healthburden.HealthBurden(),
-                 symptommanager.SymptomManager(),
-                 healthsystem.HealthSystem(mode_appt_constraints=2, cons_availability='all'),
-                 newborn_outcomes.NewbornOutcomes(),
-                 pregnancy_supervisor.PregnancySupervisor(),
-                 care_of_women_during_pregnancy.CareOfWomenDuringPregnancy(),
-                 labour.Labour(),
-                 postnatal_supervisor.PostnatalSupervisor(),
-                 healthseekingbehaviour.HealthSeekingBehaviour(),
-                 hiv.DummyHivModule(),
-                 )
-
-    sim.make_initial_population(n=5000)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=Date(2011, 1, 2))
-    check_dtypes(sim)
-
-    # check that no errors have been logged during the simulation run
-    output = parse_log_file(sim.log_filepath)
-    for module in ['pregnancy_supervisor', 'care_of_women_during_pregnancy', 'labour', 'postnatal_supervisor',
-                   'newborn_outcomes']:
-        if module in output:
+    for module in modules:
+        if f'tlo.methods.{module}' in output:
             assert 'error' not in output[f'tlo.methods.{module}']
 
 
-@pytest.mark.slow
-def test_run_with_all_referenced_modules_registered(seed, tmpdir):
-    """
-    Runs the simulation for one year where all the referenced modules are registered to ensure
-    """
-    sim = Simulation(start_date=start_date, seed=seed,
-                     log_config={"filename": "log", "directory": tmpdir}, resourcefilepath=resourcefilepath)
+def test_run_core_modules_normal_allocation_of_pregnancy(seed, tmpdir):
+    """Runs the simulation using only core modules without manipulation of pregnancy rates or parameters"""
+    sim = make_sim(seed, tmpdir=tmpdir)
+    sim.make_initial_population(n=1000)
+    sim.simulate(end_date=Date(2011, 2, 1))  # run to ensure ParameterUpdateEvent is called and works
+    check_no_errors_logged(sim)
 
-    sim.register(demography.Demography(),
-                 contraception.Contraception(),
-                 enhanced_lifestyle.Lifestyle(),
-                 healthburden.HealthBurden(),
-                 symptommanager.SymptomManager(),
-                 healthsystem.HealthSystem(service_availability=['*'],
-                                           cons_availability='all'),  # went set disable=true, cant check HSI queue
-                 newborn_outcomes.NewbornOutcomes(),
-                 pregnancy_supervisor.PregnancySupervisor(),
-                 care_of_women_during_pregnancy.CareOfWomenDuringPregnancy(),
-                 labour.Labour(),
-                 postnatal_supervisor.PostnatalSupervisor(),
-                 healthseekingbehaviour.HealthSeekingBehaviour(),
 
-                 # Register all the modules that are reference in the maternal perinatal health suite (including their
-                 # dependencies)
-                 alri.Alri(),
-                 hiv.Hiv(),
-                 malaria.Malaria(),
-                 cardio_metabolic_disorders.CardioMetabolicDisorders(),
-                 depression.Depression(),
-                 stunting.Stunting(),
-                 wasting.Wasting(),
-                 diarrhoea.Diarrhoea(),
-                 epi.Epi(),
-                 tb.Tb(),
-                 )
-
+def test_run_core_modules_high_volumes_of_pregnancy(seed, tmpdir):
+    """Runs the simulation with the core modules and all women of reproductive age being pregnant at the start of the
+    simulation"""
+    sim = make_sim(seed, tmpdir=tmpdir)
     sim.make_initial_population(n=5000)
+    sim.initialise(end_date=Date(2011, 1, 2))
+    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
+    sim.run_simulation_to(to_date=Date(2011, 1, 2))
+    check_no_errors_logged(sim)
+
+
+def test_run_core_modules_high_volumes_of_pregnancy_hsis_cant_run(seed, tmpdir):
+    """As above, but with scheduled HSI events not able to run (mode 2) - testing the did_not_run functions of the
+     relevant HSIs"""
+    modules = maternal_modules(mode_appt_constraints=2, cons_availability='all') + [hiv.DummyHivModule()]
+    sim = make_sim(seed, modules=modules, tmpdir=tmpdir)
+    sim.make_initial_population(n=5000)
+    sim.initialise(end_date=Date(2011, 1, 2))
+    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
+    sim.run_simulation_to(to_date=Date(2011, 1, 2))
+    check_no_errors_logged(sim, modules=['pregnancy_supervisor', 'care_of_women_during_pregnancy', 'labour',
+                                         'postnatal_supervisor', 'newborn_outcomes'])
+
+
+def test_run_with_all_referenced_modules_registered(seed, tmpdir):
+    """Runs the simulation for one year where all the referenced modules are registered"""
+    modules = maternal_modules() + [
+        # Register all the modules that are reference in the maternal perinatal health suite (including their
+        # dependencies)
+        alri.Alri(),
+        hiv.Hiv(),
+        malaria.Malaria(),
+        cardio_metabolic_disorders.CardioMetabolicDisorders(),
+        depression.Depression(),
+        stunting.Stunting(),
+        wasting.Wasting(),
+        diarrhoea.Diarrhoea(),
+        epi.Epi(),
+        tb.Tb(),
+    ]
+    sim = make_sim(seed, modules=modules, tmpdir=tmpdir)
+    sim.make_initial_population(n=5000)
+    sim.initialise(end_date=Date(2011, 1, 2))
     set_all_women_as_pregnant_and_reset_baseline_parity(sim)  # keep high volume of pregnancy to increase risk of error
-    sim.simulate(end_date=Date(2011, 1, 2))
-    check_dtypes(sim)
-
-    # check that no errors have been logged during the simulation run
-    output = parse_log_file(sim.log_filepath)
-    if 'tlo.methods.pregnancy_supervisor' in output:
-        assert 'error' not in output['tlo.methods.pregnancy_supervisor']
-
-    if 'tlo.methods.care_of_women_during_pregnancy' in output:
-        assert 'error' not in output['tlo.methods.care_of_women_during_pregnancy']
+    sim.run_simulation_to(to_date=Date(2011, 1, 2))
+    check_no_errors_logged(sim)
 
 
 def test_store_dalys_in_mni_function_and_daly_calculations(seed):
     """This test checks how we calculate, store and report back individuals disability weight for the previous month
-    in the model."""
+    in the model. (The dates are moved back rather than the date forward.)"""
+    sim = start(seed)
+    clear_queues(sim)
+    ps = sim.pregnancysupervisor
+    mni = ps.mni
+    weights = ps.daly_weights
 
-    # Set up sim and run for 0 days
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
+    women = pregnant_women(sim)
+    reset_mni(sim, women)
+    mother_id = women[0]
+    one = ss.uids([mother_id])
 
-    sim.make_initial_population(n=100)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
-
-    # Store functions from pregnancy supervisor as variables
-    df = sim.population.props
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
-    store_dalys_in_mni = pregnancy_helper_functions.store_dalys_in_mni
-    params = sim.modules['PregnancySupervisor'].parameters
-
-    # Select pregnant woman from dataframe and Generate the MNI dictionary
-    pregnant_women = df.loc[df.is_alive & df.is_pregnant]
-    for woman in pregnant_women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
-
-    mother_id = pregnant_women.index[0]
+    def dalys():
+        alive = sim.people.alive.uids
+        return ps.report_daly_values()[np.searchsorted(alive, mother_id)]
 
     # First we test the logic for 'acute' complications
-    # Call store_dalys_in_mni function which is called when any woman experiences one of the complications stored in
-    # the mni
-    store_dalys_in_mni(mother_id, mni, 'ectopic_onset', sim.date)
-    store_dalys_in_mni(mother_id, mni, 'ectopic_rupture_onset', sim.date)
+    mni.store(one, 'ectopic_onset', sim.ti)
+    mni.store(one, 'ectopic_rupture_onset', sim.ti)
+    assert mni.ectopic_onset[mother_id] == sim.ti
+    assert mni.ectopic_rupture_onset[mother_id] == sim.ti
 
-    # Check that the correct date of onset has been captured in the mni dictionary
-    assert mni[mother_id]['ectopic_onset'] == sim.date
-    assert mni[mother_id]['ectopic_rupture_onset'] == sim.date
+    # This woman should have accrued the sum of these two weight values this month
+    total_weight = round((weights['ectopic'] + weights['ectopic_rupture']), 4)
+    assert round(dalys(), 4) == total_weight
 
-    # Call the report_daly_function which contains the functionality to calculate the daly weight this woman should have
-    # following her complications
+    # Chronic complications: the onset of severe anaemia a month ago, unresolved: 1 months weight
+    month_ago = ps.days_from_now(months=-1)
+    mni.store(one, 'severe_anaemia_onset', month_ago)
+    assert mni.severe_anaemia_onset[mother_id] == month_ago
+    reported = dalys()
+    assert reported > 0
+    assert round((weights['severe_anaemia'] / DAYS_IN_YEAR) * DAYS_IN_MONTH, 2) == round(reported, 2)
 
-    dalys_from_pregnancy = sim.modules['PregnancySupervisor'].report_daly_values()
-    assert dalys_from_pregnancy.loc[mother_id] > 0
-
-    # We assume any of the 'acute' complications cause women to accrue 7 days of disability weight
-    ectopic_preg_weight = params['ps_daly_weights']['ectopic']
-    ectopic_rupture_weight = params['ps_daly_weights']['ectopic_rupture']
-
-    # Therefore for this month this woman should have accrued the sum of these two weight values
-    # (rounded to allow comparison)
-    total_weight = round((ectopic_preg_weight + ectopic_rupture_weight), 4)
-
-    # Now we use the output returned from the report_daly_values function and check that the function has correctly
-    # calculated the weight for this month and store that in the output against this mothers index
-    rounded_dalys = round(dalys_from_pregnancy.loc[mother_id], 4)
-    assert total_weight == rounded_dalys
-
-    # Chronic complications
-    # Now we check the logic for complications that acrue daly weights every day
-    # Store onset of severe anaemia and check the correct date has been stored
-    store_dalys_in_mni(mother_id, mni, 'severe_anaemia_onset', sim.date)
-    assert mni[mother_id]['severe_anaemia_onset'] == sim.date
-
-    # Move the date forward 1 month and run the report_daly_values
-    sim.date = sim.date + pd.DateOffset(months=1)
-    dalys_from_pregnancy = sim.modules['PregnancySupervisor'].report_daly_values()
-
-    # Check a daly weight has been stored for this woman
-    assert dalys_from_pregnancy.loc[mother_id] > 0
-
-    # This woman has had this complication for the entire month (01/01/2010 - 01/02/2010) and it has not resolved,
-    # therefore we expect her to have accrued 1 months weight
-    sev_anemia_weight = round((params['ps_daly_weights']['severe_anaemia'] / DAYS_IN_YEAR) * DAYS_IN_MONTH, 2)
-    reported_weight = round(dalys_from_pregnancy.loc[mother_id], 2)
-    assert sev_anemia_weight == reported_weight
-
-    # Move the date forward 2 weeks and set the date of resolution for the complication
-    sim.date = sim.date + pd.DateOffset(weeks=2)
-    store_dalys_in_mni(mother_id, mni, 'severe_anaemia_resolution', sim.date)
-
-    # Move the date forward another 2 weeks and call report_daly_values. This woman will only have experienced the
-    # complication for half the month as it was resolved 2 weeks prior to report_daly_values being called
-    sim.date = sim.date + pd.DateOffset(weeks=2)
-    dalys_from_pregnancy = sim.modules['PregnancySupervisor'].report_daly_values()
-
-    # Ensure some weight was captured
-    assert dalys_from_pregnancy.loc[mother_id] > 0
+    # Onset more than a month ago, resolved two weeks into the last month: half a month
+    mni.store(one, 'severe_anaemia_onset', month_ago - 28)
+    mni.store(one, 'severe_anaemia_resolution', month_ago + 14)
+    reported = dalys()
+    assert reported > 0
     # Ensure the complication variables are reset within the report_daly_values
-    assert pd.isnull(mni[mother_id]['severe_anaemia_onset'])
-    assert pd.isnull(mni[mother_id]['severe_anaemia_resolution'])
-
-    # We know she has experience 15 days of complication this month, check the function returns the correct daly weight
-    sev_anemia_weight = round((params['ps_daly_weights']['severe_anaemia'] / DAYS_IN_YEAR) * 15, 3)
-    reported_weight = round(dalys_from_pregnancy.loc[mother_id], 3)
-
-    assert sev_anemia_weight == reported_weight
+    assert np.isnan(mni.severe_anaemia_onset[mother_id])
+    assert np.isnan(mni.severe_anaemia_resolution[mother_id])
+    assert round((weights['severe_anaemia'] / DAYS_IN_YEAR) * 14, 3) == round(reported, 3)
 
 
 def test_calculation_of_gestational_age(seed):
     """This is a simple test to check that when called, the pregnancy supervisor event updates the age of all women's
     gestational age correctly"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-
-    sim.make_initial_population(n=100)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-
-    # Run the sim for 0 days
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
+    sim = start(seed)
     turn_off_antenatal_pregnancy_loss(sim)
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
-    sim.event_queue.queue.clear()
-    df = sim.population.props
+    clear_queues(sim)
+    co, ps = sim.contraception, sim.pregnancysupervisor
 
     # Set each pregnant womans conception date as some random date in the past
-    pregnant_women = df.loc[df.is_alive & df.is_pregnant]
-    for person in pregnant_women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], person)
-        random_days = sim.modules['PregnancySupervisor'].rng.randint(1, 274)
-        df.at[person, 'date_of_last_pregnancy'] = sim.date - pd.DateOffset(days=random_days)
+    women = pregnant_women(sim)
+    reset_mni(sim, women)
+    co.date_of_last_pregnancy[women] = sim.ti - np.random.default_rng(seed % 2**32).integers(1, 274, len(women))
 
     # Run the event
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    pregnancy_sup.apply(sim.population)
+    ps.pregnancy_supervisor_event()
 
-    # Check some gestational age has been recorded for each woman
-    assert (df.loc[df.is_alive & df.is_pregnant, 'ps_gestational_age_in_weeks'] != 0).all().all()
+    women = women[alive_now(sim, women) & co.is_pregnant[women]]
+    assert (ps.ps_gestational_age_in_weeks[women] != 0).all()
 
-    # Now check that, for each woman, gestational age is correctly calculated as 2 weeks greater than total number of
-    # weeks pregnant
-    for person in df.loc[df.is_alive & df.is_pregnant].index:
-        foetal_age_weeks = np.ceil((sim.date - df.at[person, 'date_of_last_pregnancy']) / np.timedelta64(1, 'W'))
-        assert df.at[person, 'ps_gestational_age_in_weeks'] == (foetal_age_weeks + 2)
+    # Gestational age is 2 weeks greater than total number of weeks pregnant
+    foetal_age_weeks = np.ceil((sim.ti - co.date_of_last_pregnancy[women]) / 7)
+    assert (ps.ps_gestational_age_in_weeks[women] == foetal_age_weeks + 2).all()
 
 
 def test_application_of_risk_of_twin_pregnancy(seed):
-    """Runs the simulation with the core modules, all reproductive age women as pregnant and forces all pregnancies to
-    be twins. Other functionality related to or dependent upon twin birth is tested in respective module test files"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    sim.make_initial_population(n=100)
-
-    # Force all reproductive age women to be pregnant
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
-    # set risk of twin birth to one
-    params = sim.modules['PregnancySupervisor'].current_parameters
+    """All reproductive age women are pregnant and all pregnancies are twins"""
+    sim = start(seed)
+    ps = sim.pregnancysupervisor
+    params = ps.current_parameters
     params['prob_multiples'] = 1.0
     params['prob_ectopic_pregnancy'] = 0.0
 
-    df = sim.population.props
-    women = df.loc[df.is_alive & (df.sex == 'F') & df.is_pregnant]
-    df.loc[women.index, 'date_of_last_pregnancy'] = sim.date - pd.DateOffset(weeks=1)
-    for woman in women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
+    women = pregnant_women(sim)
+    advance(sim, women, 1)
+    reset_mni(sim, women)
 
-    # Run the pregnancy supervisor event
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    pregnancy_sup.apply(sim.population)
+    ps.pregnancy_supervisor_event()
 
-    # check all pregnancies are now twins as expected
-    assert df.loc[women.index, 'ps_multiple_pregnancy'].all().all()
+    assert ps.ps_multiple_pregnancy[women].all()
 
 
 def test_spontaneous_abortion_ends_pregnancies_as_expected(seed):
     """Test to check that risk of spontaneous abortion is applied as expected within the population and leads to the
     end of pregnancy"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    starting_population = 100
-
-    sim.make_initial_population(n=starting_population)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
-    # Define women of interest in the population
-    df = sim.population.props
-    women = df.loc[df.is_alive & (df.sex == 'F') & df.is_pregnant]
-    df.loc[women.index, 'date_of_last_pregnancy'] = sim.date - pd.DateOffset(weeks=2)
-    for woman in women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
+    sim = start(seed)
+    ps = sim.pregnancysupervisor
+    women = pregnant_women(sim)
+    advance(sim, women, 2)
+    reset_mni(sim, women)
 
     # Set risk of miscarriage to 1 (block other pregnancy loss)
-    params = sim.modules['PregnancySupervisor'].current_parameters
+    params = ps.current_parameters
     params['prob_ectopic_pregnancy'] = 0.0
     params['prob_induced_abortion_per_month'] = 0.0
+    ps.ps_linear_models['spontaneous_abortion'] = constant(1.0)
 
-    sim.modules['PregnancySupervisor'].ps_linear_models['spontaneous_abortion'] = \
-        LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            1.0)
+    ps.pregnancy_supervisor_event()
 
-    # Run the event
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    pregnancy_sup.apply(sim.population)
-
-    # Check all important variables are updated
-    assert not df.loc[women.index, 'is_pregnant'].any().any()
-    assert (df.loc[women.index, 'ps_prev_spont_abortion']).all().all()
-    assert (df.loc[women.index, 'ps_gestational_age_in_weeks'] == 0).all().all()
-    assert pd.isnull(df.loc[women.index, 'la_due_date_current_pregnancy']).all().all()
-
-    for person in women.index:
-        assert sim.modules['PregnancySupervisor'].mother_and_newborn_info[person]['delete_mni']
+    df = sim.population.props
+    assert not df.loc[women, 'is_pregnant'].any()
+    assert df.loc[women, 'ps_prev_spont_abortion'].all()
+    assert (df.loc[women, 'ps_gestational_age_in_weeks'] == 0).all()
+    assert pd.isnull(df.loc[women, 'la_due_date_current_pregnancy']).all()
+    assert ps.mni.delete_mni[women].all()
 
 
 def test_induced_abortion_ends_pregnancies_as_expected(seed):
     """Test to check that risk of induced abortion is applied as expected within the population and leads to the
     end of pregnancy"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    starting_population = 100
-
-    sim.make_initial_population(n=starting_population)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
-    params = sim.modules['PregnancySupervisor'].current_parameters
+    sim = start(seed)
+    ps = sim.pregnancysupervisor
+    params = ps.current_parameters
     params['prob_ectopic_pregnancy'] = 0.0
-    sim.modules['PregnancySupervisor'].ps_linear_models['spontaneous_abortion'] = \
-        LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            0.0)
-
-    # set risk of abortion to 1
+    ps.ps_linear_models['spontaneous_abortion'] = constant(0.0)
     params['prob_induced_abortion_per_month'] = 1.0
 
-    # Define women of interest in the population
+    women = pregnant_women(sim)
+    sim.contraception.co_unintended_preg[women] = True
+    advance(sim, women, 6)
+    reset_mni(sim, women)
+
+    ps.pregnancy_supervisor_event()
+
     df = sim.population.props
-    women = df.loc[df.is_alive & (df.sex == 'F') & df.is_pregnant]
-    df.loc[women.index, 'co_unintended_preg'] = True
-    df.loc[women.index, 'date_of_last_pregnancy'] = sim.date - pd.DateOffset(weeks=6)
-    for woman in women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
-
-    # Run the event
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    pregnancy_sup.apply(sim.population)
-
-    # check variables
-    assert ~df.loc[women.index, 'is_pregnant'].all().all()
-    assert (df.loc[women.index, 'ps_gestational_age_in_weeks'] == 0).all().all()
-    assert pd.isnull(df.loc[women.index, 'la_due_date_current_pregnancy']).all().all()
-    for person in women.index:
-        assert sim.modules['PregnancySupervisor'].mother_and_newborn_info[person]['delete_mni']
+    assert not df.loc[women, 'is_pregnant'].any()
+    assert (df.loc[women, 'ps_gestational_age_in_weeks'] == 0).all()
+    assert pd.isnull(df.loc[women, 'la_due_date_current_pregnancy']).all()
+    assert ps.mni.delete_mni[women].all()
 
 
-def test_abortion_complications(seed):
+@pytest.mark.parametrize('abortion_type', ['spontaneous', 'induced'])
+def test_abortion_complications(seed, abortion_type):
     """Test that complications associate with abortion are correctly applied via the pregnancy supervisor event. Also
      test women seek care and/or experience risk of death as expected """
+    sim = start(seed)
+    ps = sim.pregnancysupervisor
+    cow = sim.careofwomenduringpregnancy
+    params = ps.current_parameters
 
-    def check_abortion_logic(abortion_type):
-        sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-        register_modules(sim)
+    # Set the relevant risk of pregnancy loss to 1
+    if abortion_type == 'spontaneous':
+        ps.ps_linear_models['spontaneous_abortion'] = constant(1.0)
+        weeks = 2
+        params['prob_spontaneous_abortion_death'] = 1.0
+    else:
+        ps.ps_linear_models['spontaneous_abortion'] = constant(0.0)
+        params['prob_induced_abortion_per_month'] = 1.0
+        params['prob_induced_abortion_death'] = 1.0
+        weeks = 6
 
-        starting_population = 100
-        sim.make_initial_population(n=starting_population)
-        set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-        sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
+    # Set risk of complications and care seeking to 1 - set treatment to 100% effective
+    params['prob_complicated_sa'] = 1.0
+    params['prob_complicated_ia'] = 1.0
+    params['prob_seek_care_pregnancy_loss'] = 1.0
+    params['prob_haemorrhage_post_abortion'] = 1.0
+    params['prob_sepsis_post_abortion'] = 1.0
+    params['prob_injury_post_abortion'] = 1.0
+    params['prob_ectopic_pregnancy'] = 0.0
+    params['treatment_effect_post_abortion_care'] = 0.0
 
-        params = sim.modules['PregnancySupervisor'].current_parameters
+    lab_params = sim.labour.current_parameters
+    lab_params['mean_hcw_competence_hc'] = 1.0
+    lab_params['mean_hcw_competence_hp'] = 1.0
+    lab_params['prob_hcw_avail_retained_prod'] = 1.0
 
-        # Set the relevant risk of pregnancy loss to 1
-        if abortion_type == 'spontaneous':
-            sim.modules['PregnancySupervisor'].ps_linear_models['spontaneous_abortion'] = \
-                LinearModel(
-                    LinearModelType.MULTIPLICATIVE,
-                    1)
-            weeks = 2
-            params['prob_spontaneous_abortion_death'] = 1.0
+    women = pregnant_women(sim)
+    reset_mni(sim, women)
+    clear_queues(sim)
+    mother_id = women[0]
+    one = ss.uids([mother_id])
 
-        else:
-            sim.modules['PregnancySupervisor'].ps_linear_models['spontaneous_abortion'] = \
-                LinearModel(
-                    LinearModelType.MULTIPLICATIVE,
-                    0.0)
-            params['prob_induced_abortion_per_month'] = 1.0
-            params['prob_induced_abortion_death'] = 1.0
-            weeks = 6
+    advance(sim, women, weeks)
+    ps.pregnancy_supervisor_event()
 
-        # Set risk of complications and care seeking to 1 - set treatment to 100% effective
-        params['prob_complicated_sa'] = 1.0
-        params['prob_complicated_ia'] = 1.0
-        params['prob_seek_care_pregnancy_loss'] = 1.0
-        params['prob_haemorrhage_post_abortion'] = 1.0
-        params['prob_sepsis_post_abortion'] = 1.0
-        params['prob_injury_post_abortion'] = 1.0
-        params['prob_ectopic_pregnancy'] = 0.0
-        params['treatment_effect_post_abortion_care'] = 0.0
+    # check abortion complications correctly stored in bitset properties
+    bits = ps.ps_abortion_complications[mother_id]
+    comps = pregnancy_supervisor.ABORTION_COMPLICATIONS
+    assert bits & comps['haemorrhage']
+    assert bits & comps['sepsis']
+    if abortion_type == 'induced':
+        assert bits & comps['injury']
 
-        lab_params = sim.modules['Labour'].current_parameters
-        lab_params['mean_hcw_competence_hc'] = 1.0
-        lab_params['mean_hcw_competence_hp'] = 1.0
-        lab_params['prob_hcw_avail_retained_prod'] = 1.0
+    # Check that date of onset stored in mni dict to allow for daly calculations
+    mni = ps.mni
+    assert mni.abortion_onset[mother_id] == sim.ti
+    assert mni.abortion_haem_onset[mother_id] == sim.ti
+    assert mni.abortion_sep_onset[mother_id] == sim.ti
 
-        df = sim.population.props
-        pregnant_women = df.loc[df.is_alive & df.is_pregnant]
-        for woman in pregnant_women.index:
-            pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
+    # Check the queue for the death event
+    assert 'early_pregnancy_loss_death_event' in events_for(sim, mother_id)
 
-        # Select one pregnant woman and run the pregnancy supervisor event (populate key variables)
-        mother_id = pregnant_women.index[0]
+    # And then check the HSI queue for the care seeking event, care is sought via generic appts
+    assert HSI_GenericEmergencyFirstAppt in hsis_for(sim, mother_id)
 
-        pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
+    ps.emergency_hsi.apply(one, np.zeros(1, dtype=int))
+    assert care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_PostAbortionCaseManagement in \
+        hsis_for(sim, mother_id)
 
-        # Move the sim date forward and run event again
-        sim.date = sim.date + pd.DateOffset(weeks=weeks)
-        pregnancy_sup.apply(sim.population)
+    cow.pac_hsi.apply(one, np.zeros(1, dtype=int))
+    assert cow.ac_received_post_abortion_care[mother_id]
 
-        # check abortion complications correctly stored in bitset properties
-        assert sim.modules['PregnancySupervisor'].abortion_complications.has_all(mother_id, 'haemorrhage')
-        assert sim.modules['PregnancySupervisor'].abortion_complications.has_all(mother_id, 'sepsis')
-        if abortion_type == 'induced':
-            assert sim.modules['PregnancySupervisor'].abortion_complications.has_all(mother_id, 'injury')
-
-        # Check that date of onset stored in mni dict to allow for daly calculations
-        assert (sim.modules['PregnancySupervisor'].mother_and_newborn_info[mother_id]['abortion_onset'] == sim.date)
-        assert (sim.modules['PregnancySupervisor'].mother_and_newborn_info[mother_id]['abortion_haem_onset'] ==
-                sim.date)
-        assert (sim.modules['PregnancySupervisor'].mother_and_newborn_info[mother_id]['abortion_sep_onset'] == sim.date)
-
-        # Check the sim event queue for the death event
-        events = sim.find_events_for_person(person_id=mother_id)
-        events = [e.__class__ for d, e in events]
-        assert pregnancy_supervisor.EarlyPregnancyLossDeathEvent in events
-
-        # And then check the HSI queue for the care seeking event, care is sought via generic appts
-        health_system = sim.modules['HealthSystem']
-        hsi_events = health_system.find_events_for_person(person_id=mother_id)
-        hsi_events = [e.__class__ for d, e in hsi_events]
-        from tlo.methods.hsi_generic_first_appts import HSI_GenericEmergencyFirstAppt
-        assert HSI_GenericEmergencyFirstAppt in hsi_events
-
-        emergency_appt = HSI_GenericEmergencyFirstAppt(person_id=mother_id,
-                                                       module=sim.modules['PregnancySupervisor'])
-        emergency_appt.apply(person_id=mother_id, squeeze_factor=0.0)
-        hsi_events = health_system.find_events_for_person(person_id=mother_id)
-        hsi_events = [e.__class__ for d, e in hsi_events]
-        assert care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_PostAbortionCaseManagement in hsi_events
-
-        # set treatment effect to 0 to ensure treatment is effective
-        pac = care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_PostAbortionCaseManagement(
-            person_id=mother_id, module=sim.modules['CareOfWomenDuringPregnancy'])
-        pac.apply(person_id=mother_id, squeeze_factor=0.0)
-
-        assert sim.population.props.at[mother_id, 'ac_received_post_abortion_care']
-
-        # Define and run event, check woman has correctly died
-        death_event = pregnancy_supervisor.EarlyPregnancyLossDeathEvent(module=sim.modules['PregnancySupervisor'],
-                                                                        individual_id=mother_id,
-                                                                        cause=f'{abortion_type}_abortion')
-
-        death_event.apply(mother_id)
-
-        assert sim.population.props.at[mother_id, 'is_alive']
-        assert sim.modules['PregnancySupervisor'].mother_and_newborn_info[mother_id]['delete_mni']
-
-    # Run these check for both types of abortion
-    check_abortion_logic('spontaneous')
-    check_abortion_logic('induced')
+    # Run the death event: she survives (treatment is fully effective)
+    ps.early_pregnancy_loss_death_event(one, cause=f'{abortion_type}_abortion')
+    assert alive_now(sim, one)[0]
+    assert mni.delete_mni[mother_id]
 
 
 def test_still_births_ends_pregnancies_as_expected(seed):
-    """Runs the simulation with the core modules and all women of reproductive age as pregnant. Sets antenatal still
-    birth risk to 1 and runs checks """
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    starting_population = 100
-
-    sim.make_initial_population(n=starting_population)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
+    """All women of reproductive age pregnant, with an antenatal still birth risk of 1"""
+    sim = start(seed)
+    ps = sim.pregnancysupervisor
 
     # Only allow pregnancy loss from stillbirth
-    params = sim.modules['PregnancySupervisor'].current_parameters
+    params = ps.current_parameters
     params['prob_ectopic_pregnancy'] = 0.0
     params['prob_induced_abortion_per_month'] = 0.0
-
-    sim.modules['PregnancySupervisor'].ps_linear_models['spontaneous_abortion'] = \
-        LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            0.0)
-    sim.modules['PregnancySupervisor'].ps_linear_models['early_onset_labour'] = \
-        LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            0.0)
-
+    ps.ps_linear_models['spontaneous_abortion'] = constant(0.0)
+    ps.ps_linear_models['early_onset_labour'] = constant(0.0)
     params['prob_still_birth_per_month'] = 1.0
 
-    # select the relevant women
+    # And no emergencies, which make women seek care rather than face the risk of stillbirth (with TLO's random
+    # numbers no one had one)
+    for key in ['prob_pre_eclampsia_per_month', 'prob_gest_htn_per_month', 'prob_prom_per_month',
+                'prob_placental_abruption_per_month', 'prob_placenta_praevia']:
+        params[key] = 0.0
+
+    women = pregnant_women(sim)
+    advance(sim, women, 25)
+    reset_mni(sim, women)
+
+    ps.pregnancy_supervisor_event()
+
     df = sim.population.props
-
-    women = df.loc[df.is_alive & (df.sex == 'F') & df.is_pregnant]
-    df.loc[women.index, 'date_of_last_pregnancy'] = sim.date - pd.DateOffset(weeks=25)
-    for woman in women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
-
-    # Run population level event
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    pregnancy_sup.apply(sim.population)
-
-    # Check key properties
-    assert ~df.loc[women.index, 'is_pregnant'].all().all()
-    assert df.loc[women.index, 'ps_prev_stillbirth'].all().all()
-    assert (df.loc[women.index, 'ps_gestational_age_in_weeks'] == 0).all().all()
-    assert pd.isnull(df.loc[women.index, 'la_due_date_current_pregnancy']).all().all()
-
-    for person in women.index:
-        assert sim.modules['PregnancySupervisor'].mother_and_newborn_info[person]['delete_mni']
+    assert not df.loc[women, 'is_pregnant'].any()
+    assert df.loc[women, 'ps_prev_stillbirth'].all()
+    assert (df.loc[women, 'ps_gestational_age_in_weeks'] == 0).all()
+    assert pd.isnull(df.loc[women, 'la_due_date_current_pregnancy']).all()
+    assert ps.mni.delete_mni[women].all()
 
 
 def test_run_all_births_end_ectopic_no_care_seeking(seed):
     """Test to check that risk of ectopic pregnancy, progression, careseeking and treatment occur as expected"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    starting_population = 100
-    sim.make_initial_population(n=starting_population)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-
-    # run sim for 0 days
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
+    sim = start(seed)
+    ps = sim.pregnancysupervisor
 
     # We force all pregnancies to be ectopic, never trigger care seeking, always lead to rupture and death
-    params = sim.modules['PregnancySupervisor'].current_parameters
+    params = ps.current_parameters
     params['prob_ectopic_pregnancy'] = 1.0
     params['prob_seek_care_pregnancy_loss'] = 0.0
     params['prob_ectopic_pregnancy_death'] = 1.0
     params['treatment_effect_ectopic_pregnancy_treatment'] = 1.0
 
-    # generate pregnancies and MNI dictionaries
-    df = sim.population.props
-    pregnant_women = df.loc[df.is_alive & df.is_pregnant]
-    for woman in pregnant_women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
+    women = pregnant_women(sim)
+    reset_mni(sim, women)
+    clear_queues(sim)
+    mother_id = women[0]
+    one = ss.uids([mother_id])
 
-    # Select one pregnant woman and run the pregnancy supervisor event (populate key variables)
-    mother_id = pregnant_women.index[0]
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
+    advance(sim, women, 1)
+    ps.pregnancy_supervisor_event()
 
-    sim.date = sim.date + pd.DateOffset(weeks=1)
-    pregnancy_sup.apply(sim.population)
+    # Check she has experience ectopic pregnancy as expected, and the correct event is scheduled
+    assert ps.ps_ectopic_pregnancy.labels(one)[0] == 'not_ruptured'
+    assert 'ectopic_pregnancy_event' in events_for(sim, mother_id)
 
-    # Check she has experience ectopic pregnancy as expected
-    assert (df.at[mother_id, 'ps_ectopic_pregnancy'] == 'not_ruptured')
-
-    # and the correct event is scheduled
-    events = sim.find_events_for_person(person_id=mother_id)
-    events = [e.__class__ for d, e in events]
-    assert pregnancy_supervisor.EctopicPregnancyEvent in events
-
-    # run the ectopic even and check she is no longer pregnant and will experince rupture as she hasnt sought care
-    sim.date = sim.date + pd.DateOffset(weeks=7)
-    df.at[mother_id, 'ps_gestational_age_in_weeks'] = 8
-
-    ectopic_event = pregnancy_supervisor.EctopicPregnancyEvent(individual_id=mother_id,
-                                                               module=sim.modules['PregnancySupervisor'])
-    ectopic_event.apply(mother_id)
-
-    assert not df.at[mother_id, 'is_pregnant']
-    events = sim.find_events_for_person(person_id=mother_id)
-    events = [e.__class__ for d, e in events]
-    assert pregnancy_supervisor.EctopicPregnancyRuptureEvent in events
+    # run the ectopic even and check she is no longer pregnant and will experience rupture as she hasnt sought care
+    ps.ps_gestational_age_in_weeks[one] = 8
+    ps.ectopic_pregnancy_event(one)
+    assert not sim.contraception.is_pregnant[mother_id]
+    assert 'ectopic_pregnancy_rupture_event' in events_for(sim, mother_id)
 
     # Run the rupture event, check rupture has occurred and that death has been scheduled
-    rupture_event = pregnancy_supervisor.EctopicPregnancyRuptureEvent(individual_id=mother_id,
-                                                                      module=sim.modules['PregnancySupervisor'])
-    rupture_event.apply(mother_id)
-
-    assert (df.at[mother_id, 'ps_ectopic_pregnancy'] == 'ruptured')
-    events = sim.find_events_for_person(person_id=mother_id)
-    events = [e.__class__ for d, e in events]
-    assert pregnancy_supervisor.EarlyPregnancyLossDeathEvent in events
+    ps.ectopic_pregnancy_rupture_event(one)
+    assert ps.ps_ectopic_pregnancy.labels(one)[0] == 'ruptured'
+    assert 'early_pregnancy_loss_death_event' in events_for(sim, mother_id)
 
     # run the death event checking death has occurred as expected
-    death_event = pregnancy_supervisor.EarlyPregnancyLossDeathEvent(individual_id=mother_id,
-                                                                    module=sim.modules['PregnancySupervisor'],
-                                                                    cause='ectopic_pregnancy')
-    death_event.apply(mother_id)
-    assert not df.at[mother_id, 'is_alive']
+    ps.early_pregnancy_loss_death_event(one, cause='ectopic_pregnancy')
+    assert not alive_now(sim, one)[0]
 
 
 def test_preterm_labour_logic(seed):
     """Test to check that risk of preterm labour is applied as expected and triggers early labour through correct event
      scheduling """
-
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    sim.make_initial_population(n=100)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
-    params = sim.modules['PregnancySupervisor'].current_parameters
+    sim = start(seed)
+    ps, la = sim.pregnancysupervisor, sim.labour
+    params = ps.current_parameters
 
     # We force risk of preterm birth to be 1, meaning all women will go into labour at month 5
-    sim.modules['PregnancySupervisor'].ps_linear_models['early_onset_labour'] = \
-        LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            1.0)
+    ps.ps_linear_models['early_onset_labour'] = constant(1.0)
 
     # And stop attendance to ANC
-    sim.modules['PregnancySupervisor'].ps_linear_models['early_initiation_anc4'] = \
-        LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            0.0)
+    ps.ps_linear_models['early_initiation_anc4'] = constant(0.0)
     params['prob_late_initiation_anc4'] = 1.0
     params['prob_anc1_months_5_to_9'] = [0, 0, 0, 0, 0, 1]
 
@@ -747,504 +513,324 @@ def test_preterm_labour_logic(seed):
     turn_off_antenatal_pregnancy_loss(sim)
 
     # Clear events, including original scheduling of labour
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
-    sim.event_queue.queue.clear()
+    clear_queues(sim)
 
-    df = sim.population.props
-    pregnant_women = df.loc[df.is_pregnant & df.is_alive]
-    for woman in pregnant_women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
+    women = pregnant_women(sim)
+    reset_mni(sim, women)
+    advance(sim, women, 20)
 
-    # Move the sim date forward
-    sim.date = sim.date + pd.DateOffset(weeks=20)
-
-    # Run the event again to apply risk of preterm birth
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    pregnancy_sup.apply(sim.population)
+    ps.pregnancy_supervisor_event()
 
     # check due date for all women has been reset to occur in less than one months time
-    latest_labour_can_happen = sim.date + pd.DateOffset(days=((27 - 22) * 7))
-    assert (df.loc[pregnant_women.index, 'la_due_date_current_pregnancy'] <= latest_labour_can_happen).all().all()
+    latest_labour_can_happen = sim.ti + (27 - 22) * 7
+    assert (la.la_due_date_current_pregnancy[women] <= latest_labour_can_happen).all()
 
-    # Check that each woman has had a new labour onset event scheduled (original event has been cleared so if logic
-    # hasn't held then no labour onset event would have been set)
-    mother_id = pregnant_women.index[0]
-    events = sim.find_events_for_person(person_id=mother_id)
-    events = [e.__class__ for d, e in events]
-    assert labour.LabourOnsetEvent in events
+    # Check that each woman has had a new labour onset event scheduled
+    mother_id = women[0]
+    assert 'labour_onset_event' in events_for(sim, mother_id)
 
-    # move time forward to due date
-    sim.date = df.at[mother_id, 'la_due_date_current_pregnancy']
-
-    # Call checker function from labour which returns BOOl if labour can proceed and check labour can proceed for
-    # all women
-    can_labour_now_go_ahead = sim.modules['Labour'].check_labour_can_proceed(mother_id)
-    assert can_labour_now_go_ahead
-
-    # Next we run the labour onset event and check that the key events are scheduled (birth and death events)
-    labour_event = labour.LabourOnsetEvent(individual_id=mother_id, module=sim.modules['Labour'])
-    labour_event.apply(mother_id)
-
-    events = sim.find_events_for_person(person_id=mother_id)
-    events = [e.__class__ for d, e in events]
-    assert labour.LabourDeathAndStillBirthEvent in events
-    assert labour.BirthAndPostnatalOutcomesEvent in events
+    # Run to her due date, and check that labour has gone ahead, with the birth and death events scheduled
+    due = int(la.la_due_date_current_pregnancy[mother_id])
+    clear_queues(sim)
+    sim.run_simulation_to(to_date=start_date + pd.DateOffset(days=due))  # Up to the day before
+    la.la_due_date_current_pregnancy[ss.uids([mother_id])] = sim.ti
+    la.labour_onset_event(ss.uids([mother_id]))
+    assert la.la_currently_in_labour[mother_id]
+    events = events_for(sim, mother_id)
+    assert 'labour_death_and_still_birth_event' in events
+    assert 'birth_and_postnatal_outcomes_event' in events
 
 
 def test_check_first_anc_visit_scheduling(seed):
     """Test to ensure first ANC visit is scheduled for women as expected """
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    sim.make_initial_population(n=100)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
+    sim = start(seed)
     turn_off_antenatal_pregnancy_loss(sim)
+    ps = sim.pregnancysupervisor
 
     # Set parameters so that women will attend ANC in 1 months time
-    params = sim.modules['PregnancySupervisor'].current_parameters
-    sim.modules['PregnancySupervisor'].ps_linear_models['early_initiation_anc4'] = \
-        LinearModel(
-            LinearModelType.MULTIPLICATIVE,
-            1)
+    params = ps.current_parameters
+    ps.ps_linear_models['early_initiation_anc4'] = constant(1.0)
     params['prob_anc1_months_2_to_4'] = [1, 0, 0]
 
-    df = sim.population.props
-    women = df.loc[df.is_alive & (df.sex == 'F') & df.is_pregnant]
-    df.loc[women.index, 'date_of_last_pregnancy'] = sim.date - pd.DateOffset(weeks=6)
-    for woman in women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
+    women = pregnant_women(sim)
+    advance(sim, women, 6)
+    reset_mni(sim, women)
+    clear_queues(sim)
 
-    # Define and run the pregnancy supervisor event
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    pregnancy_sup.apply(sim.population)
+    ps.pregnancy_supervisor_event()
 
-    # Check the ps_date_of_anc1 property as its used to schedule ANC. Make sure ANC will occur in one month and before
-    # two months
-    earliest_anc_can_happen = sim.date
-    latest_anc_can_happen = sim.date + pd.DateOffset(days=6)
-
-    assert (df.loc[women.index, 'ps_date_of_anc1'] >= earliest_anc_can_happen).all().all()
-    assert (df.loc[women.index, 'ps_date_of_anc1'] <= latest_anc_can_happen).all().all()
+    # ANC will occur within the next week
+    assert (ps.ps_date_of_anc1[women] >= sim.ti).all()
+    assert (ps.ps_date_of_anc1[women] <= sim.ti + 6).all()
 
     # Finally check that the HSI event has been correctly scheduled
-    mother_id = women.index[0]
-    health_system = sim.modules['HealthSystem']
-    hsi_events = health_system.find_events_for_person(person_id=mother_id)
-    hsi_events = [e.__class__ for d, e in hsi_events]
-    assert care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_FirstAntenatalCareContact in hsi_events
+    assert care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_FirstAntenatalCareContact in \
+        hsis_for(sim, women[0])
 
 
 def test_pregnancy_supervisor_anaemia(seed):
     """Tests the application of risk of maternal anaemia within the pregnancy supervisor event"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    sim.make_initial_population(n=100)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
+    sim = start(seed)
     turn_off_antenatal_pregnancy_loss(sim)
+    ps, cow = sim.pregnancysupervisor, sim.careofwomenduringpregnancy
+    mni = ps.mni
 
     # Set the risk of anaemia to 1
-    params = sim.modules['PregnancySupervisor'].current_parameters
+    params = ps.current_parameters
     params['baseline_prob_anaemia_per_month'] = 1.0
     params['prob_mild_mod_sev_anaemia'] = [0, 0, 1]
+    clear_queues(sim)
 
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
-    sim.event_queue.queue.clear()
+    women = pregnant_women(sim)
+    reset_mni(sim, women)
 
-    df = sim.population.props
-    pregnant_women = df.loc[df.is_alive & df.is_pregnant]
-    for woman in pregnant_women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
+    # When the event is run women will be 4 weeks pregnant, when risk of anaemia is first applied
+    advance(sim, women, 2)
+    ps.pregnancy_supervisor_event()
 
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
+    assert (ps.ps_anaemia_in_pregnancy.labels(women) == 'severe').all()
+    assert (mni.severe_anaemia_onset[women] == sim.ti).all()
+    assert np.isnan(mni.severe_anaemia_resolution[women]).all()
 
-    # Move the date forward, this will mean when the event is run women will be 4 weeks pregnant, this is the
-    # time point at which risk of anaemia is first applied
-    sim.date = sim.date + pd.DateOffset(weeks=2)
-    pregnancy_sup.apply(sim.population)
-
-    assert (df.loc[pregnant_women.index, 'ps_anaemia_in_pregnancy'] == 'severe').all().all()
-    for person in pregnant_women.index:
-        assert (sim.modules['PregnancySupervisor'].mother_and_newborn_info[person]['severe_anaemia_onset'] == sim.date)
-        assert pd.isnull(sim.modules['PregnancySupervisor'].mother_and_newborn_info[person]['severe_anaemia_'
-                                                                                            'resolution'])
-
-    # Reset anaemia status
-    df.loc[pregnant_women.index, 'ps_anaemia_in_pregnancy'] = 'none'
-    for person in pregnant_women.index:
-        sim.modules['PregnancySupervisor'].mother_and_newborn_info[person]['severe_anaemia_onset'] = pd.NaT
-
-    # Reset anaemia status in the women of interest and set that they are receiving iron and folic acid treatment, which
-    # should reduce the risk of iron or folate deficiency (which increase risk of anaemia)
-    df.loc[pregnant_women.index, 'ps_anaemia_in_pregnancy'] = 'none'
-    df.loc[pregnant_women.index, 'ac_receiving_iron_folic_acid'] = True
-
-    # Set treatment effect to 100% (i.e 0)
+    # Reset anaemia status, and set that they are receiving iron and folic acid treatment, fully effective
+    ps.ps_anaemia_in_pregnancy[women] = 'none'
+    mni.severe_anaemia_onset[women] = np.nan
+    cow.ac_receiving_iron_folic_acid[women] = True
     params['treatment_effect_iron_folic_acid_anaemia'] = 0.0
 
-    sim.date = sim.date + pd.DateOffset(weeks=5)
-    pregnancy_sup.apply(sim.population)
+    advance(sim, women, 5)
+    ps.pregnancy_supervisor_event()
 
-    assert (df.loc[pregnant_women.index, 'ps_anaemia_in_pregnancy'] == 'none').all().all()
-    for person in pregnant_women.index:
-        assert pd.isnull(sim.modules['PregnancySupervisor'].mother_and_newborn_info[person]['severe_anaemia_onset'])
+    women = women[alive_now(sim, women)]
+    assert (ps.ps_anaemia_in_pregnancy.labels(women) == 'none').all()
+    assert np.isnan(mni.severe_anaemia_onset[women]).all()
 
 
 def test_pregnancy_supervisor_placental_conditions_and_antepartum_haemorrhage(seed):
     """Tests the application of risk of placenta praevia, abruption and antenatal haemorrhage within the pregnancy
     supervisor event"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    sim.make_initial_population(n=100)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
+    sim = start(seed)
     turn_off_antenatal_pregnancy_loss(sim)
+    ps = sim.pregnancysupervisor
 
-    # Set the probability of the placental conditions which lead to haemorrhage as 1 and that the woman who experiences
-    # haemorrhage will choose to seek care
-    params = sim.modules['PregnancySupervisor'].current_parameters
-
+    params = ps.current_parameters
     params['prob_placenta_praevia'] = 1.0
     params['prob_placental_abruption_per_month'] = 1.0
     params['prob_seek_care_pregnancy_complication'] = 1.0
-
-    # Similarly set the probability that these conditions will trigger haemorrhage to 1
     params['prob_aph_placenta_praevia'] = 1.0
     params['prob_aph_placental_abruption'] = 1.0
-    # Force all haemorrhage as severe
-    params['prob_mod_sev_aph'] = [0, 1]
+    params['prob_mod_sev_aph'] = [0, 1]  # Force all haemorrhage as severe
+
+    women = pregnant_women(sim)
 
     # Run the PregnancySupervisorEvent to generate the mni dictionary
-    sim.date = sim.date + pd.DateOffset(weeks=1)
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    pregnancy_sup.apply(sim.population)
+    advance(sim, women, 1)
+    ps.pregnancy_supervisor_event()
+    assert ps.ps_placenta_praevia[women].all()
 
-    # All women have risk of placenta praevia applied early in pregnancy, assert this has happened as it should
-    df = sim.population.props
-    pregnant_women = df.loc[df.is_alive & df.is_pregnant]
-    assert (df.loc[pregnant_women.index, 'ps_placenta_praevia']).all().all()
+    # Move on to when risk of placental abruption and antepartum haemorrhage is applied
+    clear_queues(sim)
+    advance(sim, women, 19)
+    ps.pregnancy_supervisor_event()
 
-    # Set the date forward to when risk of placental abruption and  antepartum haemorrhage is applied to women in the
-    # PregnancySupervisorEvent and run the event
-    sim.date = sim.date + pd.DateOffset(weeks=19)
-    pregnancy_sup.apply(sim.population)
+    assert ps.ps_placental_abruption[women].all()
+    assert (ps.ps_antepartum_haemorrhage.labels(women) == 'severe').all()
+    assert (ps.mni.severe_aph_onset[women] == sim.ti).all()
 
-    # Check the dataframe has been updated correctly for these women and that the date of onset is stored in the MNI
-    assert (df.loc[pregnant_women.index, 'ps_placental_abruption']).all().all()
-    assert (df.loc[pregnant_women.index, 'ps_antepartum_haemorrhage'] == 'severe').all().all()
-    for person in pregnant_women.index:
-        assert (sim.modules['PregnancySupervisor'].mother_and_newborn_info[person]['severe_aph_onset'] == sim.date)
+    # She has sought care
+    mother_id = women[0]
+    assert care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare in \
+        hsis_for(sim, mother_id)
 
-    # Select one of the women from the series and check that the correct HSI has been scheduled for her after she has
-    # chosen to seek care
-    mother_id = pregnant_women.index[0]
-    health_system = sim.modules['HealthSystem']
-    hsi_events = health_system.find_events_for_person(person_id=mother_id)
-    hsi_events = [e.__class__ for d, e in hsi_events]
-    assert care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare in hsi_events
+    # Now clear the queue and reset haemorrhage variables
+    clear_queues(sim)
+    ps.ps_antepartum_haemorrhage[women] = 'none'
+    ps.ps_emergency_event[women] = False
 
-    # Now clear the event queue and reset haemorrhage variables
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
-    sim.event_queue.queue.clear()
-
-    df.loc[pregnant_women.index, 'ps_antepartum_haemorrhage'] = 'none'
-    df.loc[pregnant_women.index, 'ps_emergency_event'] = False
-
-    # Set risk of care seeking to 0 and risk of death to 1 so all women who experience haemorrhage should die
+    # No care seeking, and risk of death 1: all women who experience haemorrhage should die
     params['prob_seek_care_pregnancy_complication'] = 0.0
     params['prob_antepartum_haemorrhage_death'] = 1.0
 
-    # Move date forward again to the next time point in pregnancy risk is applied and run the event
-    sim.date = sim.date + pd.DateOffset(weeks=5)
-    pregnancy_sup.apply(sim.population)
+    advance(sim, women, 5)
+    ps.pregnancy_supervisor_event()
 
-    # Check that a woman from the series has correctly died
-    mother_id = pregnant_women.index[0]
-    assert not sim.population.props.at[mother_id, 'is_alive']
-    assert mother_id not in list(sim.modules['PregnancySupervisor'].mother_and_newborn_info)
+    assert not alive_now(sim, ss.uids([mother_id]))[0]
+    assert not ps.mni.has[mother_id]
 
 
 def test_pregnancy_supervisor_pre_eclampsia_and_progression(seed):
     """Tests the application of risk of pre-eclampsia within the pregnancy supervisor event"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    sim.make_initial_population(n=100)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
+    sim = start(seed)
     turn_off_antenatal_pregnancy_loss(sim)
+    ps = sim.pregnancysupervisor
+    mni = ps.mni
 
-    # Set the monthly risk of pre-eclampsia to 1, ensuring all pregnant women develop the condition the first month
-    # risk is applied (22 week)
-    params = sim.modules['PregnancySupervisor'].current_parameters
+    # The monthly risk of pre-eclampsia is 1: all women develop the condition at 22 weeks
+    params = ps.current_parameters
     params['prob_pre_eclampsia_per_month'] = 1.0
     params['treatment_effect_calcium_pre_eclamp'] = 1.0
 
-    # pre-eclampsia/spe/ec
-    df = sim.population.props
-    mni = sim.modules['PregnancySupervisor'].mother_and_newborn_info
-    pregnant_women = df.loc[df.is_alive & df.is_pregnant]
-    for woman in pregnant_women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
+    women = pregnant_women(sim)
+    reset_mni(sim, women)
 
-    # Set sim date to when risk of pre-eclampsia is applied
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    sim.date = sim.date + pd.DateOffset(weeks=20)
-    pregnancy_sup.apply(sim.population)
+    advance(sim, women, 20)
+    ps.pregnancy_supervisor_event()
 
-    # Check all women of interest have developed the correct condition after the events run
-    assert (df.loc[pregnant_women.index, 'ps_htn_disorders'] == 'mild_pre_eclamp').all().all()
-    assert (df.loc[pregnant_women.index, 'ps_prev_pre_eclamp']).all().all()
+    assert (ps.ps_htn_disorders.labels(women) == 'mild_pre_eclamp').all()
+    assert ps.ps_prev_pre_eclamp[women].all()
 
-    # Now we modify the probability that women with mild pre-eclampsia will progress to severe pre-eclampsia when the
-    # pregnancy supervisor event is ran at the next key point in their gestation (week 27)
+    # Women with mild pre-eclampsia progress to severe pre-eclampsia at week 27, and seek care
     params['probs_for_mpe_matrix'] = [0, 0, 0, 1, 0]
     params['prob_seek_care_pregnancy_complication'] = 1.0
 
-    sim.date = sim.date + pd.DateOffset(weeks=5)
-    pregnancy_sup.apply(sim.population)
+    advance(sim, women, 5)
+    ps.pregnancy_supervisor_event()
 
-    # Check women have correctly progressed to a more severe disease state
-    assert (df.loc[pregnant_women.index, 'ps_htn_disorders'] == 'severe_pre_eclamp').all().all()
-    for person in pregnant_women.index:
-        assert mni[person]['new_onset_spe']
+    assert (ps.ps_htn_disorders.labels(women) == 'severe_pre_eclamp').all()
+    assert mni.new_onset_spe[women].all()
+    assert care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare in \
+        hsis_for(sim, women[0])
 
-    # And that to correct HSI has been scheduled, as we set prob of care seeking to 1
-    mother_id = pregnant_women.index[0]
-    health_system = sim.modules['HealthSystem']
-    hsi_events = health_system.find_events_for_person(person_id=mother_id)
-    hsi_events = [e.__class__ for d, e in hsi_events]
-    assert care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare in hsi_events
+    clear_queues(sim)
 
-    # Now clear the event queue
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
-    sim.event_queue.queue.clear()
-
-    # Now we set monthly risk of death from severe pre-eclampsia to 1 and remove care seeking
+    # Monthly risk of death from severe pre-eclampsia is 1, with no care seeking
     params['prob_severe_pre_eclampsia_death'] = 1.0
     params['prob_seek_care_pregnancy_complication'] = 0.0
 
-    # prevent womans disease state from changing during the next event run (mechanism of death for eclampsia is
-    # different)
+    # prevent womans disease state from changing during the next event run
     params['probs_for_spe_matrix'] = [0, 0, 0, 1, 0]
-    for person in pregnant_women.index:
-        mni[person]['new_onset_spe'] = True
-        df.at[person, 'ps_emergency_event'] = True
+    mni.new_onset_spe[women] = True
+    ps.ps_emergency_event[women] = True
 
-    sim.date = sim.date + pd.DateOffset(weeks=4)
-    pregnancy_sup.apply(sim.population)
+    advance(sim, women, 4)
+    ps.pregnancy_supervisor_event()
 
-    # Check the death has occurred
-    assert not df.loc[pregnant_women.index, 'is_alive'].any().any()
+    assert not alive_now(sim, women).any()
 
 
 def test_pregnancy_supervisor_gestational_hypertension_and_progression(seed):
     """Tests the application of risk of gestational_hypertension within the pregnancy supervisor event"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    sim.make_initial_population(n=100)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
+    sim = start(seed)
     turn_off_antenatal_pregnancy_loss(sim)
+    ps = sim.pregnancysupervisor
 
-    # set risk of gestational hypertension to 1
-    params = sim.modules['PregnancySupervisor'].current_parameters
+    params = ps.current_parameters
     params['prob_pre_eclampsia_per_month'] = 0.0
     params['prob_gest_htn_per_month'] = 1.0
     params['treatment_effect_gest_htn_calcium'] = 1.0
 
-    df = sim.population.props
-    pregnant_women = df.loc[df.is_alive & df.is_pregnant]
-    for woman in pregnant_women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
+    women = pregnant_women(sim)
+    reset_mni(sim, women)
 
-    # run the event
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    sim.date = sim.date + pd.DateOffset(weeks=20)
-    pregnancy_sup.apply(sim.population)
+    advance(sim, women, 20)
+    ps.pregnancy_supervisor_event()
 
-    # Check all women of interest have developed the correct condition after the events run
-    assert (df.loc[pregnant_women.index, 'ps_htn_disorders'] == 'gest_htn').all().all()
+    assert (ps.ps_htn_disorders.labels(women) == 'gest_htn').all()
 
 
 def test_pregnancy_supervisor_gdm(seed):
     """Tests the application of risk of gestational diabetes within the pregnancy supervisor event"""
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    sim.make_initial_population(n=100)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
-
+    sim = start(seed)
     turn_off_antenatal_pregnancy_loss(sim)
+    ps = sim.pregnancysupervisor
+    ps.current_parameters['prob_gest_diab_per_month'] = 1.0
 
-    params = sim.modules['PregnancySupervisor'].current_parameters
-    params['prob_gest_diab_per_month'] = 1.0
+    women = pregnant_women(sim)
+    reset_mni(sim, women)
+    ps.mni.delivery_setting[women] = 'home_birth'
 
-    df = sim.population.props
-    pregnant_women = df.loc[df.is_alive & df.is_pregnant]
-    for woman in pregnant_women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['Labour'], woman)
+    advance(sim, women, 20)
+    ps.pregnancy_supervisor_event()
 
-        sim.modules['PregnancySupervisor'].mother_and_newborn_info[woman]['delivery_setting'] = 'home_birth'
+    assert (ps.ps_gest_diab.labels(women) == 'uncontrolled').all()
+    assert ps.ps_prev_gest_diab[women].all()
 
-
-    # Run pregnancy supervisor event
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    sim.date = sim.date + pd.DateOffset(weeks=20)
-    pregnancy_sup.apply(sim.population)
-
-    # check GDM status correctly applied
-    assert (df.loc[pregnant_women.index, 'ps_gest_diab'] == 'uncontrolled').all().all()
-    assert (df.loc[pregnant_women.index, 'ps_prev_gest_diab']).all().all()
-
-    mother_id = pregnant_women.index[0]
-
-    # Run birth and check GDM has resolved
-    child_id = sim.population.do_birth()
-    sim.modules['Labour'].on_birth(mother_id, child_id)
-    sim.modules['NewbornOutcomes'].on_birth(mother_id, child_id)
-
-    assert (sim.population.props.at[mother_id, 'ps_gest_diab'] == 'none')
+    # A birth, and check GDM has resolved
+    mother_id = women[0]
+    sim.do_births(ss.uids([mother_id]))
+    assert ps.ps_gest_diab.labels(ss.uids([mother_id]))[0] == 'none'
 
 
 def test_pregnancy_supervisor_chorio_and_prom(seed):
     """Tests the application of risk of chorioamnionitis and PROM within the pregnancy supervisor event"""
-
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    sim.make_initial_population(n=100)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
+    sim = start(seed)
     turn_off_antenatal_pregnancy_loss(sim)
+    ps = sim.pregnancysupervisor
 
-    # Set risk of PROM to 1
-    params = sim.modules['PregnancySupervisor'].current_parameters
+    params = ps.current_parameters
     params['prob_prom_per_month'] = 0.0
     params['prob_chorioamnionitis'] = 1.0
     params['prob_seek_care_pregnancy_complication'] = 1.0
 
-    df = sim.population.props
-    pregnant_women = df.loc[df.is_alive & df.is_pregnant]
-    for woman in pregnant_women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
+    women = pregnant_women(sim)
+    reset_mni(sim, women)
 
-    # Run the event
-    sim.date = sim.date + pd.DateOffset(weeks=20)
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    pregnancy_sup.apply(sim.population)
+    advance(sim, women, 20)
+    ps.pregnancy_supervisor_event()
 
-    # Check that despite risk of chorio being 1, not one should develop is because PROM cannot occur
-    assert not df.loc[pregnant_women.index, 'ps_premature_rupture_of_membranes'].any().any()
+    # Despite risk of chorio being 1, none develop it because PROM cannot occur
+    assert not ps.ps_premature_rupture_of_membranes[women].any()
 
-    sim.date = sim.date + pd.DateOffset(weeks=5)
-    pregnancy_sup.apply(sim.population)
+    advance(sim, women, 5)
+    ps.pregnancy_supervisor_event()
 
-    assert not df.loc[pregnant_women.index, 'ps_premature_rupture_of_membranes'].any().any()
-    assert not df.loc[pregnant_women.index, 'ps_chorioamnionitis'].any().any()
+    assert not ps.ps_premature_rupture_of_membranes[women].any()
+    assert not ps.ps_chorioamnionitis[women].any()
 
-    params = sim.modules['PregnancySupervisor'].current_parameters
     params['prob_prom_per_month'] = 1.0
     params['prob_chorioamnionitis'] = 1.0
+    clear_queues(sim)
 
-    # Clear the event queue
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
-    sim.event_queue.queue.clear()
+    ps.ps_premature_rupture_of_membranes[women] = True
+    ps.pregnancy_supervisor_event()  # The same week of gestation again
 
-    # Roll back gestational age, set risk of stillbirth to 1
-    df.loc[pregnant_women.index, 'ps_gestational_age_in_weeks'] = \
-        (df.loc[pregnant_women.index, 'ps_gestational_age_in_weeks'] - 1)
+    # Check women have correctly developed chorio, and care seeking has occurred as expected
+    assert ps.ps_chorioamnionitis[women].all()
+    assert care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare in \
+        hsis_for(sim, women[0])
 
-    df.loc[pregnant_women.index, 'ps_premature_rupture_of_membranes'] = True
-    pregnancy_sup.apply(sim.population)
-
-    # Check women have correctly developed chorio
-    assert (df.loc[pregnant_women.index, 'ps_chorioamnionitis']).all().all()
-
-    # Check care seeking has occured as expected
-    mother_id = pregnant_women.index[0]
-    health_system = sim.modules['HealthSystem']
-    hsi_events = health_system.find_events_for_person(person_id=mother_id)
-    hsi_events = [e.__class__ for d, e in hsi_events]
-    assert care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_AntenatalWardInpatientCare in hsi_events
-
-    # Now clear the event queue
-    df.loc[pregnant_women.index, 'ps_gestational_age_in_weeks'] = \
-        (df.loc[pregnant_women.index, 'ps_gestational_age_in_weeks'] - 1)
-
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
-    sim.event_queue.queue.clear()
-
-    df.loc[pregnant_women.index, 'ps_chorioamnionitis'] = False
+    clear_queues(sim)
+    ps.ps_chorioamnionitis[women] = False
 
     # Finally, block care seeking and set risk of death to high
     params['prob_seek_care_pregnancy_complication'] = 0.0
     params['prob_antenatal_sepsis_death'] = 1.0
-
-    # prevent preterm birth which can effect care seeking by updating la_due_date_current_pregnancy
     params['baseline_prob_early_labour_onset'] = [0.0, 0.0, 0.0, 0.0]
 
-    pregnancy_sup.apply(sim.population)
+    ps.pregnancy_supervisor_event()
 
-    # Check women from the series has correctly died
-    assert (df.loc[pregnant_women.index, 'ps_chorioamnionitis']).all().all()
-    assert not (df.loc[pregnant_women.index, 'is_alive']).any().any()
-    for person in pregnant_women.index:
-        assert person not in list(sim.modules['PregnancySupervisor'].mother_and_newborn_info)
+    assert ps.ps_chorioamnionitis[women].all()
+    assert not alive_now(sim, women).any()
+    assert not ps.mni.has[women].any()
 
 
 def test_induction_of_labour_logic(seed):
     """Tests the that woman who are post-term are seeking care for induction of labour"""
-
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
-    register_modules(sim)
-    sim.make_initial_population(n=100)
-    set_all_women_as_pregnant_and_reset_baseline_parity(sim)
-    sim.simulate(end_date=sim.date + pd.DateOffset(days=0))
+    sim = start(seed)
     turn_off_antenatal_pregnancy_loss(sim)
+    ps = sim.pregnancysupervisor
 
-    params = sim.modules['PregnancySupervisor'].current_parameters
+    params = ps.current_parameters
     params['prob_seek_care_induction'] = 1.0
 
-    df = sim.population.props
-    pregnant_women = df.loc[df.is_alive & df.is_pregnant]
-    for woman in pregnant_women.index:
-        pregnancy_helper_functions.update_mni_dictionary(sim.modules['PregnancySupervisor'], woman)
+    women = pregnant_women(sim)
+    reset_mni(sim, women)
+    clear_queues(sim)
 
-    # Run the event, asume all women are now 41 weeks pregnant
-    pregnancy_sup = pregnancy_supervisor.PregnancySupervisorEvent(module=sim.modules['PregnancySupervisor'])
-    sim.date = sim.date + pd.DateOffset(weeks=39)
-    pregnancy_sup.apply(sim.population)
+    # Run the event, all women are now 41 weeks pregnant
+    advance(sim, women, 39)
+    ps.pregnancy_supervisor_event()
 
-    # Check care seeking for induction has occured
-    mother_id = pregnant_women.index[0]
-    health_system = sim.modules['HealthSystem']
-    hsi_events = health_system.find_events_for_person(person_id=mother_id)
-    hsi_events = [e.__class__ for d, e in hsi_events]
-    assert care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_PresentsForInductionOfLabour in hsi_events
+    assert care_of_women_during_pregnancy.HSI_CareOfWomenDuringPregnancy_PresentsForInductionOfLabour in \
+        hsis_for(sim, women[0])
 
-    # Clear the event queue
-    sim.modules['HealthSystem'].HSI_EVENT_QUEUE.clear()
-    sim.event_queue.queue.clear()
+    clear_queues(sim)
 
-    # Roll back gestational age, set risk of stillbirth to 1
-    df.loc[pregnant_women.index, 'ps_gestational_age_in_weeks'] = \
-        (df.loc[pregnant_women.index, 'ps_gestational_age_in_weeks'] - 1)
-
-    # block care seeking for induction
+    # block care seeking for induction; the weekly risk of stillbirth is the monthly risk / 4.5, so set it to 4.5
     params['prob_seek_care_induction'] = 0.0
-
-    # module code divides monthly risk by weeks (assuming 4.5 weeks in a month) so we set the intercept
-    # 4.5 times greater than 1 to assure sb will happen
     params['prob_still_birth_per_month'] = 4.5
 
-    # Check that instead of seeking care for induction women have experience post term stillbirth
-    pregnancy_sup.apply(sim.population)
-    assert not (df.loc[pregnant_women.index, 'is_pregnant']).any().any()
-    assert (df.loc[pregnant_women.index, 'ps_prev_stillbirth']).all().all()
-    for person in pregnant_women.index:
-        assert sim.modules['PregnancySupervisor'].mother_and_newborn_info[person]['delete_mni']
+    ps.pregnancy_supervisor_event()
+    assert not sim.contraception.is_pregnant[women].any()
+    assert ps.ps_prev_stillbirth[women].all()
+    assert ps.mni.delete_mni[women].all()

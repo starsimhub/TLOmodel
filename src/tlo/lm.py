@@ -1,473 +1,218 @@
-import ast
-import builtins
-import numbers
+"""
+TLO's LinearModel on Starsim states: the same `Predictor(...).when(...).otherwise(...)` spelling, evaluated with NumPy
+on the people given (a `ss.uids`), rather than with `pandas.eval()` on a dataframe.
+"""
+import re
 from enum import Enum, auto
-from math import prod
-from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from pandas.core.computation.parsing import clean_column_name
+import starsim as ss
 
-from tlo import logging
+from tlo.core import DateArr, parse_value
 
-logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
-
-
-class Predictor(object):
-
-    def __init__(
-        self,
-        property_name: str = None,
-        external: bool = False,
-        conditions_are_mutually_exclusive: Optional[bool] = None,
-        conditions_are_exhaustive: Optional[bool] = False,
-    ):
-        """A Predictor variable for the regression model.
-
-        :param property_name: A property of the population dataframe e.g. age, sex, etc.
-            or if ``external=True`` the name of the external property that will be
-            passed as a keyword argument to the ``LinearModel.predict`` method.
-        :param external: Whether the named property is external (``True``) and so will
-            be passed as a keyword argument to the ``LinearModel.predict`` method) or is
-            a property of the population dataframe (``False``).
-        :param conditions_are_mutually_exclusive: Whether the set of conditions that
-            are declared for this predictor are all mutually exclusive, that is, for any
-            pair of conditions, one condition evaluating to ``True`` implies the other
-            must evaluate to ``False``. If this is declared to be the case a more
-            efficient method of evaluation will be used in ``LinearModel.predict``. Note
-            however that the validity of this declaration will not be checked so if this
-            is set to ``True`` for predictors with non-mutually exclusive conditions,
-            the model output will be erroneous.
-        :param conditions_are_exhaustive: Whether the set of conditions that are
-            declared for this predictor are all exhaustive, that is at least one
-            condition will always be ``True`` irrespective of the value of the property.
-            If this is declared to be the case, a more efficient method of evaluation
-            maye be used in ``LinearModel.predict`, though if a catch-all ``otherwise``
-            condition is included this flag will provide no benefit. Note that the
-            validity of this declaration will not be checked so if this is set to
-            ``True`` for predictors with non-exhaustive conditions, the model output
-            will be erroneous.
-        """
-        self.property_name = property_name
-
-        # If this is a property that is not part of the population dataframe
-        if external:
-            assert property_name is not None, "Can't have an unnamed external predictor"
-            self.property_name = f'__{self.property_name}__'
-
-        self.conditions = list()
-        self.callback = None
-        self.has_otherwise = False
-        self.conditions_are_mutually_exclusive = conditions_are_mutually_exclusive
-        self.conditions_are_exhaustive = conditions_are_exhaustive
-
-    def when(self, condition: Union[str, float, bool], value: float) -> 'Predictor':
-        assert self.callback is None, "Can't use `when` on Predictor with function"
-        return self._coeff(condition=condition, coefficient=value)
-
-    def otherwise(self, value: float) -> 'Predictor':
-        assert self.property_name is not None, "Can't use `otherwise` condition on unnamed Predictor"
-        assert self.callback is None, "Can't use `otherwise` on Predictor with function"
-        return self._coeff(coefficient=value)
-
-    def apply(self, callback: Callable[[Any], float]) -> 'Predictor':
-        assert self.property_name is not None, "Can't use `apply` on unnamed Predictor"
-        assert len(self.conditions) == 0, "Can't specify `apply` on Predictor with when/otherwise conditions"
-        assert self.callback is None, "Can't specify more than one callback for a Predictor"
-        self.callback = callback
-        return self
-
-    def _coeff(self, *, coefficient, condition=None) -> 'Predictor':
-        """Adds the coefficient for the Predictor. The arguments can be two:
-                `coeff(condition, value)` where the condition evaluates the property value to true/false
-                `coeff(value)` where the value is given to all unconditioned values of the property
-        The second style (unconditioned value) only makes sense after one or more conditioned values
-        """
-        # If there isn't a property name
-        if self.property_name is None:
-            # We use the supplied condition literally
-            self.conditions.append((condition, coefficient))
-            return self
-
-        # Otherwise, the condition is applied on a specific property
-        if isinstance(condition, str):
-            # Handle either a complex condition (begins with an operator) or implicit equality
-            if condition[0] in ['!', '=', '<', '>', '~', '(', '.']:
-                parsed_condition = f'({self.property_name}{condition})'
-            else:
-                # numeric values don't need to be quoted
-                if condition.isnumeric():
-                    parsed_condition = f'({self.property_name} == {condition})'
-                else:
-                    parsed_condition = f'({self.property_name} == "{condition}")'
-        elif isinstance(condition, bool):
-            if condition:
-                parsed_condition = f'({self.property_name} == True)'
-            else:
-                parsed_condition = f'({self.property_name} == False)'
-        elif isinstance(condition, numbers.Number):
-            parsed_condition = f'({self.property_name} == {condition})'
-        elif condition is None:
-            assert not self.has_otherwise, "You can only give one unconditioned value to predictor"
-            self.has_otherwise = True
-            parsed_condition = None
-        else:
-            raise RuntimeError(f"Unhandled condition: {condition}")
-
-        self.conditions.append((parsed_condition, coefficient))
-        return self
-
-    def __str__(self):
-        if self.property_name and self.property_name.startswith('__'):
-            name = f'{self.property_name.strip("__")} (external)'
-        else:
-            name = self.property_name
-        if self.callback:
-            return f"{name} -> callback({self.callback})"
-        out = []
-        previous_condition = None
-        for condition, value in self.conditions:
-            if condition is None:
-                out.append(f'{" " * len(previous_condition)} -> {value} (otherwise)')
-            else:
-                out.append(f"{condition} -> {value}")
-                previous_condition = condition
-        return "\n  ".join(out)
+__all__ = ['LinearModelType', 'Predictor', 'LinearModel']
 
 
 class LinearModelType(Enum):
-    """
-    The type of model specifies how the results from the predictor are combined:
-    'additive' -> adds the effect_sizes from the predictors
-    'logisitic' -> multiples the effect_sizes from the predictors and applies the transform x/(1+x)
-    [Thus, the intercept can be taken to be an Odds and effect_sizes Odds Ratios,
-    and the prediction is a probability.]
-    'multiplicative' -> multiplies the effect_sizes from the predictors
-    """
+    """ How the effects of the predictors combine (as in TLO) """
     ADDITIVE = auto()
-    LOGISTIC = auto()
+    LOGISTIC = auto() # Multiply odds, then convert to a probability
     MULTIPLICATIVE = auto()
-    # the 'custom' is used internally by the custom() method
     CUSTOM = auto()
 
 
-class LinearModel(object):
+_between = re.compile(r'^\.between\((.+)\)$')
 
-    def __init__(
-        self,
-        lm_type: LinearModelType,
-        intercept: Union[float, int],
-        *predictors: Predictor
-    ):
-        """A linear model has an intercept and zero or more ``Predictor`` variables.
 
-        :param lm_type: Model type to use.
-        :param intercept: Intercept term for the model.
-        :param *predictors: Any ``Predictor`` instances to use in computing output.
-        """
-        assert lm_type in LinearModelType, (
-            "Model should be one of the prescribed LinearModelTypes"
-        )
-        self._lm_type = lm_type
+class Predictor:
+    """
+    A predictor of a linear model: a property of people (or an external value) and the effect of each condition on it
 
-        assert isinstance(intercept, (float, int)), (
-            "Intercept is not specified or wrong type."
-        )
-        assert np.isfinite(intercept), "Intercept must not be NaN or infinite"
-        self._intercept = intercept
+    Args:
+        property_name (str): the property, or, if None, conditions are expressions over several properties
+        external (bool): whether the value is given to `predict()` as a keyword argument rather than read from people
+        conditions_are_mutually_exclusive (bool): if so, every matching condition applies (as TLO assumes then)
+        conditions_are_exhaustive (bool): accepted for compatibility with TLO; makes no difference here
+    """
+    def __init__(self, property_name=None, external=False, conditions_are_mutually_exclusive=None, conditions_are_exhaustive=False):
+        self.property_name = property_name
+        self.external = external
+        self.exclusive = conditions_are_mutually_exclusive
+        self.conditions = [] # (condition, value); a condition of None is "otherwise"
+        self.callback = None
 
-        # Store predictors as tuple and expose via read-only property to prevent
-        # updates after model initialisation
-        self._predictors = tuple(predictors)
-        non_predictors = [p for p in self._predictors if not isinstance(p, Predictor)]
-        assert len(non_predictors) == 0, (
-            f"One or more predictors are of invalid type: {non_predictors}"
-        )
+    def when(self, condition, value):
+        self.conditions.append((condition, value))
+        return self
 
-        self._parse_predictors()
+    def otherwise(self, value):
+        self.conditions.append((None, value))
+        return self
 
-    @property
-    def lm_type(self) -> LinearModelType:
-        """The model type."""
-        return self._lm_type
+    def apply(self, callback):
+        self.callback = callback
+        return self
 
-    @property
-    def intercept(self) -> Union[float, int]:
-        """The intercept value for the model."""
-        return self._intercept
+    def names(self):
+        """ The properties this predictor reads """
+        if self.external:
+            return set()
+        if self.property_name is not None:
+            return {self.property_name}
+        return {name for cond, _ in self.conditions if isinstance(cond, str) for name in re.findall(r'[A-Za-z_]\w*', cond)}
 
-    @property
-    def predictors(self) -> Tuple[Predictor]:
-        """The predictors used in calculating the model output."""
-        return self._predictors
+    def test(self, cond, x, arr):
+        """ Whether each value `x` (of the state `arr`) meets a condition written as in TLO """
+        if isinstance(arr, ss.CatArr): # Compare categories by their codes
+            if not isinstance(cond, str): # A category itself, e.g. 2 for wealth level 2
+                return x == arr.code(cond)
+            if isinstance(cond, str) and cond[:1] not in '!=<>~(.':
+                return x == _category_code(arr, cond)
+            if isinstance(cond, str) and cond.startswith('.isin('):
+                cats = eval(cond[len('.isin('):-1])
+                return np.isin(x, [_category_code(arr, c) for c in cats])
+            if isinstance(cond, str): # E.g. '== "M"'
+                m = re.match(r'^\s*(==|!=)\s*["\']?([^"\']+)["\']?\s*$', cond)
+                if m:
+                    eq = x == _category_code(arr, m.group(2))
+                    return eq if m.group(1) == '==' else ~eq
+        if isinstance(cond, bool):
+            return x == cond
+        if isinstance(cond, (int, float, np.number)):
+            return x == cond
+        m = _between.match(cond)
+        if m:
+            args = eval(f'(lambda a, b, inclusive="both": (a, b, inclusive))({m.group(1)})')
+            a, b, inclusive = args
+            lo = x >= a if inclusive in ('both', 'left') else x > a
+            hi = x <= b if inclusive in ('both', 'right') else x < b
+            return lo & hi
+        if cond[:1] in '!=<>':
+            return eval(f'x {cond}', {'x': x})
+        if cond.isnumeric():
+            return x == float(cond)
+        return x == cond
+
+    def evaluate(self, values, null):
+        """ The effect of this predictor for each person, given a dict of the values it reads """
+        if self.callback is not None:
+            x, arr, uids = values[self.property_name]
+            if isinstance(arr, ss.CatArr):
+                x = arr.labels(uids)
+            return np.array([self.callback(v) for v in x], dtype=float)
+
+        if self.property_name is None: # Free-form conditions over several properties: evaluated by pandas, as in TLO
+            frame = {name: _as_series(*values[name]) for name in values}
+            tests = [None if c is None else np.asarray(pd.eval(c, resolvers=(frame,), engine='python'), dtype=bool) for c, _ in self.conditions]
+        else:
+            x, arr, _ = values[self.property_name]
+            tests = [None if c is None else np.asarray(self.test(c, x, arr), dtype=bool) for c, _ in self.conditions]
+
+        n = len(next(iter(values.values()))[0]) if values else 0
+        out = np.full(n, float(null))
+        unmatched = np.ones(n, dtype=bool)
+        for test, (_, value) in zip(tests, self.conditions):
+            if test is None: # Otherwise
+                out[unmatched] = value
+                break
+            hit = test if self.exclusive else test & unmatched
+            out[hit] = value
+            unmatched &= ~test
+        return out
+
+
+def _category_code(arr, cond):
+    """ The code of a category given as text (e.g. '1' for a category that is the number 1) """
+    if cond in arr.codes:
+        return arr.codes[cond]
+    return arr.codes[parse_value(cond)]
+
+
+def _as_series(x, arr, uids):
+    """ Values as a pandas Series, with categories as categories, for a free-form condition """
+    if isinstance(arr, ss.CatArr):
+        return pd.Series(pd.Categorical.from_codes(arr.index(uids), categories=arr.categories))
+    return pd.Series(x)
+
+
+class LinearModel:
+    """
+    A linear model: an intercept times (or plus) the effects of its predictors, as in TLO
+
+    `predict(uids, rng=None, **external)` reads the predictors' properties for those people; with `rng` (a Starsim
+    distribution such as `ss.random()`), it returns whether each person has the outcome rather than its probability.
+    """
+    def __init__(self, lm_type, intercept, *predictors):
+        self.lm_type = lm_type
+        self.intercept = intercept
+        self.predictors = predictors
+        self.props = None # Found at the first prediction: see find_props()
 
     @staticmethod
-    def multiplicative(*predictors: Predictor):
-        """Returns a multplicative LinearModel with intercept=1.0
-
-        :param predictors: One or more Predictor objects defining the model
-        """
+    def multiplicative(*predictors):
         return LinearModel(LinearModelType.MULTIPLICATIVE, 1.0, *predictors)
 
     @staticmethod
     def custom(predict_function, **kwargs):
-        """Define a linear model using the supplied function
-
-        The function acts as a drop-in replacement to the predict function and must
-        implement the interface:
-
-            (
-                self: LinearModel,
-                df: Union[pd.DataFrame, pd.Series],
-                rng: Optional[np.random.RandomState] = None,
-                **kwargs
-            ) -> pd.Series
-
-        It is the responsibility of the caller of predict to ensure they pass either
-        a dataframe or an individual record as expected by the custom function.
-
-        See test_custom() in test_lm.py for a couple of examples.
-        """
-        # create an instance of a custom linear model
-        custom_model = LinearModel(LinearModelType.CUSTOM, 0)
-        # replace this instance's predict method
-        # see https://stackoverflow.com/a/28127947
-        custom_model.predict = predict_function.__get__(custom_model, LinearModel)
-        # save value to any keyword arguments inside of this linear model
+        """ A model whose predict function is given, as `predict_function(self, uids, rng=None, **kwargs)` """
+        model = LinearModel(LinearModelType.CUSTOM, 0)
+        model.predict = predict_function.__get__(model, LinearModel)
         for k, v in kwargs.items():
-            # check the name doesn't already exist
-            assert not hasattr(custom_model, k), (
-                f"Cannot store argument '{k}' as name already exists; change name.")
-            setattr(custom_model, k, v)
-        return custom_model
+            setattr(model, k, v)
+        return model
 
-    def _parse_predictors(self):
-        """Set model string, callback predictors and predictor names from predictors.
-
-        Sets `self._model_string` to an expression string (to be evaluated by
-        ``pandas.DataFrame.eval``) corresponding to the evaluation of the model output
-        for the subset of the predictors which do not define a custom callback function
-        and the model intercept, or an empty string if no non-callback predictors are
-        present.
-
-        Additionally sets `self._callback_predictors` to a tuple of the omitted
-        predictors with custom callback functions and `self._predictor_names` to a set
-        of strings corresponding to names specified in the predictors.
-        """
-        # For additive models a zero coefficient corresponds to no effect while for
-        # multiplicative and logistic models the relevant value is one
-        null_coeff_value = 0 if self.lm_type == LinearModelType.ADDITIVE else 1
-        predictor_strings = []
-        callback_predictors = []
-        self._predictor_names = set()
-        for predictor in self.predictors:
-            if predictor.callback is None:
-                if predictor.property_name is not None:
-                    self._predictor_names.add(predictor.property_name)
-                else:
-                    # If no property_name specified, predictor conditions will
-                    # contain one or more column names therefore parse condition
-                    # strings and filter for all name nodes. This will also
-                    # add non-column names such as builtin functions so need to
-                    # check if names are actually columns before using
-                    for condition, _ in predictor.conditions:
-                        self._predictor_names.update(
-                            node.id for node in ast.walk(ast.parse(condition))
-                            if isinstance(node, ast.Name)
-                        )
-                has_catch_all_condition = False
-                for i, (condition, value) in enumerate(predictor.conditions):
-                    if i == 0:
-                        if condition is None:
-                            # 'otherwise' fallback condition - always True. If used as
-                            # first condition any other conditions will be ignored as
-                            # this condition matches all
-                            predictor_str = f"{value}"
-                            any_prev_conds = "True"
-                            has_catch_all_condition = True
-                            break
-                        else:
-                            predictor_str = f"({condition}) * {value}"
-                            any_prev_conds = f"{condition}"
-                    else:
-                        if condition is None:
-                            # 'otherwise' fallback condition - matches all not
-                            # so far matched therefore can ignore any remaining
-                            # conditions
-                            predictor_str += f" + (~({any_prev_conds})) * {value}"
-                            has_catch_all_condition = True
-                            break
-                        elif predictor.conditions_are_mutually_exclusive:
-                            # conditions have been declared to be mutually exclusive
-                            # therefore we can just multiply conditions by coefficient
-                            # values as condition == ~any_prev_conds & condition
-                            predictor_str += f" + ({condition}) * {value}"
-                            any_prev_conds += f" | {condition}"
-
-                        else:
-                            # conditions are potentially non-mutually exclusive and
-                            # are applied sequentially in order specified on subset
-                            # not matching any previous conditions
-                            predictor_str += (
-                                f" + (~({any_prev_conds}) & {condition}) * {value}")
-                            any_prev_conds += f" | {condition}"
-                # If the predictor neither declares that the conditions are exhaustive
-                # (i.e. all cases are covered an any_prev_conds is guaranteed to be
-                # True) nor an 'otherwise' catch-all condition has been used (in which
-                # case any_prev_conds is also guaranteed to be True) then add term
-                # corresponding to no effect when no previous conditions matched
-                if not (predictor.conditions_are_exhaustive or has_catch_all_condition):
-                    predictor_str += f" + ~({any_prev_conds}) * {null_coeff_value}"
-                predictor_strings.append(f"({predictor_str})")
+    def predict(self, uids, rng=None, sim=None, **external):
+        uids = ss.uids(uids)
+        null = 0.0 if self.lm_type == LinearModelType.ADDITIVE else 1.0
+        result = np.full(len(uids), float(self.intercept))
+        props = props_of(sim)
+        for p in self.predictors:
+            if p.external:
+                val = external[p.property_name]
+                values = {p.property_name: (np.broadcast_to(np.asarray(val), len(uids)), None, uids)}
             else:
-                self._predictor_names.add(predictor.property_name)
-                callback_predictors.append(predictor)
-
-        self._callback_predictors = tuple(callback_predictors)
-
-        if len(predictor_strings) > 0:
-
-            if self.intercept != null_coeff_value:
-                # Only need to include intercept if its non-zero in additive models
-                # or non-unity in multiplicative/logistic models
-                predictor_strings.append(f"{self.intercept}")
-
-        if self.lm_type == LinearModelType.ADDITIVE:
-            self._model_string = " + ".join(predictor_strings)
-        else:
-            self._model_string = " * ".join(predictor_strings)
-
-    def _get_column_resolvers(
-        self,
-        df: pd.DataFrame,
-        **external_variables
-    ) -> Dict[str, pd.Series]:
-        """Construct mapping from predictor column names to column values.
-
-        For use in ``resolvers`` argument to ``pandas.eval`` call.
-
-        Compared to ``pandas.DataFrame._get_cleaned_column_resolvers()`` here only the
-        column names present in the model predictors are included when constructing the
-        returned dictionary. For dataframes with a large number of columns this is more
-        performant than iterating over all columns, of which typically only a small
-        subset are used in each linear model. Any external variables specified in
-        predictors are also included with dunder-wrapped keys (e.g '__ext_var__').
-        """
-        column_resolvers = {}
-        for name in self._predictor_names:
-            # predictor_names may contain built-in names that are not columns
-            # therefore we need to check if name is column in dataframe
-            col = df.get(name)
-            if col is not None:
-                cleaned_name = clean_column_name(name)
-                if (
-                    isinstance(col.dtype, pd.CategoricalDtype)
-                    and np.issubdtype(col.dtype.categories.dtype, np.integer)
-                ):
-                    # `pandas.eval` raises an error when using boolean operations
-                    # on series with a categorical dtype with integer categories
-                    # therefore if any such columns are present we convert to
-                    # double-precision floats - this should be safe providing only
-                    # integer categories which have exact floating point representations
-                    # are used (which is likely to be the case)
-                    column_resolvers[cleaned_name] = col.astype(np.float64)
-                else:
-                    column_resolvers[cleaned_name] = col
-        for name, value in external_variables.items():
-            column_resolvers[f"__{name}__"] = pd.Series(value, index=df.index)
-        return column_resolvers
-
-    def predict(
-        self,
-        df: pd.DataFrame,
-        rng: Optional[np.random.RandomState] = None,
-        squeeze_single_row_output=True,
-        **kwargs
-    ) -> Union[pd.Series, np.bool_]:
-        """Evaluate linear model output for a given set of input data.
-
-        :param df: The input ``DataFrame`` containing the input data to evaluate the
-          model with.
-        :param rng: If set to a NumPy ``RandomState`` instance, returned output will
-          be boolean ``Series`` corresponding to Bernoulli random variables sampled
-          according to probabilities specified by model output. Otherwise model
-          output directly returned.
-        :param squeeze_single_row_output: If ``rng`` argument is not ``None`` and this
-          argument is set to ``True``, the output for a ``df`` input with a single-row
-          will be a scalar boolean value rather than a boolean ``Series``, if set to
-          ``False``, the output will always be a ``Series``.
-        :param **kwargs: Values for any external variables included in model
-          predictors.
-        """
-        # Check that all names specified in predictors are either a column name, an
-        # external variable in kwargs (with __ prefix/suffix removed) or a built-in
-        for name in self._predictor_names:
-            assert (
-                name in df
-                or (
-                    name.startswith("__")
-                    and name.endswith("__")
-                    and name.strip("__") in kwargs
-                )
-                or name in builtins.__dict__
-            ), (
-                f"Predictors include unknown name {name}"
-            )
-
-        column_resolvers = self._get_column_resolvers(df, **kwargs)
-
-        if self._model_string != "":
-            result = pd.eval(
-                self._model_string,
-                resolvers=(column_resolvers,),
-                engine="python"
-            )
-        else:
-            result = pd.Series(data=self.intercept, index=df.index)
-
-        if len(self._callback_predictors) > 0:
-            callback_results = [
-                column_resolvers[p.property_name].apply(p.callback)
-                for p in self._callback_predictors
-            ]
+                values = {name: (props[name][uids], props[name], uids) for name in p.names() if name in props}
+            effect = p.evaluate(values, null) if len(uids) else np.zeros(0)
             if self.lm_type == LinearModelType.ADDITIVE:
-                result += sum(callback_results)
+                result += effect
             else:
-                result *= prod(callback_results)
-
-        # Ensure result of floating point type even if all predictor coefficients
-        # are integer but intercept is floating point
-        if isinstance(self.intercept, float) and result.dtype == int:
-            result = result.astype(float)
-        # Result series sometimes picks up name from one of predictors - set to
-        # None so comparisons with unnamed series in tests pass
-        result.name = None
-
+                result *= effect
         if self.lm_type == LinearModelType.LOGISTIC:
-            # Below is equivalent to result = result / (1 + result) but will give correct
-            # output where any elements in result are inf (--> 1.0) or 0.0 (--> 0.0).
-            result = (1 / (1 + 1 / result))
+            result = result / (1 + result) # Odds to probability (also for odds of 0)
+        if rng is not None:
+            return rng.rvs(uids) < result
+        return result
 
-        # If the user supplied a random number generator then they want outcomes,
-        # not probabilities
-        if rng:
-            outcome = rng.random_sample(len(result)) < result
-            # pop the boolean out of the series if we have a single row,
-            # otherwise return the series
-            if len(outcome) == 1 and squeeze_single_row_output:
-                return outcome.iloc[0]
-            else:
-                return outcome
+
+def props_df(sim, uids=None):
+    """ Every property of everyone ever (or of these people), as a dataframe by person: categories as categoricals, and dates as dates """
+    everyone = ss.uids(np.arange(sim.people.uid.len_used)) if uids is None else ss.uids(uids)
+    start = pd.Timestamp(sim.start_date)
+    cols = {}
+    for name, arr in props_of(sim).items():
+        if not hasattr(arr, 'raw') or arr.raw.ndim != 1 or name.startswith('ti_'): # Not day counters
+            continue
+        if isinstance(arr, ss.CatArr):
+            vals = pd.Categorical(arr.labels(everyone), categories=arr.categories)
+        elif name == 'cause_of_death': # Categories fixed by the causes registered, as TLO
+            vals = pd.Categorical(arr.raw[everyone], categories=list(sim.demography.causes_of_death))
         else:
-            return result
+            vals = arr.raw[everyone]
+        if isinstance(arr, ss.FloatArr) and (isinstance(arr, DateArr) or 'date' in name): # Days since the start
+            vals = start + pd.to_timedelta(vals, unit='D')
+        cols[name] = vals
+    return pd.DataFrame(cols, index=pd.Index(np.asarray(everyone), name='person'))
 
-    def __str__(self):
-        out = "LinearModel(\n"\
-              f"  {self.lm_type},\n"\
-              f"  intercept = {self.intercept},\n"
-        for predictor in self.predictors:
-            out += f'  {predictor}\n'
-        out += ")"
-        return out
+
+def props_of(sim=None, uids=None):
+    """ All the states of the people, by name (the module states, plus `age_exact_years` and `is_alive`), as TLO's dataframe columns """
+    if getattr(sim, '_props', None) is None:
+        props = {}
+        for mod in sim.modules:
+            for state in getattr(mod, 'state_list', []):
+                props[state.name] = state
+        props['age_exact_years'] = sim.people.age
+        props['is_alive'] = sim.people.alive
+        sim._props = props
+    return sim._props

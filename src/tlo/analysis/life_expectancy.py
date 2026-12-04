@@ -54,7 +54,7 @@ def _num_deaths_by_age_group(results_folder, target_period) -> pd.DataFrame:
         age_group = _map_age_to_age_group(df['age'])
         return df.loc[
             pd.to_datetime(df.date).dt.date.between(*target_period, inclusive='both')
-        ].groupby([age_group, df["sex"]]).size()
+        ].groupby([age_group, df["sex"]], observed=False).size()
 
     return extract_results(
         results_folder,
@@ -83,7 +83,7 @@ def _aggregate_person_years_by_age(results_folder, target_period) -> pd.DataFram
                 sex: _df.loc[mask, sex]
                         .apply(pd.Series)
                         .sum(axis=0)
-                        .pipe(lambda x: x.groupby(_map_age_to_age_group(x.index.astype(float))).sum())
+                        .pipe(lambda x: x.groupby(_map_age_to_age_group(x.index.astype(float)), observed=False).sum())
                 for sex in ["M", "F"]}
             )
 
@@ -165,7 +165,7 @@ def _estimate_life_expectancy(
         number_alive_at_start_of_interval = pd.Series(index=range(number_age_groups), dtype=float)
         number_alive_at_start_of_interval[0] = 100_000  # hypothetical cohort
         for i in range(1, number_age_groups):
-            number_alive_at_start_of_interval[i] = (1 - probability_of_dying_in_interval[i - 1]) * \
+            number_alive_at_start_of_interval[i] = (1 - probability_of_dying_in_interval.iloc[i - 1]) * \
                                                    number_alive_at_start_of_interval[i - 1]
 
         # number_dying_in_interval
@@ -179,10 +179,10 @@ def _estimate_life_expectancy(
         py_lived_in_interval = pd.Series(index=range(number_age_groups), dtype=float)
         for i in range(0, number_age_groups - 1):
             py_lived_in_interval[i] = interval_width[i] * (
-                number_alive_at_start_of_interval[i + 1] + fraction_of_last_age_survived[i] * number_dying_in_interval[
+                number_alive_at_start_of_interval[i + 1] + fraction_of_last_age_survived.iloc[i] * number_dying_in_interval[
                 i])
         py_lived_in_interval[number_age_groups - 1] = number_alive_at_start_of_interval[number_age_groups - 1] / \
-                                                      death_rate_in_interval[number_age_groups - 1]
+                                                      death_rate_in_interval.iloc[number_age_groups - 1]
 
         # person-years lived beyond start of interval
         # have to iterate backwards for this

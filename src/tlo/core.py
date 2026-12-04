@@ -1,496 +1,246 @@
-"""Core framework classes.
-
-This contains things that didn't obviously go in their own file, such as
-specification for parameters and properties, and the base Module class for
-disease modules.
 """
-from __future__ import annotations
+The base class for modules, causes of death and disability, and reading parameters from resource files.
 
+Each module is an `ss.Module` that steps daily, its properties are Starsim states (one array per property),
+regular events are `self.regular(fn, months=...)`, registered in `init_post()`, and events scheduled for
+individuals are times stored per person (e.g. the day someone will die), checked each day in `step()`.
+"""
 import json
-import warnings
-from enum import Enum, auto
-from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Literal
+from collections.abc import MutableMapping
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import sciris as sc
+import starsim as ss
 
-if TYPE_CHECKING:
-    from pathlib import Path
-    from typing import Optional
+__all__ = ['resources', 'DAYS_IN_YEAR', 'DAYS_IN_MONTH', 'AGE_RANGES', 'Cause', 'cause_mappers', 'read_pars', 'DateArr', 'Module']
 
-    from tlo.methods import Metadata
-    from tlo.methods.causes import Cause
-    from tlo.population import Population
-    from tlo.simulation import Simulation
+resources = Path(__file__).resolve().parents[2] / 'resources' # The TLO resource files, at the root of the repo
+DAYS_IN_YEAR = 365.25
+DAYS_IN_MONTH = DAYS_IN_YEAR / 12
+AGE_RANGES = [f'{a}-{a+4}' for a in range(0, 100, 5)] + ['100+'] # As TLO's Demography.AGE_RANGE_CATEGORIES
 
-class Types(Enum):
-    """Possible types for parameters and properties.
 
-    This lets us hide the details of numpy & Pandas dtype strings and give
-    users an easy list to reference instead.
+class Cause:
+    """ A cause of death or disability, with the label it is reported under and the GBD causes it represents (as in TLO) """
+    def __init__(self, label, gbd_causes=None):
+        self.label = label
+        self.gbd_causes = {gbd_causes} if isinstance(gbd_causes, str) else set(gbd_causes or [])
 
-    Most of these should be intuitive. The CATEGORICAL type is useful for things like
-    sex where there are a fixed number of options to choose from. The LIST type is used
-    for properties where the value is a collection, e.g. the set of children of a person.
+    def __repr__(self):
+        return f'Cause({self.label!r}, {sorted(self.gbd_causes)})'
+
+
+def cause_mappers(causes):
+    """ From each TLO cause, and from each GBD cause, to its label (TLO's `create_mappers_from_causes_to_label()`) """
+    from_tlo = {name: c.label for name, c in sorted(causes.items())}
+    from_gbd = {g: c.label for c in causes.values() for g in sorted(c.gbd_causes)}
+    return from_tlo, dict(sorted(from_gbd.items()))
+
+
+def parse_value(value):
+    """ Read one value from a TLO parameter file: JSON lists, booleans, numbers, or strings """
+    if not isinstance(value, str):
+        return value
+    v = value.strip()
+    if v[:1] in '[{':
+        return json.loads(v)
+    if v in ('True', 'TRUE', 'true'):
+        return True
+    if v in ('False', 'FALSE', 'false'):
+        return False
+    for kind in (int, float):
+        try:
+            return kind(v)
+        except ValueError:
+            pass
+    return v
+
+
+PARAM_LABELS = {} # The label of each parameter read from a resource file (e.g. 'local', 'universal'), by name
+
+
+def read_pars(source, sheet=None):
     """
-    DATE = auto()
-    BOOL = auto()
-    INT = auto()
-    REAL = auto()
-    CATEGORICAL = auto()
-    LIST = auto()
-    SERIES = auto()
-    DATA_FRAME = auto()
-    STRING = auto()
-    DICT = auto()
-    BITSET = auto()
+    Read a TLO parameter file (columns `parameter_name` and `value`) as a dict
+
+    Args:
+        source (str/Path/DataFrame): a CSV file, a folder of CSV files (TLO's `read_csv_files()`), or a dataframe
+        sheet (str): for a folder, the file (without `.csv`) to read
+    """
+    if isinstance(source, pd.DataFrame):
+        df = source
+    else:
+        path = Path(source)
+        if sheet is not None:
+            path = path / f'{sheet}.csv'
+        df = pd.read_csv(path, encoding='utf-8-sig') # Some of TLO's files start with a byte-order mark
+    df = df[df.parameter_name.notnull()]
+    if 'param_label' in df:
+        PARAM_LABELS.update(zip(df.parameter_name, df.param_label))
+    return {name: parse_value(value) for name, value in zip(df.parameter_name, df.value)}
 
 
-class Specifiable:
-    """Base class for Parameter and Property."""
-
-    # Map our Types to pandas dtype specifications
-    # Individuals have Property. Property Types map to Pandas dtypes
-    PANDAS_TYPE_MAP = {
-        Types.DATE: 'datetime64[ns]',
-        Types.BOOL: bool,
-        Types.INT: 'int64',
-        Types.REAL: float,
-        Types.CATEGORICAL: 'category',
-        Types.LIST: object,
-        Types.SERIES: object,
-        Types.DATA_FRAME: object,
-        Types.STRING: object,
-        Types.DICT: object,
-        Types.BITSET: np.uint32,
-    }
-
-    # Map our Types to Python types
-    # Modules has Parameter. Parameter Types map to Python types
-    PYTHON_TYPE_MAP = {
-        Types.DATE: pd.Timestamp,
-        Types.BOOL: bool,
-        Types.INT: int,
-        Types.REAL: float,
-        Types.CATEGORICAL: pd.Categorical,
-        Types.LIST: list,
-        Types.SERIES: pd.Series,
-        Types.DATA_FRAME: pd.DataFrame,
-        Types.STRING: object,
-        Types.DICT: dict,
-        Types.BITSET: int,
-    }
-
-    def __init__(self, type_: Types, description: str, categories: List[str] = None):
-        """Create a new Specifiable.
-
-        :param type_: an instance of Types giving the type of allowed values
-        :param description: textual description of what this Specifiable represents
-        :param categories: list of strings which will be the available categories
-        """
-        assert type_ in Types
-        self.type_ = type_
-        self.description = description
-
-        # Save the categories for a categorical property
-        if self.type_ is Types.CATEGORICAL:
-            if not categories:
-                raise ValueError("CATEGORICAL types require the 'categories' argument")
-            self.categories = categories
-
-    @property
-    def python_type(self) -> type:
-        """Return the Python type corresponding to this Specifiable."""
-        return self.PYTHON_TYPE_MAP[self.type_]
-
-    @property
-    def pandas_type(self) -> type:
-        """Return the Pandas type corresponding to this Specifiable."""
-        return self.PANDAS_TYPE_MAP[self.type_]
-
-    def __repr__(self) -> str:
-        """Return detailed description of Specifiable."""
-
-        delimiter = " === "
-
-        if self.type_ == Types.CATEGORICAL:
-            return f'{self.type_.name}{delimiter}{self.description} (Possible values are: {self.categories})'
-
-        return f'{self.type_.name}{delimiter}{self.description}'
+class DateArr(ss.FloatArr):
+    """ A date, as days since the start of the sim (NaN for none); the logs write it as a date """
+    pass
 
 
-class Parameter(Specifiable):
-    """Used to specify parameters for disease modules etc."""
-    def __init__(self,
-                 type_: Types,
-                 description: str,
-                 categories: List[str] = None,
-                 *,
-                 metadata: Optional[Dict[str, Any]] = None):
-        super().__init__(type_, description, categories)
-        self.metadata = metadata or {}
+class Parameters(MutableMapping):
+    """ A module's parameters, by name; those changed before the simulation is initialised are used to make the module again (see `Module.with_overrides()`) """
+    def __init__(self, module):
+        self.module = module
 
+    def __getitem__(self, key):
+        return self.module.pars[key]
 
-class Property(Specifiable):
-    """Used to specify properties of individuals."""
-
-    # Default values to use for Series of different Pandas dtypes
-    PANDAS_TYPE_DEFAULT_VALUE_MAP = {
-        "datetime64[ns]": pd.NaT,
-        bool: False,
-        "int64": 0,
-        float: float("nan"),
-        "category": float("nan"),
-        object: float("nan"),
-        np.uint32: 0,
-    }
-    _default_value_override: Any
-
-    def __init__(
-        self,
-        type_: Types,
-        description: str,
-        categories: List[str] = None,
-        *,
-        ordered: bool = False,
-        default_value: Optional[Any] = None,
-    ) -> None:
-        """Create a new property specification.
-
-        :param type_: An instance of ``Types`` giving the type of allowed values of this
-            property.
-        :param description: Textual description of what this property represents.
-        :param categories: Set of categories this property can take if ``type_`` is
-            ``Types.CATEGORICAL``.
-        :param ordered: Whether categories are ordered  if ``type_`` is
-            ``Types.CATEGORICAL``.
-        :param default_value: The default value for the property.
-        """
-        if type_ in [Types.SERIES, Types.DATA_FRAME]:
-            raise TypeError("Property cannot be of type SERIES or DATA_FRAME.")
-
-        super().__init__(type_, description, categories)
-        self.ordered = ordered
-        # Use _default_value setter method to set property initial value
-        self._default_value = default_value
-
-    @property
-    def _default_value(self) -> Any:
-        """
-        Default value for this property, which will be used to fill the respective columns
-        of the population dataframe, for example.
-
-        If not explicitly set, it will fall back on the ``PANDAS_TYPE_DEFAULT_TYPE_MAP``.
-        If a value is provided, it must:
-
-        - Be of the corresponding TYPE for the property.
-        - If ``type_`` is ``Types.CATEGORICAL``, it must also be a possible category.
-        """
-        return (
-            self.PANDAS_TYPE_DEFAULT_VALUE_MAP[self.pandas_type]
-            if self._default_value_override is None
-            else self._default_value_override
-        )
-
-    @_default_value.setter
-    def _default_value(self, new_val: Any) -> None:
-        if new_val is not None:
-            # Check for valid category
-            if self.type_ is Types.CATEGORICAL:
-                if new_val not in self.categories:
-                    raise ValueError(
-                        f"Value {new_val} is not a valid category, so cannot be set as the default."
-                    )
-            # If not categorical, check for valid data type for default
-            elif not isinstance(new_val, self.python_type):
-                raise ValueError(
-                    f"Trying to set a default value of type {type(new_val).__name__}, "
-                    f"which is different from Property's type of {type(self.python_type).__name__}."
-                )
-        # Outside block so that providing new_val = None reverts to Property-wide default.
-        self._default_value_override = new_val
-
-    def create_series(self, name: str, size: int) -> pd.Series:
-        """Create a Pandas Series for this property.
-
-        The values will be left uninitialised.
-
-        :param name: The name for the series.
-        :param size: The length of the series.
-        """
-        # Series of Categorical are set up differently
-        if self.type_ is Types.CATEGORICAL:
-            dtype = pd.CategoricalDtype(
-                categories=self.categories, ordered=self.ordered
-            )
+    def __setitem__(self, key, value):
+        if key not in self.module.pars:
+            raise KeyError(f'{type(self.module).__name__} has no parameter "{key}"')
+        self.module.pars[key] = value
+        if not self.module.initialized:
+            self.module._overrides[key] = value
         else:
-            dtype = self.pandas_type
+            self.module.parameters_changed()
 
-        return pd.Series(
-            data=[self._default_value] * size,
-            name=name,
-            index=range(size),
-            dtype=dtype,
-        )
+    def __delitem__(self, key):
+        raise TypeError('Parameters cannot be deleted')
+
+    def __iter__(self):
+        return iter(self.module.pars)
+
+    def __len__(self):
+        return len(self.module.pars)
 
 
-class Module:
-    """The base class for disease modules.
-
-    This declares the methods which individual modules must implement, and contains the
-    core functionality linking modules into a simulation. Useful properties available
-    on instances are:
-
-    `name`
-        The unique name of this module within the simulation.
-
-    `parameters`
-        A dictionary of module parameters, derived from specifications in the PARAMETERS
-        class attribute on a subclass.
-
-    `rng`
-        A random number generator specific to this module, with its own internal state.
-        It's an instance of `numpy.random.RandomState`
-
-    `sim`
-        The simulation this module is part of, once registered.
+class Module(ss.Module):
     """
+    The base class for TLO modules on Starsim
 
-    # Subclasses can override this to declare the set of initialisation dependencies
-    # Declares modules that need to be registered in simulation and initialised before
-    # this module
-    INIT_DEPENDENCIES: FrozenSet[str] = frozenset()
+    A module declares its states (TLO's PROPERTIES) and parameters in `__init__()`, reads its resource files there,
+    does what TLO's `initialise_population()` and `initialise_simulation()` did in `init_post()` (registering its
+    regular events with `regular()`), and what its events for individuals did in `step()`, which runs every day.
+    TLO's `on_birth()` is kept (vectorized over mothers and children), and `on_death(uids, causes)` lets a module see
+    the deaths of each day once each has one cause.
 
-    # Subclasses can override this to declare the set of optional init. dependencies
-    # Declares modules that need to be registered in simulation and initialised before
-    # this module if they are present, but are not required otherwise
-    OPTIONAL_INIT_DEPENDENCIES: FrozenSet[str] = frozenset()
+    Each day's regular events and steps run in the order TLO's events would (see `Simulation.run_day()`), so a module's
+    `step()` is kept as `_day()`, and the first module's `step()` runs everyone's.
+    """
+    INIT_DEPENDENCIES = frozenset() # As TLO: the modules this one needs initialized first, and others it reads if present
+    OPTIONAL_INIT_DEPENDENCIES = frozenset()
+    ADDITIONAL_DEPENDENCIES = frozenset()
+    ALTERNATIVE_TO = frozenset()
+    CAUSES_OF_DEATH = {}
+    CAUSES_OF_DISABILITY = {}
+    PINNED = None # A position at the end of the day, for modules TLO runs there by priority (see Simulation.run_day())
 
-    # Subclasses can override this to declare the set of additional dependencies
-    # Declares any modules that need to be registered in simulation in addition to those
-    # in INIT_DEPENDENCIES to allow running simulation
-    ADDITIONAL_DEPENDENCIES: FrozenSet[str] = frozenset()
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if 'step' in cls.__dict__: # The module's own step runs in TLO's order, from run_day()
+            cls._day = cls.__dict__['step']
+            cls.step = Module.step
 
-    # Subclasses can override this to declare the set of modules that this module can be
-    # used in place of as a dependency
-    ALTERNATIVE_TO: FrozenSet[str] = frozenset()
+    def __new__(cls, *args, **kwargs):
+        self = super().__new__(cls)
+        object.__setattr__(self, '_made_with', (args, kwargs)) # For with_overrides()
+        object.__setattr__(self, '_overrides', {})
+        return self
 
-    # Subclasses can override this set to add metadata tags to their class
-    # See tlo.methods.Metadata class
-    METADATA: FrozenSet[Metadata] = frozenset()
+    def __init__(self, name=None, pars=None, **kwargs):
+        super().__init__(name=name or type(self).__name__.lower())
+        return
 
-    # Subclasses can override this dict to declare the causes death that this module contributes to
-    # This is a dict of the form {<name_used_by_the_module : Cause()}: see core.Cause
-    CAUSES_OF_DEATH: Dict[str, Cause] = {}
+    @property
+    def parameters(self):
+        """ The parameters by name, which can be changed until the simulation is initialised (e.g. `sim.modules['Hiv'].parameters['beta'] = 0.1`) """
+        return Parameters(self)
 
-    # Subclasses can override this set to declare the causes disability that this module contributes to
-    # This is a dict of the form {<name_used_by_the_module : Cause()}: see core.Cause
-    CAUSES_OF_DISABILITY: Dict[str, Cause] = {}
+    def with_overrides(self):
+        """ This module, made again if its parameters were changed, so that what it works out from them when it is made uses the new values """
+        if not self._overrides:
+            return self
+        args, kwargs = self._made_with
+        new = type(self)(*args, **(kwargs | self._overrides))
+        object.__setattr__(new, '_made_with', self._made_with) # The arguments it was given (an override can share a name)
+        return new
 
-    # Subclasses may declare this dictionary to specify module-level parameters.
-    # We give an empty definition here as default.
-    PARAMETERS: Dict[str, Parameter] = {}
+    def before_initialise(self, sim):
+        """ Called before the simulation is made, e.g. to change the parameters of its other modules """
+        pass
 
-    # Subclasses may declare this dictionary to specify properties of individuals.
-    # We give an empty definition here as default.
-    PROPERTIES: Dict[str, Property] = {}
+    def parameters_changed(self):
+        """ Called when a parameter is changed during the simulation, to update anything the module keeps from its parameters """
+        pass
 
-    # The explicit attributes of the module. We list these to distinguish dynamic
-    # parameters created from the PARAMETERS specification.
-    __slots__ = ('name', 'parameters', 'rng', 'sim')
+    def other(self, name):
+        """ Another module of the sim, by name (e.g. `self.other('healthsystem')`), or None if it isn't in the sim """
+        return self.sim.custom.get(name)
 
-    def __init__(self, name: Optional[str] = None) -> None:
-        """Construct a new disease module ready to be included in a simulation.
+    @property
+    def date(self):
+        """ Today's date, as a pandas Timestamp """
+        return self.now
 
-        Initialises an empty parameters dictionary and module-specific random number
-        generator.
+    @property
+    def day(self):
+        """ Today, as days since the start of the sim (the unit of every per-person time) """
+        return self.sim.ti
 
-        :param name: the name to use for this module. Defaults to the concrete subclass' name.
+    def regular(self, fn, months=0, days=0, years=0, start=None):
         """
-        self.parameters = {}
-        self.rng: Optional[np.random.RandomState] = None
-        self.name = name or self.__class__.__name__
-        self.sim: Optional[Simulation] = None
+        A regular event, as TLO's `RegularEvent`: `fn()` runs on its first date and then every `months`, `days` or
+        `years`, in its own place in the day's queue (see `Simulation.run_day()`). Register a module's events in its
+        `init_post()`, in the order TLO's `initialise_simulation()` schedules them.
 
-    def load_parameters_from_dataframe(self, resource: pd.DataFrame) -> None:
-        """Automatically load parameters from resource dataframe, updating the class parameter dictionary
-
-        Goes through parameters dict self.PARAMETERS and updates the self.parameters with values
-        Automatically updates the values of data types:
-        - Integers
-        - Real numbers
-        - Lists
-        - Categorical
-        - Strings
-        - Dates (Any numbers will be converted into dated without warnings)
-        - Booleans (An value in the csv '0', 0, 'False', 'false', 'FALSE', or None will be interpreted as False;
-            everything else as True)
-
-        Will also make the parameter_name the index of the resource DataFrame.
-
-        :param DataFrame resource: DataFrame with a column of the parameter_name and a column of `value`
+        Args:
+            fn (callable): what happens (no arguments)
+            months, days, years (int): how often, as calendar offsets as in TLO
+            start (date/DateOffset): the date of the first, or an offset from the start of the sim (default: the start)
         """
+        first = self.sim.t.start.to_pandas()
+        if isinstance(start, pd.DateOffset):
+            first += start
+        elif start is not None:
+            first = pd.Timestamp(start)
+        event = sc.objdict(module=self, fn=fn, offset=pd.DateOffset(months=months, days=days, years=years), next=first,
+                           counter=self.sim.next_in_queue())
+        self.sim.__dict__.setdefault('regular_events', []).append(event)
+        return event
 
-        resource.set_index('parameter_name', inplace=True)
-        skipped_data_types = ('DATA_FRAME', 'SERIES')
-        acceptable_labels = ['unassigned', 'undetermined', 'universal', 'local', 'scenario']
-        param_defaults = {'param_label': 'unassigned', 'prior_min': None, 'prior_max': None }
-
-        for _col in param_defaults.keys():
-            if _col not in resource.columns:
-                resource[_col] = param_defaults[_col]
-        # for each supported parameter, convert to the correct type
-        for parameter_name in resource.index[resource.index.notnull()]:
-            parameter_definition = self.PARAMETERS[parameter_name]
-            if parameter_definition.type_.name in skipped_data_types:
-                continue
-
-            # For each parameter, raise error if the value can't be coerced
-            parameter_value, prior_min, prior_max = resource.loc[parameter_name, ['value', 'prior_min', 'prior_max']]
-            parameter_label = resource.at[parameter_name, 'param_label']
-            assert parameter_label in acceptable_labels, (
-                f'unrecognised parameter label for {parameter_name}: {parameter_label}'
-            )
-
-            error_message = (
-                f"some values are not of type {parameter_definition.type_.name} and "
-                f"could not be parsed as a {parameter_definition.type_.name} data type. "
-                f"parameter name is {parameter_name}, values {[parameter_value, prior_min, prior_max]}"
-            )
-            if parameter_definition.python_type is list:
-                try:
-                    # chose json.loads instead of save_eval
-                    # because it raises error instead of joining two strings without a comma
-                    parameter_value = json.loads(parameter_value)
-                    assert isinstance(parameter_value, list)
-                    if pd.notnull(prior_min):
-                        assert isinstance(json.loads(prior_min), list)
-                    if pd.notnull(prior_max):
-                        assert isinstance(json.loads(prior_max), list)
-                except (json.decoder.JSONDecodeError, TypeError, AssertionError) as exception:
-                    raise ValueError(error_message) from exception
-            elif parameter_definition.python_type == pd.Categorical:
-                categories = parameter_definition.categories
-                assert parameter_value in categories, f"{error_message}\nvalid values: {categories}"
-                parameter_value = pd.Categorical([parameter_value], categories=categories)
-            elif parameter_definition.type_.name == 'STRING':
-                parameter_value = parameter_value.strip()
-            elif parameter_definition.type_.name == 'BOOL':
-                parameter_value = False if (
-                    parameter_value in (0, '0', None, 'FALSE', 'False', 'false') or pd.isna(parameter_value)
-                ) else True
-            else:
-                # All other data types, assign to the python_type defined in Parameter class
-                try:
-                    parameter_value = parameter_definition.python_type(parameter_value)
-                    if not isinstance(parameter_definition.python_type, pd.Timestamp):
-                        if pd.notnull(prior_min):
-                            parameter_definition.python_type(prior_min)
-                        if pd.notnull(prior_max):
-                            parameter_definition.python_type(prior_max)
-                except Exception as exception:
-                    raise ValueError(error_message) from exception
-
-            # Save the values to the parameters
-            self.parameters[parameter_name] = parameter_value
-            # Assign metadata to the Parameter object
-            parameter_definition.metadata.update(
-                param_label=parameter_label,
-                prior_min=prior_min,
-                prior_max=prior_max
-                )
-
-    def declare_parameter_metadata(self,
-                                   parameter_name: str,
-                                   param_label: Optional[Literal["local", "universal", "undetermined"]] = None,
-                                   prior_min: Optional = None,
-                                   prior_max: Optional = None) -> None:
-        """Declare metadata for a parameter"""
-        if parameter_name not in self.PARAMETERS:
-            raise ValueError(f"Parameter {parameter_name} not declared in PARAMETERS dictionary")
-
-        if self.PARAMETERS[parameter_name].metadata != {}:
-            warnings.warn(f"Parameter {parameter_name} already has metadata declared")
-
-        self.PARAMETERS[parameter_name].metadata.update(
-            param_label=param_label, prior_min=prior_min, prior_max=prior_max)
-
-
-    def read_parameters(self, data_folder: str | Path) -> None:
-        """Read parameter values from file, if required.
-
-        Must be implemented by subclasses.
-
-        :param data_folder: path of a folder supplied to the Simulation containing data files.
-          Typically, modules would read a particular file within here.
+    def run_queued(self, before):
         """
-        raise NotImplementedError
-
-    def initialise_population(self, population: Population) -> None:
-        """Set our property values for the initial population.
-
-        This method is called by the simulation when creating the initial population, and is
-        responsible for assigning initial values, for every individual, of those properties
-        'owned' by this module, i.e. those declared in its PROPERTIES dictionary.
-
-        By default, all ``Property``s in ``self.PROPERTIES`` will have
-        their columns in the population dataframe set to the default value.
-
-        Modules that wish to implement this behaviour do not need to implement this method,
-        it will be inherited automatically. Modules that wish to perform additional steps
-        during the initialise_population stage should reimplement this method and call
-
-        ```python
-        super().initialise_population(population=population)
-        ```
-
-        at the beginning of the method, then proceed with their additional steps. Modules that
-        do not wish to inherit this default behaviour should re-implement initialise_population
-        without the call to ``super()`` above.
-
-        TODO: We probably need to declare somehow which properties we 'read' here, so the
-        simulation knows what order to initialise modules in!
-
-        :param population: The population of individuals in the simulation.
+        Run this module's events for individuals that are due today and that TLO would have queued before a place in
+        the queue (`sim.next_in_queue()`): `Simulation.run_day()` calls it before each of the module's regular events, so
+        that a module that keeps its own queue (with each event's place) runs its events in TLO's order among them.
+        The rest of today's run in `step()`.
         """
-        df = population.props
+        pass
 
-        for property_name, property in self.PROPERTIES.items():
-            df.loc[df.is_alive, property_name] = (
-                property._default_value
-            )
+    def days_from_now(self, months=0, days=0, years=0):
+        """ A calendar offset from today (e.g. `months=3`), in days since the start of the sim """
+        today = self.now.to_pandas()
+        return self.day + ((today + pd.DateOffset(months=months, days=days, years=years)) - today).days
 
-    def initialise_simulation(self, sim: Simulation) -> None:
-        """Get ready for simulation start.
+    def death_causes(self, uids):
+        """ The cause of each of today's deaths, by name, for `on_death(uids)` (Starsim's hook, as TLO's deaths are reported to the modules) """
+        ppl = self.sim.people
+        return np.array(ppl.causes, dtype=object)[ppl.cause_of_death[uids]]
 
-        Must be implemented by subclasses.
+    def count_by_sex_and_age(self, has):
+        """ How many people alive have something (a boolean array over `sim.people.alive.uids`), as {sex: {age range: number}} """
+        d = self.sim.demography
+        uids = self.sim.people.alive.uids[has]
+        counts = np.zeros((len(d.sex.categories), len(AGE_RANGES)), dtype=int)
+        np.add.at(counts, (d.sex[uids], d.age_range[uids]), 1)
+        return {sex: dict(zip(AGE_RANGES, row.tolist())) for sex, row in zip(d.sex.categories, counts)}
 
-        This method is called just before the main simulation loop begins, and after all
-        modules have read their parameters and the initial population has been created.
-        It is a good place to add initial events to the event queue.
-        """
-        raise NotImplementedError
+    def step(self):
+        """ Run every module's day, once a day, from whichever module Starsim steps first """
+        sim = self.sim
+        if sim.__dict__.get('_day_run') != sim.ti:
+            sim._day_run = sim.ti
+            sim.run_day()
 
-    def pre_initialise_population(self) -> None:
-        """Carry out any work before any populations have been initialised
-
-        This optional method allows access to all other registered modules, before any of
-        the modules have initialised a population. This is expected to be useful for
-        when a module's properties rely upon information from other modules.
-        """
-
-    def on_birth(self, mother_id: int, child_id: int) -> None:
-        """Initialise our properties for a newborn individual.
-
-        Must be implemented by subclasses.
-
-        This is called by the simulation whenever a new person is born.
-
-        :param mother_id: the person id for the mother of this child (can be -1 if the mother is not identified).
-        :param child_id: the person id of new child
-        """
-        raise NotImplementedError
-
-    def on_simulation_end(self) -> None:
-        """This is called after the simulation has ended.
-        Modules do not need to declare this."""
+    def _day(self):
+        pass

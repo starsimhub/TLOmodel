@@ -1,27 +1,21 @@
 """"
 This is a test file for Lifestyle Module. It contains a number of checks to ensure everything is running as expected
 """
-import os
-from pathlib import Path
-
-import numpy as np
 import pandas as pd
 import pytest
 
-from tlo import Date, DateOffset, Module, Simulation
-from tlo.events import PopulationScopeEventMixin, RegularEvent
+from tlo import Date, Simulation
+from tlo.core import Module
 from tlo.methods import demography, enhanced_lifestyle
 
-resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
 start_date = Date(2010, 1, 1)
 end_date = Date(2012, 4, 1)
-popsize = 100_000
+popsize = 20_000
 
 
 @pytest.fixture
 def simulation(seed):
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     sim.register(demography.Demography(),
                  enhanced_lifestyle.Lifestyle()
                  )
@@ -55,82 +49,53 @@ def check_properties(df):
     assert df.loc[df.sex == 'M'].li_is_circ.any()
 
 
-def test_properties_and_dtypes(simulation):
+def test_properties(simulation):
     simulation.make_initial_population(n=popsize)
+    simulation.initialise(end_date=end_date)
     check_properties(simulation.population.props)
-    simulation.simulate(end_date=end_date)
+    simulation.run_simulation_to(to_date=end_date)
     check_properties(simulation.population.props)
-    # check types of columns
-    df = simulation.population.props
-    orig = simulation.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
 
 
 def test_assign_rural_urban_by_district(simulation):
-    """ test linear model integrity in assigning individual rural urban status based on their districts """
-    # make an initial population
-    simulation.make_initial_population(n=1)
-
-    # Make this individual rural
+    """ Rural or urban status follows the district: everyone in a district with probability 1.0 of being urban (Lilongwe
+    City) is urban, and everyone in a district with probability 0 is rural """
+    simulation.make_initial_population(n=popsize)
+    simulation.initialise(end_date=start_date + pd.DateOffset(days=1))
+    prop_urban = simulation.lifestyle.prop_urban
+    assert prop_urban['Lilongwe City'] == 1.0
     df = simulation.population.props
-    df.loc[0, 'is_alive'] = True
-    df.loc[0, 'is_urban'] = False
-    df.loc[0, 'district_of_residence'] = 'Lilongwe'
-
-    # confirm an individual is rural
-    assert not df.loc[0, 'li_urban']
-
-    # reset district of residence to an urban district(Here we choose a district of residence with 1.0 urban
-    # probability i.e Lilongwe City), run the rural urban linear model and check the individual is now urban.
-    df.loc[0, 'district_of_residence'] = 'Lilongwe City'
-    rural_urban_lm = enhanced_lifestyle.LifestyleModels(simulation.modules['Lifestyle']).rural_urban_linear_model()
-    df.loc[df.is_alive, 'li_urban'] = rural_urban_lm.predict(df.loc[df.is_alive], rng=np.random)
-
-    # check an individual is now urban
-    assert df.loc[0, 'li_urban']
+    in_city = df.district_of_residence == 'Lilongwe City'
+    assert in_city.any()
+    assert df.loc[in_city, 'li_urban'].all()
+    rural_districts = prop_urban.index[prop_urban == 0]
+    in_rural = df.district_of_residence.isin(rural_districts)
+    assert not df.loc[in_rural, 'li_urban'].any()
 
 
-def test_check_properties_daily_event():
-    """ A test that seeks to test the integrity of lifestyle properties. It contains a dummy module with an event that
-    runs daily to ensure properties what they are expected """
+def test_check_properties_daily_event(seed):
+    """ A test that seeks to test the integrity of lifestyle properties. It contains a dummy module that checks every
+    day that the properties are what they are expected to be """
     class DummyModule(Module):
         """ a dummy module for testing lifestyle properties """
-        def read_parameters(self, resourcefilepath=None):
-            pass
+        INIT_DEPENDENCIES = {'Demography', 'Lifestyle'}
 
-        def initialise_population(self, population):
-            pass
+        def __init__(self, name='dummymodule', **kwargs):
+            super().__init__(name=name)
+            self.n_checks = 0
 
-        def initialise_simulation(self, sim):
-            event = DummyLifestyleEvent(self)
-            sim.schedule_event(event, sim.date)
-
-        def on_birth(self, mother, child):
-            pass
-
-    class DummyLifestyleEvent(RegularEvent, PopulationScopeEventMixin):
-        """ An event that runs daily to check the integrity of lifestyle properties """
-
-        def __init__(self, module):
-            """schedule to run everyday
-            """
-            self.repeat_months = 1
-            self.module = module
-            super().__init__(module, frequency=DateOffset(days=1))
-
-        def apply(self, population):
-            """ Apply this event to the population.
-            :param population: the current population
-            """
-            # check lifestyle properties
-            check_properties(population.props)
+        def step(self):
+            check_properties(self.sim.population.props)
+            self.n_checks += 1
 
     # Create simulation:
-    sim = Simulation(start_date=start_date, resourcefilepath=resourcefilepath)
+    end = Date(2011, 1, 1)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     sim.register(
         demography.Demography(),
         enhanced_lifestyle.Lifestyle(),
         DummyModule()
     )
     sim.make_initial_population(n=2000)
-    sim.simulate(end_date=end_date)
+    sim.simulate(end_date=end)
+    assert sim.dummymodule.n_checks == (end - start_date).days

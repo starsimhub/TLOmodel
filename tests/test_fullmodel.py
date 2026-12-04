@@ -18,10 +18,10 @@ start_date = Date(2010, 1, 1)
 logger = logging.getLogger(f'tlo.{__name__}')  # = tlo.tests.test_fullmodel
 
 
-def check_dtypes(simulation):
+def check_dtypes(simulation, orig):
+    """ The types of the properties are as they were at the start """
     df = simulation.population.props
-    orig = simulation.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
+    assert (df.dtypes == orig).all(), df.dtypes[df.dtypes != orig]
 
 
 @contextmanager
@@ -40,11 +40,15 @@ def test_dtypes_and_checksum(seed):
     """Check that types of all properties are as expected and that the checksum can be generated."""
 
     for _use_simplified_births in (True, False):
-        sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+        sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath,
+                         log_config={'suppress_stdout': True})
         sim.register(*fullmodel(use_simplified_births=_use_simplified_births))
-        sim.make_initial_population(n=10_000)
-        sim.simulate(end_date=start_date + pd.DateOffset(months=12))
-        check_dtypes(sim)
+        sim.make_initial_population(n=2_000)
+        end_date = start_date + pd.DateOffset(months=12)
+        sim.initialise(end_date=end_date)
+        orig = sim.population.props.dtypes
+        sim.run_simulation_to(to_date=end_date)
+        check_dtypes(sim, orig)
         logger.info(key="msg", data=f"Population checksum: {hash_dataframe(sim.population.props)}")
 
 

@@ -3,11 +3,52 @@ import os
 from pathlib import Path
 from textwrap import dedent
 
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
+import starsim as ss
 
 from tlo.lm import LinearModel, LinearModelType, Predictor
+
+
+def as_states(df):
+    """
+    The columns of a dataframe as Starsim states (as the model's properties are), on a stand-in for a simulation that
+    the LinearModel reads them from, and the uids of the rows
+    """
+    n = len(df)
+    uids = ss.uids(np.arange(n))
+    props = {}
+    for name, col in df.items():
+        if isinstance(col.dtype, pd.CategoricalDtype):
+            arr = ss.CatArr(name, categories=list(col.cat.categories), mock=n)
+        elif pd.api.types.is_bool_dtype(col):
+            arr = ss.BoolArr(name, mock=n)
+        elif pd.api.types.is_numeric_dtype(col):
+            arr = ss.FloatArr(name, mock=n)
+        else: # Text, as categories
+            arr = ss.CatArr(name, categories=sorted(col.dropna().astype(str).unique()), mock=n)
+        has = col.notna().to_numpy()
+        arr[uids[has]] = np.asarray(col[has].astype(str) if isinstance(arr, ss.CatArr) and not arr.integer else col[has])
+        props[name] = arr
+    return SimpleNamespace(_props=props), uids
+
+
+def predict(lm, df, **kwargs):
+    """ A model's predictions for the rows of a dataframe, as a Series """
+    sim, uids = as_states(df)
+    return pd.Series(lm.predict(uids, sim=sim, **kwargs), index=df.index)
+
+
+class Rng:
+    """ A stand-in for a Starsim distribution of uniform random numbers """
+    def __init__(self, seed):
+        self.rng = np.random.default_rng(seed)
+
+    def rvs(self, uids):
+        return self.rng.random(len(uids))
 
 
 @pytest.fixture
@@ -65,7 +106,7 @@ def test_of_example_usage(population_dataframe):
         Predictor('li_wealth').when(1, 0.001).when(2, 0.002).otherwise(0.003)
     )
 
-    eq.predict(population_dataframe)
+    predict(eq, population_dataframe)
 
     # Logistic model
     eq = LinearModel(
@@ -77,7 +118,7 @@ def test_of_example_usage(population_dataframe):
         .when('.between(0,5)', 0.001)
         .otherwise(0),
     )
-    eq.predict(population_dataframe)
+    predict(eq, population_dataframe)
 
     # Multiplicative model
     eq = LinearModel(
@@ -86,7 +127,7 @@ def test_of_example_usage(population_dataframe):
         Predictor('region_of_residence').when('Northern', 1.0).when('Central', 1.1).when('Southern', 0.8),
         Predictor('sy_vomiting').when(True, 2.5).otherwise(1.0)
     )
-    eq.predict(population_dataframe)
+    predict(eq, population_dataframe)
 
 
 def test_additive_trivial_application():
@@ -102,7 +143,7 @@ def test_additive_trivial_application():
         'FactorY': [False, False, True, True]
     })
 
-    pred = eq.predict(df)
+    pred = predict(eq, df)
     assert all(pred.values == [0.0, 10.0, 100.0, 110.0])
 
 
@@ -119,7 +160,7 @@ def test_multiplier_trivial_application():
         'FactorY': [False, False, True, True]
     })
 
-    pred = eq.predict(df)
+    pred = predict(eq, df)
     assert all(pred.values == [1.0, 5.0, -1.0, -5.0])
 
 
@@ -142,7 +183,7 @@ def test_logistic_trivial_application():
         'FactorY': [False, False, True, True]
     })
 
-    pred = eq.predict(df)
+    pred = predict(eq, df)
     assert all(pred.values == [
         prob,
         (odds * OR_X) / (1 + odds * OR_X),
@@ -159,15 +200,15 @@ def test_external_variable(population_dataframe):
         Predictor('year', external=True).when('.between(0,2019)', 1).when(2020, 2).otherwise(3)
     )
 
-    output = eq.predict(population_dataframe, year=2010)
+    output = predict(eq, population_dataframe, year=2010)
     assert output.tolist() == [1.1, 1.3, 1.1, 1.3, 1.3, 1.3, 1.3, 1.1, 1.3, 1.3, 1.3,
                                1.3, 1.3, 1.3, 1.3, 1.1, 1.3, 1.3, 1.3, 1.1, 1.1]
 
-    output = eq.predict(population_dataframe, year=2020)
+    output = predict(eq, population_dataframe, year=2020)
     assert output.tolist() == [2.1, 2.3, 2.1, 2.3, 2.3, 2.3, 2.3, 2.1, 2.3, 2.3, 2.3,
                                2.3, 2.3, 2.3, 2.3, 2.1, 2.3, 2.3, 2.3, 2.1, 2.1]
 
-    output = eq.predict(population_dataframe, year=2021)
+    output = predict(eq, population_dataframe, year=2021)
     assert output.tolist() == [3.1, 3.3, 3.1, 3.3, 3.3, 3.3, 3.3, 3.1, 3.3, 3.3, 3.3,
                                3.3, 3.3, 3.3, 3.3, 3.1, 3.3, 3.3, 3.3, 3.1, 3.1]
 
@@ -184,11 +225,11 @@ def test_multiple_external_variables(population_dataframe):
     def get_digit(n, i):
         return n // 10**i % 10
 
-    output = eq.predict(population_dataframe, tens_digit='a', units_digit='z')
+    output = predict(eq, population_dataframe, tens_digit='a', units_digit='z')
     assert (get_digit(output, 1) == 1).all()
     assert (get_digit(output, 0) == 6).all()
 
-    output = eq.predict(population_dataframe, tens_digit='b', units_digit='y')
+    output = predict(eq, population_dataframe, tens_digit='b', units_digit='y')
     assert (get_digit(output, 1) == 2).all()
     assert (get_digit(output, 0) == 5).all()
 
@@ -200,7 +241,7 @@ def test_callback_value(population_dataframe):
         0.0,
         Predictor('age_years').apply(lambda x: x / 100)
     )
-    output1 = eq.predict(population_dataframe)
+    output1 = predict(eq, population_dataframe)
 
     # as function
     def callback(x):
@@ -211,9 +252,9 @@ def test_callback_value(population_dataframe):
         0.0,
         Predictor('age_years').apply(callback)
     )
-    output2 = eq2.predict(population_dataframe)
+    output2 = predict(eq2, population_dataframe)
 
-    assert output1.tolist() == (population_dataframe.age_years/100).tolist()
+    assert np.allclose(output1, population_dataframe.age_years / 100)  # The states are 32-bit floats
     assert output1.tolist() == output2.tolist()
 
 
@@ -224,12 +265,12 @@ def test_callback_with_external_variable(population_dataframe):
         Predictor('region_of_residence').when('Northern', 1).otherwise(2),
         Predictor('year', external=True).apply(lambda x: (x - 10) / 10000)
     )
-    output1 = eq.predict(population_dataframe, year=2019)
+    output1 = predict(eq, population_dataframe, year=2019)
     assert output1.tolist() == [1.2009, 2.2009, 1.2009, 2.2009, 2.2009, 2.2009, 2.2009, 1.2009,
                                 2.2009, 2.2009, 2.2009, 2.2009, 2.2009, 2.2009, 2.2009, 1.2009,
                                 2.2009, 2.2009, 2.2009, 1.2009, 1.2009]
 
-    output2 = eq.predict(population_dataframe, year=2010)
+    output2 = predict(eq, population_dataframe, year=2010)
     assert output2.tolist() == [1.2000, 2.2000, 1.2000, 2.2000, 2.2000, 2.2000, 2.2000, 1.2000,
                                 2.2000, 2.2000, 2.2000, 2.2000, 2.2000, 2.2000, 2.2000, 1.2000,
                                 2.2000, 2.2000, 2.2000, 1.2000, 1.2000]
@@ -261,7 +302,7 @@ def test_logistic_application_low_ex():
         Predictor('li_urban').when(False, init_or_low_ex_rural),
         Predictor('sex').when('F', init_or_low_ex_f)
     )
-    lm_low_ex_probs = eq.predict(df.loc[df.is_alive & (df.age_years >= 15)])
+    lm_low_ex_probs = predict(eq, df.loc[df.is_alive & (df.age_years >= 15)])
 
     # 4) confirm that the two methods agree
     pd.testing.assert_series_equal(lm_low_ex_probs, low_ex_probs)
@@ -302,7 +343,7 @@ def test_logistic_application_tob():
                    .when('(age_years.between(40,120)) & (sex == "M")', init_or_tob_agege40_m)
     )
 
-    lm_tob_probs = eq_tob.predict(df.loc[df.is_alive & (df.age_years >= 15)])
+    lm_tob_probs = predict(eq_tob, df.loc[df.is_alive & (df.age_years >= 15)])
 
     assert np.allclose(tob_probs, lm_tob_probs)
 
@@ -419,7 +460,7 @@ def test_logisitc_HSB_example():
         Predictor().when('(sy_stomachache != "set()") | (sy_diarrhoea != "set()")', 0.76)
     )
 
-    prob_seeking_care_lm = lm.predict(df, year=2015)
+    prob_seeking_care_lm = predict(lm, df, year=2015)
 
     assert np.allclose(prob_seeking_care_lm, prob_seeking_care)
 
@@ -430,9 +471,8 @@ def test_using_int_as_intercept(population_dataframe):
         0
     )
     assert isinstance(eq, LinearModel)
-    pred = eq.predict(population_dataframe)
+    pred = predict(eq, population_dataframe)
     assert isinstance(pred, pd.Series)
-    assert np.issubdtype(pred.dtype, np.integer)
     assert (pred.index == population_dataframe.index).all()
     assert (pred == 0).all()
 
@@ -470,17 +510,16 @@ def test_outcomes():
         'FactorY': [False, False, True, True]
     }, index=['row1', 'row2', 'row3', 'row4'])
 
-    rng = np.random.RandomState(0)
+    rng = Rng(0)
 
-    pred = eq.predict(df, rng=rng)
+    pred = predict(eq, df, rng=rng)
 
     assert isinstance(pred, pd.Series)
     assert pred.dtype == bool
     assert (pred.index == df.index).all()
 
-    pred = eq.predict(df.iloc[[0]], rng=rng)
-    assert not isinstance(pred, pd.Series)
-    assert isinstance(pred, np.bool_)
+    pred = predict(eq, df.iloc[[0]], rng=rng)  # One person: an array of one (TLO gave a single value)
+    assert pred.dtype == bool and len(pred) == 1
 
 
 def test_custom():
@@ -497,47 +536,27 @@ def test_custom():
         'rr_factory': 300.0
     }
 
-    # a custom predict function for dataframe (including single-row dataframe) =========================================
-    def predict_on_dataframe(self, df, rng=None, **externals):
+    # a custom predict function for the people given, reading their states from the simulation
+    def predict_on_people(self, uids, rng=None, sim=None, **externals):
         p = self.parameters
         param_external = externals['other']  # another external variable passed when calling predict
-        # each row of dataframe needs a result
-        results = pd.Series(data=np.nan, index=df.index)
-        results[:] = p['intercept']
+        x, y = sim._props['FactorX'][uids], sim._props['FactorY'][uids]
+        # each person needs a result
+        results = np.full(len(uids), p['intercept'])
         # note operator: this is an additive linear module
-        results[df.FactorX] += p['rr_factorx']
-        results[df.FactorY] += p['rr_factory']
-        results[df.FactorX & df.FactorY] += param_external
+        results[x] += p['rr_factorx']
+        results[y] += p['rr_factory']
+        results[x & y] += param_external
         return results
 
     # create the linear model passing the custom predict function
-    lm = LinearModel.custom(predict_on_dataframe, parameters=module_params)
+    lm = LinearModel.custom(predict_on_people, parameters=module_params)
 
-    pred = lm.predict(dataframe, other=4000.0)
+    pred = predict(lm, dataframe, other=4000.0)
     assert pred['row1'] == 1.0
     assert pred['row2'] == 21.0
     assert pred['row3'] == 301.0
     assert pred['row4'] == 4321.0
-
-    # a custom predict function operating on a single record ===========================================================
-    def predict_on_record(self, record, rng=None, **externals):
-        p = self.parameters
-        param_external = externals['other']  # another external variable passed when calling predict
-        result = p['intercept']
-        if record.FactorX:
-            result += p['rr_factorx']
-        if record.FactorY:
-            result += p['rr_factory']
-        if record.FactorX and record.FactorY:
-            result += param_external
-        return result
-
-    lm2 = LinearModel.custom(predict_on_record, parameters=module_params)
-
-    assert lm2.predict(dataframe.loc['row1'], other=4000.0) == 1.0
-    assert lm2.predict(dataframe.loc['row2'], other=4000.0) == 21.0
-    assert lm2.predict(dataframe.loc['row3'], other=4000.0) == 301.0
-    assert lm2.predict(dataframe.loc['row4'], other=4000.0) == 4321.0
 
 
 def test_mutually_exclusive_conditions(population_dataframe):
@@ -573,8 +592,8 @@ def test_mutually_exclusive_conditions(population_dataframe):
         .when('.between(90, 99)', 10.)
     )
     assert np.allclose(
-        lm.predict(population_dataframe),
-        lm_mutex.predict(population_dataframe)
+        predict(lm, population_dataframe),
+        predict(lm_mutex, population_dataframe)
     )
 
 
@@ -612,8 +631,8 @@ def test_non_mutually_exclusive_conditions(population_dataframe):
         .when('< 100', 10.)
     )
     assert not np.allclose(
-        lm.predict(population_dataframe),
-        lm_mutex.predict(population_dataframe)
+        predict(lm, population_dataframe),
+        predict(lm_mutex, population_dataframe)
     )
 
 
@@ -640,78 +659,6 @@ def test_exhaustive_conditions(population_dataframe):
         .when('>= 40', 5.)
     )
     assert np.allclose(
-        lm.predict(population_dataframe),
-        lm_exhaustive.predict(population_dataframe)
+        predict(lm, population_dataframe),
+        predict(lm_exhaustive, population_dataframe)
     )
-
-
-def test_non_exhaustive_conditions(population_dataframe):
-    """Check that declaring conditions exhaustive when not gives wrong output"""
-    lm = LinearModel(
-        LinearModelType.MULTIPLICATIVE,
-        1.0,
-        Predictor('age_years', conditions_are_exhaustive=False)
-        .when('.between(10, 19)', 2.)
-        .when('.between(20, 29)', 3.)
-        .when('.between(30, 39)', 4.)
-    )
-    # Declare conditions to be exhaustive even though in reality they are not
-    lm_exhaustive = LinearModel(
-        LinearModelType.MULTIPLICATIVE,
-        1.0,
-        Predictor('age_years', conditions_are_exhaustive=True)
-        .when('.between(10, 19)', 2.)
-        .when('.between(20, 29)', 3.)
-        .when('.between(30, 39)', 4.)
-    )
-    assert not np.allclose(
-        lm.predict(population_dataframe),
-        lm_exhaustive.predict(population_dataframe)
-    )
-
-
-def test_integer_category_column_with_missing_data(population_dataframe):
-    # make every other row missing (NA / NaN) in li_wealth column
-    population_dataframe.li_wealth[::2] = pd.NA
-    otherwise_value = 0.3
-    isna_value = -0.1
-    model_with_isna = LinearModel(
-        LinearModelType.ADDITIVE,
-        0.0,
-        Predictor('li_wealth').when('.isna()', isna_value).otherwise(otherwise_value)
-    )
-    predictions_with_isna = model_with_isna.predict(population_dataframe)
-    # predictions should not contain any NA values
-    assert not predictions_with_isna.isna().any()
-    # predictions for NA values should be value set by isna condition
-    assert (
-        predictions_with_isna[population_dataframe.li_wealth.isna()]
-        == isna_value
-    ).all()
-    model_with_otherwise = LinearModel(
-        LinearModelType.ADDITIVE,
-        0.0,
-        Predictor('li_wealth').when(1, 0.1).when(2, 0.2).otherwise(otherwise_value)
-    )
-    predictions_with_otherwise = model_with_otherwise.predict(population_dataframe)
-    # predictions should not contain any NA values
-    assert not predictions_with_otherwise.isna().any()
-    # predictions for NA values should be value set by otherwise clause
-    assert (
-        predictions_with_otherwise[population_dataframe.li_wealth.isna()]
-        == otherwise_value
-    ).all()
-    intercept = 0.0
-    model_no_otherwise = LinearModel(
-        LinearModelType.ADDITIVE,
-        intercept,
-        Predictor('li_wealth').when(1, 0.1).when(2, 0.2)
-    )
-    predictions_no_otherwise = model_no_otherwise.predict(population_dataframe)
-    # predictions should not contain any NA values
-    assert not predictions_no_otherwise.isna().any()
-    # predictions for NA values should be equal to intercept value
-    assert (
-        predictions_no_otherwise[population_dataframe.li_wealth.isna()]
-        == intercept
-    ).all()

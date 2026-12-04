@@ -33,6 +33,9 @@ module_class_map = get_module_class_map(
         "Module",
         "Skeleton",
         "SimplifiedPregnancyAndLabour",
+        "AgeUpdate",  # Part of Demography, added by the simulation
+        "Cancer",  # Base classes
+        "MaternalModule",
     }
 )
 
@@ -45,7 +48,8 @@ def parameterize_module_class(test_function):
 
 @pytest.fixture
 def sim(seed):
-    return Simulation(start_date=simulation_start_date, seed=seed, resourcefilepath=resourcefilepath)
+    return Simulation(start_date=simulation_start_date, seed=seed, resourcefilepath=resourcefilepath,
+                      log_config={'suppress_stdout': True, 'custom_levels': {'*': logging.WARNING}})
 
 
 @pytest.fixture
@@ -74,9 +78,7 @@ def dependent_module_chain():
 def register_modules_and_initialise(sim, modules, **register_kwargs):
     sim.register(*modules, **register_kwargs)
     sim.make_initial_population(n=simulation_initial_population)
-    sim.end_date = simulation_end_date
-    for module in sim.modules.values():
-        module.initialise_simulation(sim)
+    sim.initialise(end_date=simulation_end_date)
 
 
 def register_modules_and_simulate(sim, modules, **register_kwargs):
@@ -207,16 +209,34 @@ def test_module_dependencies_allow_initialisation(sim, module_class):
         )
 
 
+# Dependencies that are used, but not in a short simulation of the module and its dependencies alone
+DEPENDENCIES_NOT_USED_IN_SHORT_SIMULATION = {
+    ('HealthSeekingBehaviour', 'Lifestyle'),  # Only read for people with symptoms, which no module here gives
+}
+
+# Dependencies declared as required that the module does without (it checks whether they are in the simulation)
+DEPENDENCIES_DECLARED_BUT_OPTIONAL = {
+    ('Hiv', 'Tb'),
+    ('Hiv', 'NewbornOutcomes'),
+}
+
+
 @pytest.mark.parametrize(
     "module_and_dependency_pair",
     [
-        (module, module_class_map[dependency_name])
+        pytest.param(
+            (module, module_class_map[dependency_name]),
+            marks=pytest.mark.xfail(
+                reason=f'{module.__name__} runs without {dependency_name}, which it declares as required', strict=True
+            ) if (module.__name__, dependency_name) in DEPENDENCIES_DECLARED_BUT_OPTIONAL else ()
+        )
         for module in module_class_map.values()
         # Skip test for NewbornOutcomes as long simulation needed for birth events to occur and dependencies to be used
         if module.__name__ not in {
         'NewbornOutcomes'
     }
         for dependency_name in sorted(get_all_required_dependencies(module))
+        if (module.__name__, dependency_name) not in DEPENDENCIES_NOT_USED_IN_SHORT_SIMULATION
     ],
     ids=lambda pair: f"{pair[0].__name__}, {pair[1].__name__}"
 )

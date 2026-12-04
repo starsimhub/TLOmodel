@@ -14,13 +14,15 @@ import pandas as pd
 
 from tlo import Date, Simulation
 from tlo.analysis.utils import make_calendar_period_lookup
+from tlo.core import AGE_RANGES, DAYS_IN_YEAR
 from tlo.methods import contraception, demography, enhanced_lifestyle, healthsystem, symptommanager
-from tlo.methods.contraception import get_medium_variant_asfr_from_wpp_resourcefile
+from tlo.methods.contraception import METHODS, USING, get_medium_variant_asfr_from_wpp_resourcefile
 from tlo.methods.hiv import DummyHivModule
 
-# %% Create dummy simulation object
+# %% Create a simulation (contraceptive changes only: no pregnancies)
 resourcefilepath = Path('resources')
 start_date = Date(2010, 1, 1)
+end_date_simulation = Date(2099, 12, 31)
 sim = Simulation(start_date=start_date, seed=0, resourcefilepath=resourcefilepath)
 
 sim.register(
@@ -34,20 +36,22 @@ sim.register(
     contraception.SimplifiedPregnancyAndLabour(),
 
     # - Dummy HIV module (as contraception requires the property hv_inf)
-    DummyHivModule()
+    DummyHivModule(),
+    check_all_dependencies=False,
 )
-sim.modules['Contraception'].pre_initialise_population()
+sim.make_initial_population(n=5_000)
+sim.initialise(end_date=end_date_simulation + pd.DateOffset(days=1))
+co = sim.contraception
+co.update_pregnancy = lambda: None # No pregnancies: only changes of method
 
 # %% Preparation
 
-# Shortcuts
-states = sim.modules['Contraception'].all_contraception_states
-pp = sim.modules['Contraception'].processed_params
-prob_live_births = sim.modules['Labour'].parameters['prob_live_birth']
+ages = range(15, 50)
+states = set(METHODS)
+prob_live_births = sim.labour.parameters['prob_live_birth']
 
 # Helper Functions
-AGE_RANGE_CATEGORIES, AGE_RANGE_LOOKUP = sim.modules['Demography'].AGE_RANGE_CATEGORIES, sim.modules[
-    'Demography'].AGE_RANGE_LOOKUP
+AGE_RANGE_LOOKUP = {a: AGE_RANGES[min(a // 5, len(AGE_RANGES) - 1)] for a in range(121)}
 adult_age_groups = ['15-19', '20-24', '25-29', '30-34', '35-39', '40-44', '45-49']
 
 _, period_lookup = make_calendar_period_lookup()
@@ -65,12 +69,9 @@ def get_asfr_per_month_implied_by_contraceptive_use(contraceptive_use: pd.DataFr
     the model parameters."""
 
     # Number of pregnancies per month per method
-    preg_per_month = pd.DataFrame(index=range(15, 50), columns=sorted(states))
-    preg_per_month['not_using'] = pp['p_pregnancy_no_contraception_per_month'][
-        'hv_inf_False']  # (for simplicity, assume all persons HIV-negative)
-    preg_per_month.loc[:, sorted(states - {'not_using'})] = \
-        pp['p_pregnancy_with_contraception_per_month'].loc[:, sorted(states - {'not_using'})]
-    preg_per_month = preg_per_month.groupby(by=preg_per_month.index.map(AGE_RANGE_LOOKUP)).mean()
+    preg_per_month = pd.DataFrame(co.p_preg_using, index=ages, columns=USING)
+    preg_per_month['not_using'] = co.p_preg_not_using[:, 0]  # (for simplicity, assume all persons HIV-negative)
+    preg_per_month = preg_per_month[sorted(states)].groupby(by=preg_per_month.index.map(AGE_RANGE_LOOKUP)).mean()
 
     # Total live births per month: sum across risk of pregnancy from all births and multiply by prob of live birth.
     return ((contraceptive_use * preg_per_month).sum(axis=1) * prob_live_births).to_dict()
@@ -78,7 +79,8 @@ def get_asfr_per_month_implied_by_contraceptive_use(contraceptive_use: pd.DataFr
 
 # %% Compare the induced the age-specific fertility rates with the WPP data
 
-assumption_init_use = pp['initial_method_use'].groupby(by=pp['initial_method_use'].index.map(AGE_RANGE_LOOKUP)).mean()
+initial_method_use = pd.DataFrame(co.initial_method_use, index=ages, columns=METHODS)
+assumption_init_use = initial_method_use.groupby(by=initial_method_use.index.map(AGE_RANGE_LOOKUP)).mean()
 assert np.isclose(1.0, assumption_init_use.sum(axis=1)).all()
 
 # Get the model-induced age-specific fertility rate, per month
@@ -97,7 +99,7 @@ plt.legend()
 plt.tight_layout()
 plt.show()
 
-current_sf = (sim.modules['Contraception']).parameters['scaling_factor_on_monthly_risk_of_pregnancy']
+current_sf = co.parameters['scaling_factor_on_monthly_risk_of_pregnancy']
 y = np.array(list(wpp_fert_per_month_2010.values())) / (np.array(list(asfr_per_month_init.values())) / current_sf)
 print(f'Approximate scaling factor on pregnancy should be (by age_group): {[round(_x, 2) for _x in y]}')
 # NB. This is very approximate because it doesn't take into account the time that is actually spent being pregnant (when
@@ -109,34 +111,28 @@ print(f'Approximate scaling factor on pregnancy should be (by age_group): {[roun
 # NB. This is very approximate because it doesn't take into account the time that is actually spent being pregnant or
 # the pattern of resumption of contraception following birth. It can be used as a rough guide only.
 
-def run_sim(end_date=Date(2029, 12, 31)):
-    # Run the ContraceptivePoll (with the option `run_do_pregnancy=False` to prevent pregnancies)
-    popsize = 5_000  # size of population for simulation
-    sim.make_initial_population(n=popsize)
-    poll = contraception.ContraceptionPoll(module=sim.modules['Contraception'], run_do_pregnancy=False)
-    age_update_event = demography.AgeUpdateEvent(sim.modules['Demography'], sim.modules['Demography'].AGE_RANGE_LOOKUP)
-
+def run_sim(end_date=end_date_simulation):
+    """ The use of each method by age range, each month (the polls of contraception run, without pregnancies) """
+    dem = sim.demography
     _usage_by_age = dict()
-    sim.date = sim.start_date
     for date in pd.date_range(sim.date, end_date, freq=pd.DateOffset(months=1)):
-        sim.date = date
-        age_update_event.apply(sim.population)
-        _usage_by_age[date] = sim.population.props.loc[(sim.population.props.sex == 'F') & (
-            sim.population.props.age_years.between(15, 49))].groupby(by=['co_contraception', 'age_range']).size()
-        poll.apply(sim.population)
+        sim.run_simulation_to(to_date=date)
+        alive = sim.people.alive.uids
+        women = alive[sim.people.female[alive] & (dem.age_years[alive] >= 15) & (dem.age_years[alive] <= 49)]
+        _usage_by_age[date] = pd.Series(1, index=pd.MultiIndex.from_arrays(
+            [co.co_contraception.labels(women), dem.age_range.labels(women)], names=['co_contraception', 'age_range'])).groupby(level=[0, 1]).size()
 
         # recycle 50-years to become 15-year-olds, and "not_using" (which is assigned on_birth)
-        df = sim.population.props
-        df.loc[(df.age_exact_years > 50.0), 'date_of_birth'] = sim.date - pd.DateOffset(years=15)
-        df.loc[(df.age_exact_years > 50.0), 'co_contraception'] = "not_using"
+        old = alive[sim.people.age[alive] > 50.0]
+        dem.date_of_birth[old] = co.day - 15 * DAYS_IN_YEAR
+        dem.update_ages(old)
+        co.co_contraception[old] = 'not_using'
 
     return _usage_by_age
 
 
 # %% Simulate the changes in contraceptive use to get an idea of how age-specific fertility will change over
 # time, and so calibrate the temporal changes in initiation/discontinuation
-
-end_date_simulation = Date(2099, 12, 31)
 
 usage_by_age = run_sim(end_date=end_date_simulation)
 
@@ -201,7 +197,7 @@ ax[-1].set_title("* 15-49 *")
 ax[-1].set_xlim(2005, 2030)
 plt.setp(ax[-1].get_xticklabels(), rotation=90, ha='right')
 
-fig.legend((l1[0], l2[0]), ('Model', 'WPP'), 'lower right')
+fig.legend((l1[0], l2[0]), ('Model', 'WPP'), loc='lower right')
 fig.tight_layout()
 fig.subplots_adjust(right=0.90)
 fig.show()

@@ -1,10 +1,8 @@
-import os
-from pathlib import Path
-
-import pandas as pd
+import numpy as np
 import pytest
+import starsim as ss
 
-from tlo import Date, Simulation, logging
+from tlo import Date, Simulation
 from tlo.methods import (
     demography,
     enhanced_lifestyle,
@@ -17,35 +15,12 @@ from tlo.methods import (
     symptommanager,
 )
 
-try:
-    resourcefilepath = Path(os.path.dirname(__file__)) / "../resources"
-except NameError:
-    resourcefilepath = "resources"
-
-
-def check_dtypes(simulation):
-    # check types of columns
-    df = simulation.population.props
-    orig = simulation.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
-
-
-log_config = {
-    "filename": "measles_test",  # The name of the output file (a timestamp will be appended).
-    "directory": "./outputs/",  # The default output path is `./outputs`. Change it here, if necessary
-    "custom_levels": {  # Customise the output of specific loggers. They are applied in order:
-        "*": logging.WARNING,  # Asterisk matches all loggers - we set the default level to WARNING
-        "tlo.methods.measles": logging.INFO,
-        "tlo.methods.healthsystem": logging.INFO,
-        "tlo.methods.demography": logging.INFO
-    }
-}
+start_date = Date(2010, 1, 1)
 
 
 @pytest.fixture
 def sim(seed):
-    start_date = Date(2010, 1, 1)
-    sim = Simulation(start_date=start_date, seed=seed, log_config=None, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
 
     # Register the appropriate modules
     sim.register(
@@ -70,35 +45,35 @@ def test_single_person(sim):
     run sim for one person
     assign infection
     check symptoms scheduled
-    check symptoms resolved correctly
+    check death or recovery scheduled
     """
-    # set high death rate - change all symptom probabilities to 1
-    sim.modules['Measles'].parameters["symptom_prob"]["probability"] = 1
+    sim.make_initial_population(n=1)
+    sim.initialise(end_date=Date(2010, 3, 1))
+    m = sim.measles
+    # change all symptom probabilities to 1
+    m.symptom_probs = np.ones_like(m.symptom_probs)
+    person = ss.uids([0])
 
-    sim.make_initial_population(n=1)  # why does this throw an error if n=1??
-    # ValueError: Wrong number of items passed 5, placement implies 1
-    df = sim.population.props
-    person_id = 0
-    df.at[person_id, "me_has_measles"] = True
+    # measles onset (TLO's MeaslesOnsetEvent)
+    m.ti_onset[person] = sim.ti
+    m.onsets()
+    assert m.me_has_measles[person].all()
+    assert not np.isnan(m.me_date_measles[person]).any()
 
-    # measles onset event
-    inf_event = measles.MeaslesOnsetEvent(person_id=person_id, module=sim.modules['Measles'])
-    inf_event.apply(person_id)
-    assert not pd.isnull(df.at[person_id, "me_date_measles"])
+    # check measles death or symptom resolution is scheduled
+    assert (~np.isnan(m.ti_death[person]) | ~np.isnan(m.ti_resolve[person])).all()
 
-    # check measles symptom resolve event and death scheduled
-    events_for_this_person = sim.find_events_for_person(person_id)
-    assert len(events_for_this_person) > 0
-    next_event_date, next_event_obj = events_for_this_person[0]
-    assert isinstance(next_event_obj, (measles.MeaslesDeathEvent, measles.MeaslesSymptomResolveEvent))
+    # check symptoms are scheduled (to start after the incubation period)
+    sm = sim.symptommanager
+    assert sm.has(person, 'rash').all() or any(sign == '+' and 0 in uids and 'rash' in symptoms and day > sim.ti
+                                               for day, sign, uids, symptoms, *_ in sm.pending)
 
 
 @pytest.mark.slow
 def test_measles_cases_and_hsi_occurring(sim):
     """ Run the measles module
-    check dtypes consistency
     check infections occurring
-    check measles onset event scheduled
+    check death or recovery scheduled for those infected
     check symptoms assigned
     check treatments occurring
     """
@@ -109,47 +84,39 @@ def test_measles_cases_and_hsi_occurring(sim):
     # set high transmission probability
     sim.modules['Measles'].parameters['beta_baseline'] = 1.0
 
-    # set high death rate and change all symptom probabilities to 1
-    cfr = sim.modules['Measles'].parameters["case_fatality_rate"]
-    sim.modules['Measles'].parameters["case_fatality_rate"] = {k: 1.0 for k, v in cfr.items()}
-    sim.modules['Measles'].parameters["symptom_prob"]["probability"] = 1
-
     # Make the population
     sim.make_initial_population(n=popsize)
+    sim.initialise(end_date=end_date)
 
-    # check data types
-    check_dtypes(sim)
-    sim.simulate(end_date=end_date)
-    check_dtypes(sim)
+    # set high death rate and change all symptom probabilities to 1
+    m = sim.measles
+    m.cfr = np.ones_like(m.cfr)
+    m.symptom_probs = np.ones_like(m.symptom_probs)
+
+    sim.run_simulation_to(to_date=end_date)
 
     df = sim.population.props
 
     # check people getting measles
     assert df['me_has_measles'].values.sum() > 0  # current cases of measles
 
-    # check that everyone who is currently infected gets a measles onset or symptom resolve event
-    # they can have multiple symptom resolve events scheduled (by symptom onset and by treatment)
-    inf = df.loc[df.is_alive & df.me_has_measles].index.tolist()
-
-    for idx in inf:
-        events_for_this_person = sim.find_events_for_person(idx)
-        assert len(events_for_this_person) > 0
-        # assert measles event in event list for this person
-        assert "tlo.methods.measles" in str(events_for_this_person)
-        # find the first measles event
-        measles_event_date = [date for (date, event) in events_for_this_person if "tlo.methods.measles" in str(event)]
-        assert measles_event_date[0] >= df.loc[idx, "me_date_measles"]
+    # everyone currently infected has a death or recovery scheduled, on or after their onset
+    inf = df.index[df.is_alive & df.me_has_measles].values
+    uids = ss.uids(inf)
+    scheduled = np.fmin(m.ti_death[uids], m.ti_resolve[uids])
+    assert not np.isnan(scheduled).any()
+    assert (scheduled >= m.me_date_measles[uids]).all()
 
     # check symptoms assigned
     # there is an incubation period, so infected people may not have rash immediately
     # if on treatment for measles, must have rash for diagnosis
     has_rash = sim.modules['SymptomManager'].who_has('rash')
     current_measles_tx = df.index[df.is_alive & df.me_has_measles & df.me_on_treatment]
-    if current_measles_tx.any():
+    if len(current_measles_tx):
         assert set(current_measles_tx) <= set(has_rash)
 
     # check if any measles deaths occurred
-    assert df.cause_of_death.loc[~df.is_alive].str.startswith('Measles').any()
+    assert df.cause_of_death.loc[~df.is_alive].astype(str).str.startswith('Measles').any()
 
 
 @pytest.mark.slow
@@ -158,16 +125,17 @@ def test_measles_zero_death_rate(sim):
     end_date = Date(2010, 12, 31)
     popsize = 10_000
 
-    # set zero death rate
-    cfr = sim.modules['Measles'].parameters["case_fatality_rate"]
-    sim.modules['Measles'].parameters["case_fatality_rate"] = {k: 0.0 for k, v in cfr.items()}
-
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=end_date)
+    sim.initialise(end_date=end_date)
+
+    # set zero death rate
+    sim.measles.cfr = np.zeros_like(sim.measles.cfr)
+
+    sim.run_simulation_to(to_date=end_date)
     df = sim.population.props
 
     # no symptoms should equal no treatment (unless other rash has prompted incorrect tx: unlikely)
     assert not (df.loc[df.is_alive, 'me_on_treatment']).all()
 
     # check that there have been no deaths caused by measles
-    assert not df.cause_of_death.loc[~df.is_alive].str.startswith('Measles').any()
+    assert not df.cause_of_death.loc[~df.is_alive].astype(str).str.startswith('Measles').any()

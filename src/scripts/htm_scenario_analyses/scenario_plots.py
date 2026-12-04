@@ -95,7 +95,7 @@ def summarise_deaths_for_one_cause(results_folder, label):
     tmp = pd.DataFrame(tmp.groupby(["year"]).sum())
 
     # get mean for each draw
-    mean_deaths = pd.concat({'mean': tmp.iloc[:, 1:].groupby(level=0, axis=1).mean()}, axis=1).swaplevel(axis=1)
+    mean_deaths = pd.concat({'mean': tmp.iloc[:, 1:].T.groupby(level=0).mean().T}, axis=1).swaplevel(axis=1)
 
     return mean_deaths
 

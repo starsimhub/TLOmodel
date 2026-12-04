@@ -305,7 +305,7 @@ def test_hash_dataframe(rng):
 
     # generate dataframes of random strings
     dataframes = [
-        pd.DataFrame(rng.choice(list(string.ascii_lowercase), size=(4, 3)))
+        pd.DataFrame(rng.choice(list(string.ascii_lowercase), size=(4, 3)), dtype=object)  # object: pandas 3's str columns can't hold lists
         for _ in range(10)
     ]
     # account for lists
@@ -342,7 +342,7 @@ def test_pass_datatypes_to_read_csv_method(tmpdir):
     # copy and get resource files path in the temporal directory
     path_to_tmpdir = Path(tmpdir)
     sample_data = pd.DataFrame(data={'numbers1': [5,6,8,4,9,6], 'numbers2': [19,27,53,49,75,56]}, dtype=int)
-    sample_data.to_csv(tmpdir/'sample_data.csv', index=False)
+    sample_data.to_csv(path_to_tmpdir / 'sample_data.csv', index=False)  # A Path: pandas 3 writes only the last row to a py.path
     # read from the sample data file
     read_sample_data = read_csv_files(path_to_tmpdir, files='sample_data')
     # confirm column datatype is what was assigned

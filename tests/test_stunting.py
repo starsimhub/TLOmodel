@@ -1,27 +1,23 @@
-import os
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import pytest
+import starsim as ss
 from pytest import approx
 from scipy.stats import norm
 
 from tlo import Date, Simulation
-from tlo.lm import LinearModel, Predictor
 from tlo.methods import demography, enhanced_lifestyle, healthsystem, simplified_births, stunting
-from tlo.methods.demography import AgeUpdateEvent
 from tlo.methods.stunting import HSI_Stunting_ComplementaryFeeding
-from tlo.util import random_date
+
+HAZ = stunting.HAZ  # The categories, in the order of their codes
 
 
 def get_sim(seed):
     """Return simulation objection with Stunting and other necessary modules registered."""
 
     start_date = Date(2010, 1, 1)
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
 
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
 
     sim.register(demography.Demography(),
                  enhanced_lifestyle.Lifestyle(),
@@ -33,21 +29,31 @@ def get_sim(seed):
     return sim
 
 
-def check_dtypes(sim):
-    df = sim.population.props
-    orig = sim.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
+def initialise(sim, end_date=None):
+    """ Make the population and the sim, ready to run (TLO's `sim.simulate(end_date=sim.start_date)`) """
+    sim.initialise(end_date=end_date or sim.start_date + pd.DateOffset(years=1))
+    return sim.stunting
 
 
-def check_params_read(sim):
-    """Check that every value has been read-in successfully"""
-    p = sim.modules['Stunting'].parameters
-    for param_name, param_type in sim.modules['Stunting'].PARAMETERS.items():
-        assert param_name in p, f'Parameter "{param_name}" is not read in correctly from the resourcefile.'
-        assert param_name is not None, f'Parameter "{param_name}" is not read in correctly from the resourcefile.'
-        assert isinstance(p[param_name],
-                          param_type.python_type), f'Parameter "{param_name}" is not read in correctly from the ' \
-                                                   f'resourcefile.'
+def haz(sim, uids):
+    """ Each person's HAZ category, as a label """
+    return np.array(sim.stunting.un_HAZ_category.labels(uids))
+
+
+def queued(sim, hsi_class, person):
+    """ The days on which an HSI of this type is due for this person, from the health system's queue """
+    q = sim.healthsystem.queue
+    q.flush()
+    codes = [i for i, (h, _) in enumerate(q.hsis) if isinstance(h, hsi_class)]
+    return q.topen[np.isin(q.hsi, codes) & (q.uids == person)]
+
+
+def random_stunting(sim, uids):
+    """ Make each person stunted or severely stunted, at random; returns their categories """
+    orig = np.random.default_rng(0).choice(['HAZ<-3', '-3<=HAZ<-2'], len(uids), p=[0.5, 0.5])
+    sim.stunting.un_HAZ_category[uids] = np.where(orig == 'HAZ<-3', HAZ.index('HAZ<-3'), HAZ.index('-3<=HAZ<-2'))
+    assert np.isin(haz(sim, uids), ['HAZ<-3', '-3<=HAZ<-2']).all()
+    return orig
 
 
 def test_models(seed):
@@ -55,28 +61,21 @@ def test_models(seed):
     popsize = 1000
     sim = get_sim(seed)
     sim.make_initial_population(n=popsize)
+    st = initialise(sim)
+    alive = sim.people.alive.uids
 
-    models = stunting.Models(sim.modules['Stunting'])
-    df = sim.population.props
-
-    models.lm_prob_becomes_stunted.predict(df.loc[df.is_alive])
-    models.lm_prob_progression_to_severe_stunting.predict(df.loc[df.is_alive])
-    models.lm_prob_natural_recovery.predict(df.loc[df.is_alive])
+    assert np.isfinite(st.prob_becomes_stunted(alive)).all()
+    assert np.isfinite(st.prob_progression(alive)).all()
 
 
 @pytest.mark.slow
 def test_basic_run(seed):
-    """Short run of the module using default parameters with check on dtypes"""
+    """Short run of the module using default parameters"""
     dur = pd.DateOffset(years=5)
     popsize = 1000
     sim = get_sim(seed)
     sim.make_initial_population(n=popsize)
-
-    check_dtypes(sim)
-    check_params_read(sim)
-
     sim.simulate(end_date=sim.start_date + dur)
-    check_dtypes(sim)
 
 
 @pytest.mark.slow
@@ -84,14 +83,14 @@ def test_initial_prevalence_of_stunting(seed):
     """Check that initial prevalence of stunting is as expected"""
     sim = get_sim(seed)
     sim.make_initial_population(n=50_000)
+    st = initialise(sim)
 
-    # Make all the population under five years old and re-run `initialise_population` for `Stunting`
-    sim.population.props.date_of_birth = sim.population.props['is_alive'].apply(
-        lambda _: random_date(sim.date - pd.DateOffset(years=5), sim.date - pd.DateOffset(days=1), sim.rng)
-    )
-    age_update_event = AgeUpdateEvent(sim.modules['Demography'], sim.modules['Demography'].AGE_RANGE_LOOKUP)
-    age_update_event.apply(sim.population)
-    sim.modules['Stunting'].initialise_population(sim.population)
+    # Make all the population under five years old and re-run the initialisation of `Stunting`
+    alive = sim.people.alive.uids
+    sim.demography.date_of_birth[alive] = -np.random.default_rng(0).integers(1, 5 * 365, len(alive))
+    sim.demography.update_ages()
+    st.un_HAZ_category[alive] = 'HAZ>=-2'
+    st.init_post()
 
     df = sim.population.props
 
@@ -140,20 +139,18 @@ def test_polling_event_onset(seed):
     params['base_inc_rate_stunting_by_agegp'] = [1.0] * len(params['base_inc_rate_stunting_by_agegp'])
 
     # Initialise Simulation
-    sim.simulate(end_date=sim.start_date)
-
-    # Get polling event
-    poll = stunting.StuntingPollingEvent(sim.modules['Stunting'])
+    st = initialise(sim)
 
     # Make all the population not stunted and low wealth quantile (so at high risk)
-    df = sim.population.props
-    df.loc[df.is_alive, 'un_HAZ_category'] = 'HAZ>=-2'
-    df.loc[df.is_alive, 'li_wealth'] = 1
+    alive = sim.people.alive.uids
+    st.un_HAZ_category[alive] = 'HAZ>=-2'
+    sim.lifestyle.li_wealth[alive] = 1
 
     # Run the poll
-    poll.apply(sim.population)
+    st.poll()
 
     # Check that everyone under age of 5 becomes stunted and no-one over 5 is stunted
+    df = sim.population.props
     assert (df.loc[df.is_alive & (df.age_years < 5), 'un_HAZ_category'] == '-3<=HAZ<-2').all()
     assert (df.loc[df.is_alive & (df.age_years >= 5), 'un_HAZ_category'] == 'HAZ>=-2').all()
 
@@ -169,24 +166,21 @@ def test_polling_event_recovery(seed):
     params['mean_years_to_1stdev_natural_improvement_in_stunting'] = 1e-3
 
     # Initialise Simulation
-    sim.simulate(end_date=sim.start_date)
+    st = initialise(sim)
 
-    # Get polling event
-    poll = stunting.StuntingPollingEvent(sim.modules['Stunting'])
-
-    # Make all the population stunted / severely stunted
-    df = sim.population.props
-    orig = pd.Series(index=df.index, data=np.random.choice(['HAZ<-3', '-3<=HAZ<-2'], len(df), p=[0.5, 0.5]))
-    df.loc[df.is_alive & (df.age_years < 5), 'un_HAZ_category'] = orig.loc[df.is_alive & (df.age_years < 5)]
-    assert df.loc[df.is_alive & (df.age_years < 5), 'un_HAZ_category'].isin(['HAZ<-3', '-3<=HAZ<-2']).all()
+    # Make all the population under 5 stunted / severely stunted
+    alive = sim.people.alive.uids
+    young = alive[sim.demography.age_years[alive] < 5]
+    old = alive[sim.demography.age_years[alive] >= 5]
+    orig = random_stunting(sim, young)
 
     # Run the poll
-    poll.apply(sim.population)
+    st.poll()
 
     # Check that everyone under 5 has moved "up" one level (and that those over 5 are still not stunted)
-    assert (df.loc[df.is_alive & (df.age_years < 5) & (orig == '-3<=HAZ<-2'), 'un_HAZ_category'] == 'HAZ>=-2').all()
-    assert (df.loc[df.is_alive & (df.age_years < 5) & (orig == 'HAZ<-3'), 'un_HAZ_category'] == '-3<=HAZ<-2').all()
-    assert (df.loc[df.is_alive & (df.age_years >= 5), 'un_HAZ_category'] == 'HAZ>=-2').all()
+    assert (haz(sim, young[orig == '-3<=HAZ<-2']) == 'HAZ>=-2').all()
+    assert (haz(sim, young[orig == 'HAZ<-3']) == '-3<=HAZ<-2').all()
+    assert (haz(sim, old) == 'HAZ>=-2').all()
 
 
 def test_polling_event_progression(seed):
@@ -201,24 +195,21 @@ def test_polling_event_progression(seed):
     params['mean_years_to_1stdev_natural_improvement_in_stunting'] = float('inf')
 
     # Initialise Simulation
-    sim.simulate(end_date=sim.start_date)
+    st = initialise(sim)
 
-    # Get polling event
-    poll = stunting.StuntingPollingEvent(sim.modules['Stunting'])
-
-    # Make all the population stunted / severely stunted
-    df = sim.population.props
-    orig = pd.Series(index=df.index, data=np.random.choice(['HAZ<-3', '-3<=HAZ<-2'], len(df), p=[0.5, 0.5]))
-    df.loc[df.is_alive & (df.age_years < 5), 'un_HAZ_category'] = orig.loc[df.is_alive & (df.age_years < 5)]
-    assert df.loc[df.is_alive & (df.age_years < 5), 'un_HAZ_category'].isin(['HAZ<-3', '-3<=HAZ<-2']).all()
+    # Make all the population under 5 stunted / severely stunted
+    alive = sim.people.alive.uids
+    young = alive[sim.demography.age_years[alive] < 5]
+    old = alive[sim.demography.age_years[alive] >= 5]
+    orig = random_stunting(sim, young)
 
     # Run the poll
-    poll.apply(sim.population)
+    st.poll()
 
     # Check that those eligible have moved "down" one level (and those over 5 are still not stunted)
-    assert (df.loc[df.is_alive & (df.age_years < 5) & (orig == '-3<=HAZ<-2'), 'un_HAZ_category'] == 'HAZ<-3').all()
-    assert (df.loc[df.is_alive & (df.age_years < 5) & (orig == 'HAZ<-3'), 'un_HAZ_category'] == 'HAZ<-3').all()
-    assert (df.loc[df.is_alive & (df.age_years >= 5), 'un_HAZ_category'] == 'HAZ>=-2').all()
+    assert (haz(sim, young[orig == '-3<=HAZ<-2']) == 'HAZ<-3').all()
+    assert (haz(sim, young[orig == 'HAZ<-3']) == 'HAZ<-3').all()
+    assert (haz(sim, old) == 'HAZ>=-2').all()
 
 
 def test_routine_assessment_for_chronic_undernutrition_if_stunted_and_correctly_diagnosed(seed):
@@ -227,36 +218,24 @@ def test_routine_assessment_for_chronic_undernutrition_if_stunted_and_correctly_
     popsize = 100
     sim = get_sim(seed)
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=sim.start_date)
-    sim.modules['HealthSystem'].reset_queue()
+    st = initialise(sim)
 
     # Make one person have non-severe stunting
-    df = sim.population.props
     person_id = 0
-    df.loc[person_id, 'age_years'] = 2
-    df.loc[person_id, "un_HAZ_category"] = "-3<=HAZ<-2"
+    person = ss.uids([person_id])
+    sim.demography.age_years[person] = 2
+    st.un_HAZ_category[person] = "-3<=HAZ<-2"
 
     # Make the probability of stunting checking/diagnosis as 1.0
     sim.modules['Stunting'].parameters['prob_stunting_diagnosed_at_generic_appt'] = 1.0
 
-    with sim.population.individual_properties(person_id) as individual_properties:
-        # Subject the person to `do_at_generic_first_appt`
-        sim.modules["Stunting"].do_at_generic_first_appt(
-            person_id=person_id,
-            individual_properties=individual_properties,
-            schedule_hsi_event=sim.modules["HealthSystem"].schedule_hsi_event,
-        )
+    # Subject the person to `do_at_generic_first_appt`
+    st.do_at_generic_first_appt(person, None)
 
-    # Check that there is an HSI scheduled for this person
-    hsi_event_scheduled = [
-        ev
-        for ev in sim.modules["HealthSystem"].find_events_for_person(person_id)
-        if isinstance(ev[1], HSI_Stunting_ComplementaryFeeding)
-    ]
-    assert 1 == len(hsi_event_scheduled)
-    assert sim.date == hsi_event_scheduled[0][0]
-    the_hsi_event = hsi_event_scheduled[0][1]
-    assert person_id == the_hsi_event.target
+    # Check that there is an HSI scheduled for this person, today
+    days = queued(sim, HSI_Stunting_ComplementaryFeeding, person_id)
+    assert 1 == len(days)
+    assert sim.ti == days[0]
 
     # Make probability of treatment success is 1.0 (consumables are available through use of `ignore_cons_constraints`)
     sim.modules['Stunting'].parameters[
@@ -265,29 +244,20 @@ def test_routine_assessment_for_chronic_undernutrition_if_stunted_and_correctly_
         'effectiveness_of_food_supplementation_in_stunting_reduction'] = 1.0
 
     # Run the HSI event
-    the_hsi_event.run(squeeze_factor=0.0)
+    st.feeding.apply(person, np.zeros(1, dtype=int))
 
     # Check that the person is not longer stunted
-    assert df.at[person_id, 'un_HAZ_category'] == 'HAZ>=-2'
+    assert haz(sim, person)[0] == 'HAZ>=-2'
     # Check that there is a follow-up appointment scheduled
-    hsi_event_scheduled_after_first_appt = [
-        ev for ev in sim.modules['HealthSystem'].find_events_for_person(person_id)
-        if isinstance(ev[1], HSI_Stunting_ComplementaryFeeding)
-    ]
-    assert 2 == len(hsi_event_scheduled_after_first_appt)
-    assert (sim.date + pd.DateOffset(months=6)) == hsi_event_scheduled_after_first_appt[
-        1
-    ][0]
-    the_follow_up_hsi_event = hsi_event_scheduled_after_first_appt[1][1]
+    days_after_first_appt = queued(sim, HSI_Stunting_ComplementaryFeeding, person_id)
+    assert 2 == len(days_after_first_appt)
+    assert st.days_from_now(months=6) == days_after_first_appt[1]
 
     # Run the Follow-up HSI event
-    the_follow_up_hsi_event.run(squeeze_factor=0.0)
+    st.feeding.apply(person, np.zeros(1, dtype=int))
 
     # Check that after running the following appointments there are no further appointments scheduled
-    assert hsi_event_scheduled_after_first_appt == [
-        ev for ev in sim.modules['HealthSystem'].find_events_for_person(person_id)
-        if isinstance(ev[1], HSI_Stunting_ComplementaryFeeding)
-    ]
+    assert list(days_after_first_appt) == list(queued(sim, HSI_Stunting_ComplementaryFeeding, person_id))
 
 
 def test_routine_assessment_for_chronic_undernutrition_if_stunted_but_no_checking(seed):
@@ -296,49 +266,28 @@ def test_routine_assessment_for_chronic_undernutrition_if_stunted_but_no_checkin
     popsize = 100
     sim = get_sim(seed)
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=sim.start_date)
-    sim.modules['HealthSystem'].reset_queue()
+    st = initialise(sim)
 
     # Make one person have severe stunting
-    df = sim.population.props
     person_id = 0
-    df.loc[person_id, 'age_years'] = 2
-    df.loc[person_id, "un_HAZ_category"] = "HAZ<-3"
+    person = ss.uids([person_id])
+    sim.demography.age_years[person] = 2
+    st.un_HAZ_category[person] = "HAZ<-3"
 
     # Make the probability of stunting checking/diagnosis as 0.0
     sim.modules['Stunting'].parameters['prob_stunting_diagnosed_at_generic_appt'] = 0.0
 
-    with sim.population.individual_properties(person_id) as individual_properties:
-        # Subject the person to `do_at_generic_first_appt`
-        sim.modules['Stunting'].do_at_generic_first_appt(
-            person_id=person_id,
-            individual_properties=individual_properties,
-            schedule_hsi_event=sim.modules["HealthSystem"].schedule_hsi_event,
-        )
+    # Subject the person to `do_at_generic_first_appt`
+    st.do_at_generic_first_appt(person, None)
 
     # Check that there is no HSI scheduled for this person
-    hsi_event_scheduled = [
-        ev[1]
-        for ev in sim.modules["HealthSystem"].find_events_for_person(person_id)
-        if isinstance(ev[1], HSI_Stunting_ComplementaryFeeding)
-    ]
-    assert 0 == len(hsi_event_scheduled)
+    assert 0 == len(queued(sim, HSI_Stunting_ComplementaryFeeding, person_id))
 
     # Then make the probability of stunting checking/diagnosis 1.0
     # and check the HSI is scheduled for this person
     sim.modules['Stunting'].parameters["prob_stunting_diagnosed_at_generic_appt"] = 1.0
-    with sim.population.individual_properties(person_id) as individual_properties:
-        sim.modules['Stunting'].do_at_generic_first_appt(
-            person_id=person_id,
-            individual_properties=individual_properties,
-            schedule_hsi_event=sim.modules["HealthSystem"].schedule_hsi_event,
-        )
-    hsi_event_scheduled = [
-        ev[1]
-        for ev in sim.modules["HealthSystem"].find_events_for_person(person_id)
-        if isinstance(ev[1], HSI_Stunting_ComplementaryFeeding)
-    ]
-    assert 1 == len(hsi_event_scheduled)
+    st.do_at_generic_first_appt(person, None)
+    assert 1 == len(queued(sim, HSI_Stunting_ComplementaryFeeding, person_id))
 
 
 def test_routine_assessment_for_chronic_undernutrition_if_not_stunted(seed):
@@ -347,29 +296,19 @@ def test_routine_assessment_for_chronic_undernutrition_if_not_stunted(seed):
     popsize = 100
     sim = get_sim(seed)
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=sim.start_date)
-    sim.modules['HealthSystem'].reset_queue()
+    st = initialise(sim)
 
     # Make one person have no stunting
-    df = sim.population.props
     person_id = 0
-    df.loc[person_id, 'age_years'] = 2
-    df.loc[person_id, 'un_HAZ_category'] = 'HAZ>=-2'
-    with sim.population.individual_properties(person_id) as individual_properties:
-        # Subject the person to `do_at_generic_first_appt`
-        sim.modules["Stunting"].do_at_generic_first_appt(
-            person_id=person_id,
-            individual_properties=individual_properties,
-            schedule_hsi_event=sim.modules["HealthSystem"].schedule_hsi_event,
-        )
+    person = ss.uids([person_id])
+    sim.demography.age_years[person] = 2
+    st.un_HAZ_category[person] = 'HAZ>=-2'
+
+    # Subject the person to `do_at_generic_first_appt`
+    st.do_at_generic_first_appt(person, None)
 
     # Check that there is no HSI scheduled for this person
-    hsi_event_scheduled = [
-        ev[1]
-        for ev in sim.modules["HealthSystem"].find_events_for_person(person_id)
-        if isinstance(ev[1], HSI_Stunting_ComplementaryFeeding)
-    ]
-    assert 0 == len(hsi_event_scheduled)
+    assert 0 == len(queued(sim, HSI_Stunting_ComplementaryFeeding, person_id))
 
 
 def test_math_of_incidence_calcs(seed):
@@ -386,40 +325,32 @@ def test_math_of_incidence_calcs(seed):
     params['mean_years_to_1stdev_natural_improvement_in_stunting'] = 1e6
     params['r_progression_severe_stunting_by_agegp'] = [0.0] * len(params['r_progression_severe_stunting_by_agegp'])
 
-    # The population will be entirely composed of children under five not stunted
-    df = sim.population.props
-    df.loc[df.is_alive, 'age_years'] = 2
-    df.loc[df.is_alive, 'age_exact_years'] = 2.0
-    df.loc[df.is_alive, 'un_HAZ_category'] = 'HAZ>=-2'
+    # Initialise Simulation, to run for a year
+    st = initialise(sim, end_date=Date(2011, 1, 1))
 
-    # Initialise Simulation
-    sim.simulate(end_date=sim.start_date)
+    # The population will be entirely composed of children under five (aged 2) not stunted
+    cohort = sim.people.alive.uids
+    sim.demography.date_of_birth[cohort] = -2 * 365.25
+    sim.demography.update_ages()
+    st.un_HAZ_category[cohort] = 'HAZ>=-2'
 
     # Over-write model for annual prob of onset (a fixed value and no risk factors):
-    sim.modules['Stunting'].models.lm_prob_becomes_stunted = LinearModel.multiplicative(
-        Predictor('age_exact_years').when('< 5', annual_prob).otherwise(0.0)
-    )
+    st.prob_becomes_stunted = lambda uids: np.where(sim.people.age[uids] < 5, annual_prob, 0.0)
 
     # Create a comparison simple calculation:
     monthly_risk = 1.0 - np.exp(np.log(1.0 - annual_prob) * (1.0 / 12.0))  # 0.023688424222606752
     x0 = 1.0  # Initial proportion of people not stunted in simple calculation
     x = x0
 
-    # Run polling event once per month for a year
-    # As default behaviour of date_range is to include both start and end dates in range
-    # we use an offset of 11 months so as not to also include date 12 months onwards
-    # closed / inclusive kwarg avoided here to keep compatibility across Pandas versions
-    poll = stunting.StuntingPollingEvent(sim.modules['Stunting'])
-    for date in pd.date_range(Date(2010, 1, 1), sim.date + pd.DateOffset(months=11), freq='MS'):
-        # Do incidence of stunting through the model's polling event
-        sim.date = date
-        poll.apply(sim.population)
-
+    # Run the model for a year, with its polling event once a month
+    sim.run_simulation_to(to_date=Date(2011, 1, 1))
+    for _ in range(12):
         # Do incidence of stunting through the 'simple calculation'
         x = x * (1 - monthly_risk)
 
-    # Compute proportion of person stunted i the model and in the simple calculation
-    prop_model = (df.loc[df.is_alive, 'un_HAZ_category'] == '-3<=HAZ<-2').mean()
+    # Compute proportion of person stunted in the model (among the starting cohort) and in the simple calculation
+    alive = cohort[sim.people.alive[cohort]]
+    prop_model = (haz(sim, alive) == '-3<=HAZ<-2').mean()
     prop_simple = 1.0 - x
 
     # Check that the proportions of persons stunted after one year matches the target of `annual_prob`

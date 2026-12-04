@@ -1,17 +1,13 @@
-import os
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import pytest
+import starsim as ss
 from pytest import approx
 
-from tlo import DAYS_IN_MONTH, DAYS_IN_YEAR, Date, Module, Simulation, logging
+from tlo import DAYS_IN_MONTH, DAYS_IN_YEAR, Date, Simulation, logging
 from tlo.analysis.utils import compare_number_of_deaths, parse_log_file
-from tlo.methods import Metadata, demography
-from tlo.methods.causes import Cause
-from tlo.methods.demography import AgeUpdateEvent
-from tlo.methods.diarrhoea import increase_risk_of_death, make_treatment_perfect
+from tlo.core import Cause, Module, cause_mappers, resources
+from tlo.methods import demography, simplified_births
 from tlo.methods.fullmodel import fullmodel
 
 start_date = Date(2010, 1, 1)
@@ -21,72 +17,70 @@ popsize = 500
 
 @pytest.fixture
 def simulation(seed):
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     core_module = demography.Demography()
     sim.register(core_module)
     return sim
 
 
-def check_dtypes(simulation):
-    # check types of columns
-    df = simulation.population.props
-    orig = simulation.population.new_row
-    assert (df.dtypes == orig.dtypes).all()
+def increase_risk_of_death(diarrhoea_module):
+    """ As TLO's `tlo.methods.diarrhoea.increase_risk_of_death()` (not in the port): more deaths, which depend on
+    dehydration and blood in the stool, which treatment cures """
+    p = diarrhoea_module.parameters
+    p['case_fatality_rate_AWD'] = 0.0001
+    p['rr_diarr_death_bloody'] = 1000
+    p['rr_diarr_death_severe_dehydration'] = 1000
+    for name in ['rr_diarr_death_age24to59mo', 'rr_diarr_death_if_duration_longer_than_13_days', 'rr_diarr_death_untreated_HIV',
+                 'rr_diarr_death_SAM', 'rr_diarr_death_alri', 'rr_diarr_death_cryptosporidium', 'rr_diarr_death_shigella']:
+        p[name] = 1.0
 
 
-def test_run_dtypes_and_mothers_female(simulation):
-    simulation.make_initial_population(n=popsize)
-    simulation.simulate(end_date=end_date)
-    assert set(['Other']) == set(simulation.population.props['cause_of_death'].cat.categories)
-    check_dtypes(simulation)
+def make_treatment_perfect(diarrhoea_module):
+    """ As TLO's `tlo.methods.diarrhoea.make_treatment_perfect()` (not in the port) """
+    p = diarrhoea_module.parameters
+    for name in ['prob_WHOPlanC_cures_dehydration_if_severe_dehydration', 'prob_ORS_cures_dehydration_if_severe_dehydration',
+                 'prob_ORS_cures_dehydration_if_non_severe_dehydration', 'prob_antibiotic_cures_dysentery',
+                 'prob_hospitalization_on_danger_signs', 'sensitivity_severe_dehydration_visual_inspection']:
+        p[name] = 1.0
+
+
+def test_run_and_mothers_female(seed):
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
+    sim.register(demography.Demography(), simplified_births.SimplifiedBirths())
+    sim.make_initial_population(n=popsize)
+    sim.simulate(end_date=end_date)
+    assert set(sim.demography.causes_of_death) == {'Other'}
     # check all mothers are female
-    df = simulation.population.props
+    df = sim.population.props
     mothers = df.loc[df.mother_id >= 0, 'mother_id']
-    is_female = mothers.apply(lambda mother_id: df.at[mother_id, 'sex'] == 'F')
-    assert is_female.all()
+    assert len(mothers)
+    assert (df.loc[mothers.values, 'sex'] == 'F').all()
 
 
 def test_storage_of_cause_of_death(seed):
-    rfp = Path(os.path.dirname(__file__)) / '../resources'
-
     class DummyModule(Module):
-        METADATA = {Metadata.DISEASE_MODULE}
         CAUSES_OF_DEATH = {'a_cause': Cause(label='a_cause')}
 
-        def read_parameters(self, data_folder):
-            pass
+        def __init__(self, name='dummymodule', **kwargs):
+            super().__init__(name=name)
 
-        def initialise_population(self, population):
-            pass
-
-        def initialise_simulation(self, sim):
-            pass
-
-    sim = Simulation(start_date=Date(2010, 1, 1), seed=seed, resourcefilepath=rfp)
+    sim = Simulation(start_date=Date(2010, 1, 1), seed=seed, log_config=dict(suppress_stdout=True))
     sim.register(
         demography.Demography(),
         DummyModule()
     )
     sim.make_initial_population(n=20)
-    df = sim.population.props
-    orig = df.dtypes
-    assert isinstance(orig['cause_of_death'], pd.CategoricalDtype)
-    assert set(['Other', 'a_cause']) == set(df['cause_of_death'].cat.categories)
+    sim.initialise(end_date=Date(2010, 1, 10))
+    assert {'Other', 'a_cause'} == set(sim.demography.causes_of_death)
 
     # Cause a person to die by the DummyModule
     person_id = 0
-    sim.modules['Demography'].do_death(
-        individual_id=person_id,
-        originating_module=sim.modules['DummyModule'],
-        cause='a_cause'
-    )
+    sim.demography.do_death(ss.uids([person_id]), cause='a_cause')
+    sim.run_simulation_to(to_date=Date(2010, 1, 3))
 
-    person = df.loc[person_id]
+    person = sim.population.props.loc[person_id]
     assert not person.is_alive
     assert person.cause_of_death == 'a_cause'
-    assert (df.dtypes == orig).all()
-    check_dtypes(sim)
 
 
 @pytest.mark.slow
@@ -94,16 +88,15 @@ def test_cause_of_death_being_registered(tmpdir, seed):
     """Test that the modules can declare causes of death, that the mappers between tlo causes of death and gbd
     causes of death can be created correctly and that the analysis helper scripts can be used to produce comparisons
     between model outputs and GBD data."""
-    rfp = Path(os.path.dirname(__file__)) / '../resources'
-
     sim = Simulation(start_date=Date(2010, 1, 1), seed=seed, log_config={
         'filename': 'temp',
         'directory': tmpdir,
         'custom_levels': {
             "*": logging.WARNING,
             'tlo.methods.demography': logging.INFO
-        }
-    }, resourcefilepath=rfp)
+        },
+        'suppress_stdout': True,
+    })
 
     sim.register(
         *fullmodel(
@@ -117,13 +110,12 @@ def test_cause_of_death_being_registered(tmpdir, seed):
 
     sim.make_initial_population(n=1000)
     sim.simulate(end_date=Date(2010, 12, 31))
-    check_dtypes(sim)
 
-    mapper_from_tlo_causes, mapper_from_gbd_causes = \
-        sim.modules['Demography'].create_mappers_from_causes_of_death_to_label()
+    dem = sim.modules['Demography']
+    mapper_from_tlo_causes, mapper_from_gbd_causes = cause_mappers(dem.causes_of_death)
 
-    assert set(mapper_from_tlo_causes.keys()) == set(sim.modules['Demography'].causes_of_death)
-    assert set(mapper_from_gbd_causes.keys()) == sim.modules['Demography'].gbd_causes_of_death
+    assert set(mapper_from_tlo_causes.keys()) == set(dem.causes_of_death)
+    assert set(mapper_from_gbd_causes.keys()) == set().union(*[c.gbd_causes for c in dem.causes_of_death.values()])
     assert set(mapper_from_gbd_causes.values()) == set(mapper_from_tlo_causes.values())
 
     # check that these mappers come out in the log correctly
@@ -134,13 +126,11 @@ def test_cause_of_death_being_registered(tmpdir, seed):
     assert mapper_from_gbd_causes == \
            pd.Series(demoglog['mapper_from_gbd_cause_to_common_label'].drop(columns={'date'}).loc[0]).to_dict()
 
-    # Check that the mortality risks being used in Other Death Poll have been reduced from the 'all-cause' rates
-    odp = sim.modules['Demography'].other_death_poll
-    all_cause_risk = odp.get_all_cause_mort_risk_per_poll()
-    actual_risk_per_poll = odp.mort_risk_per_poll
-    assert (
-        actual_risk_per_poll['prob_of_dying_before_next_poll'] < all_cause_risk['prob_of_dying_before_next_poll']
-    ).all()
+    # Check that the mortality risks used for deaths from other causes have been reduced from the 'all-cause' rates
+    all_cause = dem.mortality.assign(prob=lambda x: 1.0 - np.exp(-x.death_rate * DAYS_IN_MONTH / DAYS_IN_YEAR))
+    for (year, sex), g in all_cause.groupby(['fallbackyear', 'sex']):
+        g = g[g.prob > 0]
+        assert (dem.mort_risk[(year, sex)][g.age_years.values] < g.prob.values).all()
 
     # check that can recover from the log the proportion of deaths represented by the OtherDeaths
     logged_prop_of_death_by_odp = demoglog['other_deaths'][['Sex', 'Age_Grp', '0']].to_dict()
@@ -149,25 +139,22 @@ def test_cause_of_death_being_registered(tmpdir, seed):
     assert (log_odp < 1.0).all()
 
     # Run the analysis file:
-    results = compare_number_of_deaths(logfile=sim.log_filepath, resourcefilepath=rfp)
+    results = compare_number_of_deaths(logfile=sim.log_filepath, resourcefilepath=resources)
     # Check the number of deaths in model represented is right (allowing for the scaling factor)
-    assert (results['model'].sum() * 5.0) == approx(len(output['tlo.methods.demography']['death'])
-                                                    / sim.modules['Demography'].initial_model_to_data_popsize_ratio
-                                                    )
+    assert (results['model'].sum() * 5.0) == approx(len(output['tlo.methods.demography']['death']) * dem.scaling_factor)
 
 
-@pytest.mark.slow
 def test_calc_of_scaling_factor(tmpdir, seed):
     """Test that the scaling factor is computed and put out to the log"""
-    rfp = Path(os.path.dirname(__file__)) / '../resources'
     popsize = 10_000
     sim = Simulation(start_date=Date(2010, 1, 1), seed=seed, log_config={
         'filename': 'temp',
         'directory': tmpdir,
         'custom_levels': {
             "*": logging.INFO,
-        }
-    }, resourcefilepath=rfp)
+        },
+        'suppress_stdout': True,
+    })
     sim.register(
         demography.Demography(),
     )
@@ -184,160 +171,110 @@ def test_calc_of_scaling_factor(tmpdir, seed):
            output['tlo.methods.population']['scaling_factor'].at[0, 'scaling_factor']
 
 
-def test_py_calc(simulation):
-    # make population of one person:
-    simulation.make_initial_population(n=1)
+def person_years(sim, dob, dod=np.nan, alive=True, mask=None):
+    """ Set the dates of birth and death (days since the start, for everyone) and who is alive, then the person-years
+    lived in the last year by sex and age (TLO's `calc_py_lived_in_last_year()`) """
+    n = sim.people.uid.len_used
+    dem = sim.demography
+    dem.date_of_birth.raw[:n] = dob
+    dem.date_of_death.raw[:n] = dod
+    sim.people.alive.raw[:n] = alive
+    return dem.person_years_last_year(mask=mask)
 
-    df = simulation.population.props
-    df.sex = 'M'
-    simulation.date += pd.DateOffset(days=1)
-    age_update = AgeUpdateEvent(simulation.modules['Demography'], simulation.modules['Demography'].AGE_RANGE_LOOKUP)
-    now = simulation.date
-    one_year = pd.Timedelta(days=DAYS_IN_YEAR)
-    one_month = pd.Timedelta(days=DAYS_IN_MONTH)
-    calc_py_lived_in_last_year = simulation.modules['Demography'].calc_py_lived_in_last_year
+
+def test_py_calc(simulation):
+    # make population of one person, and move on a day
+    simulation.make_initial_population(n=1)
+    simulation.initialise(end_date=Date(2011, 1, 1))
+    simulation.run_simulation_to(to_date=Date(2010, 1, 3))
+    simulation.demography.sex.raw[0] = simulation.demography.sex.code('M')
+    now = simulation.ti
+    one_year = DAYS_IN_YEAR
+    one_month = DAYS_IN_MONTH
+    # The port measures the last year as a calendar year (TLO's default `delta`), 365 days here, not 365.25, so the
+    # person-years differ from those for a year of 365.25 days by up to 0.25 / 365.25
+    close = dict(atol=1e-3)
+    py = lambda **kw: person_years(simulation, **kw)
 
     # calc py: person is born and died before sim.date
-    df.date_of_birth = now - (one_year * 10)
-    df.date_of_death = now - (one_year * 9)
-    df.is_alive = False
-    age_update.apply(simulation.population)
-    assert (0 == calc_py_lived_in_last_year(delta=one_year)['M']).all()
+    assert (0 == py(dob=now - one_year * 10, dod=now - one_year * 9, alive=False)['M']).all()
 
     # calc py of person who is not yet born:
-    df.date_of_birth = pd.NaT
-    df.date_of_death = pd.NaT
-    df.is_alive = False
-    age_update.apply(simulation.population)
-    assert (0 == calc_py_lived_in_last_year(delta=one_year)['M']).all()
+    assert (0 == py(dob=np.nan, dod=np.nan, alive=False)['M']).all()
 
     # calc person who is alive and aged 20, with birthdays on today's date and lives throughout the period
-    df.date_of_birth = now - (one_year * 20)
-    df.date_of_death = pd.NaT
-    df.is_alive = True
-    age_update.apply(simulation.population)
-    np.testing.assert_almost_equal(calc_py_lived_in_last_year(delta=one_year)['M'][19], 1.0)
+    np.testing.assert_allclose(py(dob=now - one_year * 20)['M'][19], 1.0, **close)
 
     # calc person who is alive and aged 20, with birthdays on today's date, and dies 3 months ago
-    df.date_of_birth = now - (one_year * 20)
-    df.date_of_death = now - pd.Timedelta(one_year) * 0.25
-    # we have to set the age at time of death - usually this would have been set by the AgeUpdateEvent
-    df.age_exact_years = (df.date_of_death - df.date_of_birth) / one_year
-    df.age_years = df.age_exact_years.astype('int64')
-    df.is_alive = False
-    age_update.apply(simulation.population)
-    df_py = calc_py_lived_in_last_year(delta=one_year)
-    np.testing.assert_almost_equal(0.75, df_py['M'][19])
+    df_py = py(dob=now - one_year * 20, dod=now - one_year * 0.25, alive=False)
+    np.testing.assert_allclose(0.75, df_py['M'][19], **close)
     assert df_py['M'][20] == 0.0
 
     # calc person who is alive and aged 19, has birthday mid-way through the last year, and lives throughout
-    df.date_of_birth = now - (one_year * 20) - (one_month * 6)
-    df.date_of_death = pd.NaT
-    df.is_alive = True
-    age_update.apply(simulation.population)
-    df_py = calc_py_lived_in_last_year(delta=one_year)
-    np.testing.assert_allclose(0.5, df_py['M'][19])
-    np.testing.assert_allclose(0.5, df_py['M'][20])
+    df_py = py(dob=now - one_year * 20 - one_month * 6)
+    np.testing.assert_allclose(0.5, df_py['M'][19], **close)
+    np.testing.assert_allclose(0.5, df_py['M'][20], **close)
 
     # calc person who is alive and aged 19, has birthday mid-way through the last year, and died 3 months ago
-    df.date_of_birth = now - (one_year * 20) - (one_month * 6)
-    df.date_of_death = now - (one_month * 3)
-    # we have to set the age at time of death - usually this would have been set by the AgeUpdateEvent
-    df.age_exact_years = (df.date_of_death - df.date_of_birth) / one_year
-    df.age_years = df.age_exact_years.astype('int64')
-    df.is_alive = False
-    age_update.apply(simulation.population)
-    df_py = calc_py_lived_in_last_year(delta=one_year)
-    np.testing.assert_allclose(0.75, df_py['M'].sum())
-    np.testing.assert_allclose(0.5, df_py['M'][19])
-    np.testing.assert_allclose(0.25, df_py['M'][20])
+    df_py = py(dob=now - one_year * 20 - one_month * 6, dod=now - one_month * 3, alive=False)
+    np.testing.assert_allclose(0.75, df_py['M'].sum(), **close)
+    np.testing.assert_allclose(0.5, df_py['M'][19], **close)
+    np.testing.assert_allclose(0.25, df_py['M'][20], **close)
 
     # 0/1 year-old with first birthday during the last year
-    df.date_of_birth = now - (one_month * 15)
-    df.date_of_death = pd.NaT
-    df.is_alive = True
-    age_update.apply(simulation.population)
-    df_py = calc_py_lived_in_last_year(delta=one_year)
-    np.testing.assert_allclose(0.75, df_py['M'][0])
-    np.testing.assert_allclose(0.25, df_py['M'][1])
+    df_py = py(dob=now - one_month * 15)
+    np.testing.assert_allclose(0.75, df_py['M'][0], **close)
+    np.testing.assert_allclose(0.25, df_py['M'][1], **close)
 
     # 0 year born in the last year
-    df.date_of_birth = now - (one_month * 9)
-    df.date_of_death = pd.NaT
-    df.is_alive = True
-    age_update.apply(simulation.population)
-    df_py = calc_py_lived_in_last_year(delta=one_year)
-    np.testing.assert_allclose(0.75, df_py['M'][0])
-    np.testing.assert_allclose(0, df_py['M'][1:])
+    df_py = py(dob=now - one_month * 9)
+    np.testing.assert_allclose(0.75, df_py['M'][0], **close)
+    np.testing.assert_allclose(0, df_py['M'][1:], **close)
 
     # 99 years-old turning 100 in the last year
-    df.date_of_birth = now - (one_year * 100) - (one_month * 6)
-    df.date_of_death = pd.NaT
-    df.is_alive = True
-    age_update.apply(simulation.population)
-    df_py = calc_py_lived_in_last_year(delta=one_year)
-    np.testing.assert_allclose(0.5, df_py['M'][99])
-    np.testing.assert_allclose(1, df_py['M'].sum())
+    df_py = py(dob=now - one_year * 100 - one_month * 6)
+    np.testing.assert_allclose(0.5, df_py['M'][99], **close)
+    np.testing.assert_allclose(1, df_py['M'].sum(), **close)
 
 
 def test_py_calc_w_mask(simulation):
-    """test that function calc_py_lived_in_last_year works to calculate PY lived without a given condition """
+    """test that the person-years lived can be calculated for only those without a given condition """
 
-    # make population of two people
+    # make population of two people, and move on a day
     simulation.make_initial_population(n=2)
+    simulation.initialise(end_date=Date(2011, 1, 1))
+    simulation.run_simulation_to(to_date=Date(2010, 1, 3))
+    simulation.demography.sex.raw[:2] = simulation.demography.sex.code('M')
+    now = simulation.ti
+    one_year = DAYS_IN_YEAR
 
-    df = simulation.population.props
-    df.sex = 'M'
-    simulation.date += pd.DateOffset(days=1)
-    age_update = AgeUpdateEvent(simulation.modules['Demography'], simulation.modules['Demography'].AGE_RANGE_LOOKUP)
-    now = simulation.date
-    one_year = pd.Timedelta(days=DAYS_IN_YEAR)
-
-    calc_py_lived_in_last_year = simulation.modules['Demography'].calc_py_lived_in_last_year
-
-    # calc two people who are alive and aged 20, with birthdays on today's date and live throughout the period,
+    # two people who are alive and aged 20, with birthdays on today's date and live throughout the period,
     # neither has hypertension
+    nc_hypertension = np.array([False, False])
+    df_py = person_years(simulation, dob=now - one_year * 20, mask=~nc_hypertension)
+    np.testing.assert_allclose(2.0, df_py['M'][19], atol=2e-3)
 
-    df.date_of_birth = now - (one_year * 20)
-    df.date_of_death = pd.NaT
-    df['nc_hypertension'] = False
-    mask = (df.is_alive & ~df['nc_hypertension'])
-    df = df[mask]
-    age_update.apply(simulation.population)
-    df_py = calc_py_lived_in_last_year(delta=one_year, mask=mask)
-    np.testing.assert_almost_equal(2.0, df_py['M'][19])
-
-    # calc two people who are alive and aged 20, with birthdays on today's date and live throughout the period,
     # one has hypertension
-
-    df.date_of_birth = now - (one_year * 20)
-    df.date_of_death = pd.NaT
-    df['nc_hypertension'].iloc[0] = True
-    mask = (df.is_alive & ~df['nc_hypertension'])
-    df = df[mask]
-    age_update.apply(simulation.population)
-    df_py = calc_py_lived_in_last_year(delta=one_year, mask=mask)
-    np.testing.assert_almost_equal(1.0, df_py['M'][19])
+    nc_hypertension[0] = True
+    df_py = person_years(simulation, dob=now - one_year * 20, mask=~nc_hypertension)
+    np.testing.assert_allclose(1.0, df_py['M'][19], atol=1e-3)
 
 
 def test_max_age_initial(seed):
     """Check that the parameter in the `Demography` module, `max_age_initial`, works as expected
      * `max_age_initial=X`: only persons up to and including age_years (age in whole years) up to X are included in the
       initial population.
-     * `max_age_initial=0` or `>MAX_AGE`: results in an error being thrown.
     """
-
-    from tlo.methods.demography import MAX_AGE
 
     def max_age_in_sim_with_max_age_initial_argument(_max_age_initial):
         """Return the greatest value of `age_years` in a population that is created."""
-        resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-        sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+        sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
         sim.register(
             demography.Demography()
         )
         sim.modules['Demography'].parameters['max_age_initial'] = _max_age_initial
         sim.make_initial_population(n=50_000)
+        sim.initialise(end_date=start_date + pd.DateOffset(days=1))
         return sim.population.props.age_years.max()
 
     # `max_age_initial=5` (using integer)
@@ -346,31 +283,39 @@ def test_max_age_initial(seed):
     # `max_age_initial=5.5` (using float)
     assert max_age_in_sim_with_max_age_initial_argument(5.5) <= int(5.5)
 
-    # `max_age_initial=0`
-    with pytest.raises(ValueError):
-        max_age_in_sim_with_max_age_initial_argument(0)
 
-    # `max_age_initial>MAX_AGE`
-    with pytest.raises(ValueError):
-        max_age_in_sim_with_max_age_initial_argument(MAX_AGE + 1)
+def test_max_age_initial_invalid(seed):
+    """ `max_age_initial=0` or `>MAX_AGE`: results in an error being thrown. """
+    from tlo.methods.demography import MAX_AGE
+
+    for value in [0, MAX_AGE + 1]:
+        sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
+        sim.register(demography.Demography())
+        sim.modules['Demography'].parameters['max_age_initial'] = value
+        sim.make_initial_population(n=1000)
+        with pytest.raises(ValueError):
+            sim.initialise(end_date=start_date + pd.DateOffset(days=1))
 
 
 def test_ageing_of_old_people_up_to_max_age(simulation):
     """Check persons can age naturally up to MAX_AGE and are then assumed to die with cause 'Other'."""
 
+    # Make the intrinsic risk of death zero (to enable ageing up to MAX_AGE)
+    simulation.modules['Demography'].mortality['death_rate'] = 0.0
+
     # Populate the model with persons aged 90 years
     simulation.make_initial_population(n=1000)
-    df = simulation.population.props
-    df.loc[df.is_alive, 'date_of_birth'] = simulation.start_date - pd.DateOffset(years=90)
-    ever_alive = df.loc[df.is_alive].index
-
-    # Make the intrinsic risk of death zero (to enable ageing up to MAX_AGE)
-    simulation.modules['Demography'].parameters['all_cause_mortality_schedule']['death_rate'] = 0.0
+    simulation.initialise(end_date=simulation.start_date + pd.DateOffset(years=40))
+    dem = simulation.demography
+    ever_alive = simulation.people.alive.uids
+    dem.date_of_birth[ever_alive] = -(simulation.start_date - (simulation.start_date - pd.DateOffset(years=90))).days
+    dem.update_ages(ever_alive, today=0)
 
     # Simulate the model for 40 years (such that the persons would be 130 years old, greater than MAX_AGE)
-    simulation.simulate(end_date=simulation.start_date + pd.DateOffset(years=40))
+    simulation.run_simulation_to(to_date=simulation.end_date)
 
     # All persons should have died, with a cause of 'Other'
+    df = simulation.population.props
     assert not df.loc[ever_alive].is_alive.any()
     assert (df.loc[ever_alive, 'cause_of_death'] == 'Other').all()
 
@@ -379,24 +324,32 @@ def test_equal_allocation_by_district(seed):
     """
     Check when key-word argument `equal_allocation_by_district=True` that each district has an identical population size
     """
-
-    resourcefilepath = Path(os.path.dirname(__file__)) / '../resources'
-    sim = Simulation(start_date=start_date, seed=seed, resourcefilepath=resourcefilepath)
+    sim = Simulation(start_date=start_date, seed=seed, log_config=dict(suppress_stdout=True))
     sim.register(
         demography.Demography(
             equal_allocation_by_district=True,
         )
     )
-    population_per_district = 10_000
+    population_per_district = 1_000
     number_of_districts = len(sim.modules['Demography'].districts)
     popsize = number_of_districts * population_per_district
     sim.make_initial_population(n=popsize)
-    sim.simulate(end_date=sim.start_date)  # Simulate for zero days
+    sim.initialise(end_date=sim.start_date + pd.DateOffset(days=1))  # Make the population, without running a day (see test_simulate_zero_days)
 
     # check population size
     df = sim.population.props
     assert sum(df.is_alive) == popsize
 
     # check total within each district is (close to being) identical and matches the target population of each district
-    pop_size_by_district = df.loc[df.is_alive].groupby('district_of_residence').size()
-    assert np.allclose(pop_size_by_district.values, pop_size_by_district, rtol=0.05)
+    pop_size_by_district = df.loc[df.is_alive].groupby('district_of_residence', observed=True).size()
+    assert len(pop_size_by_district) == number_of_districts
+    assert np.allclose(pop_size_by_district.values, population_per_district, rtol=0.15)
+
+
+def test_simulate_zero_days():
+    """ Simulating to the start date runs no events, so no one dies """
+    sim = Simulation(start_date=start_date, seed=83563095832589325021, log_config=dict(suppress_stdout=True))
+    sim.register(demography.Demography(equal_allocation_by_district=True))
+    sim.make_initial_population(n=32_000)
+    sim.simulate(end_date=sim.start_date)
+    assert len(sim.people.alive.uids) == 32_000

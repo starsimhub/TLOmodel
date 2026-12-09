@@ -76,8 +76,7 @@ class OesophagealCancer(Cancer):
     def symptom_probs(self, alive):
         p = self.pars
         r = p.r_dysphagia_stage1
-        # TLO bug (kept to match TLO): high-grade dysplasia is spelt 'high_grade_dysplaisa', so it never gives dysphagia; fix: rr_dysphagia_high_grade_dysp * r
-        return dict(dysphagia=self.by_stage(alive, [0.0, p.rr_dysphagia_low_grade_dysp * r, 0.0, r, p.rr_dysphagia_stage2 * r,
+        return dict(dysphagia=self.by_stage(alive, [0.0, p.rr_dysphagia_low_grade_dysp * r, p.rr_dysphagia_high_grade_dysp * r, r, p.rr_dysphagia_stage2 * r,
                                                     p.rr_dysphagia_stage3 * r, p.rr_dysphagia_stage4 * r]))
 
     def register_dx_tests(self, dx):

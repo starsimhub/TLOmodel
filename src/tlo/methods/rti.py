@@ -589,9 +589,7 @@ class RTI(Module):
         iss = self.rt_ISS_score[uids]
         prob = np.select([(iss >= 5) & (iss <= 9), (iss >= 10) & (iss <= 15), (iss >= 16) & (iss <= 24), (iss >= 25) & (iss <= 35)],
                          [p.prob_death_iss_less_than_9, p.prob_death_iss_10_15, p.prob_death_iss_16_24, p.prob_death_iss_25_35], 0.0)
-        # TLO bug (kept to match TLO): the last band is ISS 25-75, not 36-75, so ISS 25-35 have two chances with the same draw (and
-        # those dying in both are logged twice); fix: range(36, 76)
-        n_deaths = (r < prob).astype(int) + ((iss >= 25) & (iss <= 75) & (r < p.prob_death_iss_35_plus))
+        n_deaths = (r < prob).astype(int) + ((iss >= 36) & (iss <= 75) & (r < p.prob_death_iss_35_plus))
         dies = uids[n_deaths > 0]
         # TLO bug (kept to match TLO): the event also runs for those who have since died of something else; fix: the living only
         self.rt_post_med_death[dies] = True

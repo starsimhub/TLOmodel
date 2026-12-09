@@ -71,13 +71,12 @@ class CervicalCancer(Cancer):
         return arr[uids] if arr is not None else np.zeros(len(uids), dtype=bool)
 
     def hiv_unsuppressed(self, uids):
-        """ HIV that isn't virally suppressed (TLO: hv_art 'not', or 'on_not_vl_suppressed') """
+        """ HIV that isn't virally suppressed (TLO: hv_art 'not', or 'on_not_VL_suppressed') """
         props = props_of(self.sim)
         if 'hv_art' not in props:
             return np.zeros(len(uids), dtype=bool)
         art = props['hv_art']
-        # TLO bug (kept to match TLO): HIV's category is 'on_not_VL_suppressed', so 'on_not_vl_suppressed' matches nobody; fix: that spelling
-        return props['hv_inf'][uids] & (art[uids] == art.code('not'))
+        return props['hv_inf'][uids] & ((art[uids] == art.code('not')) | (art[uids] == art.code('on_not_VL_suppressed')))
 
     def va_hpv(self, uids):
         epi = self.sim.custom.get('epi')

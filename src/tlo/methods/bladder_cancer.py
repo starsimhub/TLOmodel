@@ -7,6 +7,7 @@ from tlo import logging
 
 from tlo.methods.cancers import Cancer, Investigation, PalliativeCare, PostTreatmentCheck, StartTreatment
 from tlo.core import Cause, resources
+from tlo.lm import props_of
 from tlo.methods.dxmanager import DxTest
 from tlo.methods.symptommanager import Symptom
 
@@ -17,7 +18,7 @@ logger.setLevel(logging.INFO)
 
 
 class BladderCancer(Cancer):
-    """ Bladder cancer, polled every month (Schisto, which raises the risk, isn't ported, so isn't used) """
+    """ Bladder cancer, polled every month (heavy S. haematobium infection, if Schisto is present, raises the risk) """
     INIT_DEPENDENCIES = {'Demography', 'HealthSystem', 'Lifestyle', 'SymptomManager'}
     OPTIONAL_INIT_DEPENDENCIES = {'HealthBurden', 'Schisto'}
     CAUSES_OF_DEATH = {'BladderCancer': Cause('Cancer (Bladder)', 'Bladder cancer')}
@@ -56,14 +57,21 @@ class BladderCancer(Cancer):
         p = self.pars
         return self.age_bands(uids, [(30, 49, p.rp_bladder_cancer_age3049), (50, 69, p.rp_bladder_cancer_age5069), (70, 120, p.rp_bladder_cancer_agege70), (0, 14, 0.0)])
 
+    def schisto_effect(self, uids):
+        """ The relative risk of heavy S. haematobium infection (1 without Schisto) """
+        sh = props_of(self.sim).get('ss_sh_infection_status')
+        return 1.0 if sh is None else np.where(sh[uids] == sh.code('Heavy-infection'), self.pars.rp_bladder_cancer_schisto_h, 1.0)
+
     def init_prob(self, alive):
         p = self.pars
-        return sum(p.init_prop_bladder_cancer_stage) * np.where(self.sim.lifestyle.li_tob[alive], p.rp_bladder_cancer_tobacco, 1) * self.age_effect(alive)
+        return (sum(p.init_prop_bladder_cancer_stage) * np.where(self.sim.lifestyle.li_tob[alive], p.rp_bladder_cancer_tobacco, 1) * self.age_effect(alive)
+                * self.schisto_effect(alive))
 
     def onset_prob(self, alive):
         p = self.pars
         # TLO bug (kept to match TLO): onset uses the relative prevalences by age (rp_bladder_cancer_age*), not the rate ratios rr_tis_t1_bladder_cancer_none_age*
-        return p.r_tis_t1_bladder_cancer_none * self.age_effect(alive) * np.where(self.sim.lifestyle.li_tob[alive], p.rr_tis_t1_bladder_cancer_none_tobacco, 1)
+        return (p.r_tis_t1_bladder_cancer_none * self.age_effect(alive) * np.where(self.sim.lifestyle.li_tob[alive], p.rr_tis_t1_bladder_cancer_none_tobacco, 1)
+                * self.schisto_effect(alive))
 
     def symptom_probs(self, alive):
         p = self.pars

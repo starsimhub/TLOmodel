@@ -94,7 +94,7 @@ class HealthSeekingBehaviour(Module):
         odds[region == d.region_of_residence.code('Central')] *= p[f'odds_ratio_{group}_region_Central']
         odds[region == d.region_of_residence.code('Southern')] *= p[f'odds_ratio_{group}_region_Southern']
         wealth = ls.li_wealth[uids]
-        odds[(wealth == ls.li_wealth.code(4)) | (wealth == ls.li_wealth.code(5))] *= p[f'odds_ratio_{group}_wealth_higher']
+        odds[(wealth == ls.li_wealth.code(1)) | (wealth == ls.li_wealth.code(2))] *= p[f'odds_ratio_{group}_wealth_higher']
         sm = self.sim.symptommanager
         for s in symptoms:
             odds[sm.has(uids, s)] *= sm.symptoms[s].odds_ratio[group]

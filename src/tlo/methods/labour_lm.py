@@ -217,7 +217,7 @@ def predict_probability_delivery_at_home(m, uids, **ext):
     wealth = P['li_wealth'][uids]
     for k in [1, 2, 3, 4]:
         times(r, wealth == k, p[f'rrr_hb_delivery_wealth_{k}'])
-    times(r, P['li_mar_stat'][uids] == 3, p['rrr_hb_delivery_married'])
+    times(r, P['li_mar_stat'][uids] == 2, p['rrr_hb_delivery_married'])
     return r / (1 + r)
 
 
@@ -229,7 +229,6 @@ def predict_postnatal_check(m, uids, mode_of_delivery=None, delivery_setting=Non
     times(r, (age > 29) & (age < 36), p['or_pnc_age_30_35'])
     times(r, age >= 36, p['or_pnc_age_>35'])
     times(r, ~P['li_urban'][uids], p['or_pnc_rural'])
-    times(r, P['li_wealth'][uids] == 1, p['or_pnc_wealth_level_1'])
     times(r, P['la_parity'][uids] > 4, p['or_pnc_parity_>4'])
     times(r, P['ac_total_anc_visits_current_pregnancy'][uids] > 3, p['or_pnc_anc4+'])
     times(r, np.asarray(mode_of_delivery) == 'caesarean_section', p['or_pnc_caesarean_delivery'])

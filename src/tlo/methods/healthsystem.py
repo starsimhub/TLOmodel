@@ -709,7 +709,11 @@ class HealthSystem(Module):
             considered = cant & (e.priority <= self.lowest_priority_considered) if self.mode == 2 else cant
             keep = hsi.did_not_run(e.uids[considered], e.info[considered]) if considered.any() else None
             if keep is not None:
-                cant[np.flatnonzero(considered)[~np.asarray(keep, dtype=bool)]] = False
+                dropped = np.zeros(len(cant), dtype=bool)
+                dropped[np.flatnonzero(considered)[~np.asarray(keep, dtype=bool)]] = True
+                cant &= ~dropped
+                if self.mode == 2: # Not rescheduled, so they will never run: logged as such (as TLO)
+                    self.record_never_ran(hsi, e, dropped)
             held.append((e, cant))
             self.log_hsi(hsi, e.uids[cant], e.level, e.facility[cant], [hsi.FOOTPRINTS[f] for f in e.footprint[cant]], False, e.priority[cant])
         uids, info = e.uids[ok], e.info[ok]

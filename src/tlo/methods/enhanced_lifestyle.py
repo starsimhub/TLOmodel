@@ -181,8 +181,7 @@ class Lifestyle(Module):
             li_unimproved_sanitation=rural('unimproved_sanitation', 'init_or_unimproved_sanitation_rural'),
             li_no_clean_drinking_water=rural('no_clean_drinking_water', 'init_or_no_clean_drinking_water_rural'),
             li_wood_burn_stove=rural('wood_burn_stove', 'init_or_wood_burn_stove_rural'),
-            # TLO bug (kept to match TLO): the baseline odds are 1/(1-p) rather than p/(1-p); fix: odds(init_p_no_access_handwashing_wealth1)
-            li_no_access_handwashing=LinearModel(LOGISTIC, 1 / (1 - p.init_p_no_access_handwashing_wealth1),
+            li_no_access_handwashing=LinearModel(LOGISTIC, odds(p.init_p_no_access_handwashing_wealth1),
                                                  by_wealth(lambda w: p.init_or_no_access_handwashing_per_lower_wealth ** (w - 1))),
             li_high_salt=rural('high_salt', 'init_or_high_salt_rural'),
             li_high_sugar=LinearModel(ADDITIVE, p.init_p_high_sugar),
@@ -200,8 +199,7 @@ class Lifestyle(Module):
                            Predictor('age_years').when('.between(30, 50, inclusive="right")', p.init_or_higher_bmi_age3049 ** power)
                                                  .when('>= 50', p.init_or_higher_bmi_agege50 ** power),
                            Predictor('li_tob').when(True, p.init_or_higher_bmi_tob ** power),
-                           # TLO bug (kept to match TLO): wealth levels 2-5 take the odds ratio to the power 2-5, not 1-4; fix: w - 1
-                           by_wealth(lambda w: (p.init_or_higher_bmi_per_higher_wealth_level ** (w if w > 1 else 0)) ** power))
+                           by_wealth(lambda w: (p.init_or_higher_bmi_per_higher_wealth_level ** (w - 1)) ** power))
 
     def init_education(self, uids, lms):
         """ Education level (none, primary, secondary) from two linear models, then who is in school, as TLO's `EduPropertyInitialiser` """
@@ -287,8 +285,8 @@ class Lifestyle(Module):
         self.li_low_ex[uids] = np.where(low_ex, u >= r_stop, (age >= 15) & (u < r_start))
 
         tob = self.li_tob[uids]
-        # TLO bug (kept to match TLO): `(df.sex == 'M') & df.age_years >= 40` selects nobody, so rr_tob_agege40 never applies; fix: also multiply by it for men 40+
-        r_start = p.r_tob * np.where(~female & (age >= 20) & (age < 40), p.rr_tob_age2039, 1) * np.where(female, p.rr_tob_f, 1) * p.rr_tob_wealth ** (wealth - 1)
+        r_start = (p.r_tob * np.where(~female & (age >= 20) & (age < 40), p.rr_tob_age2039, 1) * np.where(~female & (age >= 40), p.rr_tob_agege40, 1)
+                   * np.where(female, p.rr_tob_f, 1) * p.rr_tob_wealth ** (wealth - 1))
         r_stop = p.r_not_tob * np.where(campaign['quit_smoking'], p.rr_not_tob_pop_advice_tobacco, 1)
         u = R.tob.rvs(uids)
         self.li_tob[uids] = np.where(tob, u >= r_stop, (age >= 15) & (u < r_start))
@@ -321,8 +319,7 @@ class Lifestyle(Module):
 
         # High salt and sugar
         salt = self.li_high_salt[uids]
-        # TLO bug (kept to match TLO): rr_high_salt_rural multiplies the rate for urban people; fix: for rural
-        r_start = p.r_high_salt_urban * np.where(urban, p.rr_high_salt_rural, 1)
+        r_start = p.r_high_salt_urban * np.where(urban, 1, p.rr_high_salt_rural)
         r_stop = p.r_not_high_salt * np.where(campaign['salt_reduction'], p.rr_not_high_salt_pop_advice_salt, 1)
         u = R.high_salt.rvs(uids)
         self.li_high_salt[uids] = np.where(salt, u >= r_stop, u < r_start)
@@ -337,13 +334,11 @@ class Lifestyle(Module):
         bmi = self.li_bmi[uids]
         new = np.where((exact >= 15) & (exact < 15.25), 2, bmi)
         tob = self.li_tob[uids]
-        # TLO bug (kept to match TLO): wealth levels 2-5 take rr_higher_bmi_per_higher_wealth to the power 2-5, not 1-4; fix: wealth - 1
         r_up = (p.r_higher_bmi * np.where(urban, p.rr_higher_bmi_urban, 1) * np.where(female, p.rr_higher_bmi_f, 1)
                 * np.where((age >= 30) & (age <= 49), p.rr_higher_bmi_age3049, 1) * np.where(age >= 50, p.rr_higher_bmi_agege50, 1)
-                * np.where(tob, p.rr_higher_bmi_tob, 1) * p.rr_higher_bmi_per_higher_wealth ** np.where(wealth > 1, wealth, 0)
+                * np.where(tob, p.rr_higher_bmi_tob, 1) * p.rr_higher_bmi_per_higher_wealth ** (wealth - 1)
                 * np.where(sugar, p.rr_higher_bmi_high_sugar, 1))
-        # TLO bug (kept to match TLO): rr_lower_bmi_tob multiplies the rate for urban people, not tobacco users; fix: np.where(tob, ...)
-        r_down = p.r_lower_bmi * np.where(urban, p.rr_lower_bmi_tob, 1) * np.where(campaign['weight_reduction'], p.rr_lower_bmi_pop_advice_weight, 1)
+        r_down = p.r_lower_bmi * np.where(tob, p.rr_lower_bmi_tob, 1) * np.where(campaign['weight_reduction'], p.rr_lower_bmi_pop_advice_weight, 1)
         up = (age >= 15) & (bmi >= 1) & (bmi <= 4) & (R.bmi_up.rvs(uids) < r_up)
         down = (age >= 15) & (bmi >= 3) & (R.bmi_down.rvs(uids) < r_down)
         self.li_bmi[uids] = new + up - down

@@ -340,7 +340,7 @@ class Hiv(Module):
         p = self.pars
         ls = self.sim.lifestyle
         rr = np.where(ls.li_urban[uids], 1.0, p.rr_rural)
-        rr *= np.array([1.0, p.rr_windex_poorer, p.rr_windex_middle, p.rr_windex_richer, p.rr_windex_richest, 1.0])[ls.li_wealth.index(uids)]
+        rr *= np.array([p.rr_windex_richest, p.rr_windex_richer, p.rr_windex_middle, p.rr_windex_poorer, 1.0, 1.0])[ls.li_wealth.index(uids)]
         rr *= np.array([1.0, p.rr_edlevel_primary, p.rr_edlevel_secondary, 1.0])[ls.li_ed_lev.index(uids)]
         return rr
 
@@ -442,7 +442,9 @@ class Hiv(Module):
         rr *= np.where(self.hv_is_on_prep_inj[uids], 1 - p.proportion_reduction_in_risk_of_hiv_aq_if_on_inj_prep, 1.0)
         rr *= self.rr_place_wealth_education(uids)
         rr *= np.where(self.hv_behaviour_change[uids], p.rr_behaviour_change, 1.0)
-        # TLO bug (kept to match TLO): rr_schisto is for women with ss_sh_infection_status == "High-infection", which isn't one of its categories, so it never applies; fix: rr *= np.where((schisto.ss_sh_infection_status[uids] == 'Heavy-infection') & female, p.rr_schisto, 1.0)
+        sh = props_of(self.sim).get('ss_sh_infection_status') # From Schisto, if present
+        if sh is not None:
+            rr *= np.where((sh[uids] == sh.code('Heavy-infection')) & female, p.rr_schisto, 1.0)
         return rr
 
     def days_to_aids(self, uids):
@@ -1319,9 +1321,7 @@ class HSI_Hiv_EndOfLifeCare(OnePassHSI):
         return out
 
     def run(self, uids, info):
-        # TLO bug (kept to match TLO): meant to skip those virally suppressed, but compares with a status that doesn't
-        # exist ('virally_suppressed'), so no one is skipped; fix: hv_art == 'on_VL_suppressed'
-        return None
+        return None # TLO returns a blank footprint for those virally suppressed, which is this HSI's footprint anyway
 
 
 class DummyHivModule(Module):

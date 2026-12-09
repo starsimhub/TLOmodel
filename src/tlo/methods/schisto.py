@@ -64,14 +64,19 @@ class Schisto(Module):
         self.update_pars(**kwargs)
         p = self.pars
         assert p.scaleup_WASH in ['pause', 'continue', 'scaleup']
-        self.SYMPTOMS = [Symptom('schisto_low', odds_ratio_health_seeking_in_children=p.odds_ratio_health_seeking_children_schisto_low,
-                                 odds_ratio_health_seeking_in_adults=p.odds_ratio_health_seeking_adults_schisto_low)] + [Symptom(s) for s in SYMPTOMS[1:]]
+        assert 0 <= p.prob_referral_for_schisto_testing <= 1 and p.odds_ratio_health_seeking_schisto_heavy >= 0 and p.minimum_days_between_treatment_and_retesting >= 0
+        # Low and moderate infections are assumed too mild to prompt care-seeking
+        heavy = p.odds_ratio_health_seeking_schisto_heavy
+        self.SYMPTOMS = [Symptom(s, odds_ratio_health_seeking_in_children=heavy, odds_ratio_health_seeking_in_adults=heavy) if s.endswith('_heavy')
+                         else Symptom(s, no_healthcareseeking_in_children=True, no_healthcareseeking_in_adults=True) for s in SYMPTOMS]
         self.age_groups = {'Infant': (p.infant_min_age, p.infant_max_age), 'PSAC': (p.psac_min_age, p.psac_max_age),
                            'SAC': (p.sac_min_age, p.sac_max_age), 'Adults': (p.adults_min_age, p.adults_max_age)}
         self.age_group_of = np.full(int(p.adults_max_age) + 1, -1) # Age in years -> index into AGE_GROUPS (TLO's age_group_mapper)
         for i, (lo, hi) in enumerate(self.age_groups.values()):
             self.age_group_of[int(lo):int(hi) + 1] = i
-        states = [ss.IntArr('ss_MDA_treatment_counter', default=0, label='MDA treatments received since the last yearly log')]
+        states = [ss.IntArr('ss_MDA_treatment_counter', default=0, label='MDA treatments received since the last yearly log'),
+                  ss.BoolArr('ss_diagnostic_pathway_pending', default=False, label='Schisto testing or treatment is pending'),
+                  ss.FloatArr('ss_date_last_pzq_treatment', label='Day of the last praziquantel treatment, including MDA')]
         for pre in SPECIES.values():
             states += [ss.CatArr(f'ss_{pre}_infection_status', STATUSES, default='Non-infected'),
                        ss.IntArr(f'ss_{pre}_aggregate_worm_burden', default=0, label='Mature worms'),
@@ -85,6 +90,7 @@ class Schisto(Module):
         self.rng_gamma = ss.gamma(shape=lambda self, sim, uids: self._alpha, scale=1.0, name='schisto_harbouring')
         self.rng_worms = ss.poisson(mean=lambda self, sim, uids: self._lam, name='schisto_new_worms')
         self.rng_draws = ss.random(name='schisto_initial_worms') # Not per person: one draw per worm
+        self.rng_referral = ss.random(name='schisto_referral')
         self.rng_delay = ss.uniform(low=lambda self: self.pars.delay_till_hsi_a_repeated, high=lambda self: self.pars.delay_till_hsi_b_repeated, name='schisto_retest_delay')
         self.test_hsi = HSI_Schisto_TestingFollowingSymptoms(self)
         self.treatment_hsi = HSI_Schisto_TreatmentFollowingDiagnosis(self)
@@ -272,6 +278,7 @@ class Schisto(Module):
 
     def do_effect_of_treatment(self, uids, mda=False):
         """ Praziquantel kills a share of each species' adult worms """
+        self.ss_date_last_pzq_treatment[uids] = self.day
         if mda:
             np.add.at(self.ss_MDA_treatment_counter.raw, uids, 1)
         for pre in SPECIES.values():
@@ -372,14 +379,18 @@ class Schisto(Module):
 
     # --- Care
 
+    def recently_treated(self, uids):
+        """ Whether praziquantel given recently (including by MDA) rules out another test """
+        return self.day < self.ss_date_last_pzq_treatment[uids] + self.pars.minimum_days_between_treatment_and_retesting # False if never treated (NaN)
+
     def do_at_generic_first_appt(self, uids, hsi):
-        """ Testing for those with symptoms indicative of schistosomiasis """
+        """ Referral for testing, with some probability, of those with heavy-infection symptoms, unless already on the pathway or recently treated """
         sm = self.sim.symptommanager
-        # TLO bug (kept to match TLO): requires every one of these symptoms (issubset), including both mansoni intensities at once, so no one is tested; fix: any of them
-        has = np.ones(len(uids), dtype=bool)
-        for s in {'ss_sm_moderate', 'ss_sm_heavy', 'ss_sh_moderate', 'ss_sm_heavy'}:
-            has &= sm.has(uids, s)
-        self.sim.healthsystem.schedule(self.test_hsi, uids[has], topen=self.day, priority=0)
+        has = (sm.has(uids, 'ss_sm_heavy') | sm.has(uids, 'ss_sh_heavy')) & ~self.ss_diagnostic_pathway_pending[uids] & ~self.recently_treated(uids)
+        uids = uids[has]
+        uids = uids[self.rng_referral.rvs(uids) < self.pars.prob_referral_for_schisto_testing]
+        self.ss_diagnostic_pathway_pending[uids] = True
+        self.sim.healthsystem.schedule(self.test_hsi, uids, topen=self.day, priority=0)
 
     def praziquantel_dose(self, uids):
         p = self.pars
@@ -465,7 +476,7 @@ class Schisto(Module):
 
 
 class HSI_Schisto_TestingFollowingSymptoms(HSI):
-    """ A test (urine filtration if there are haematobium symptoms, else Kato-Katz), then treatment if positive, or one more try if not """
+    """ A test (urine filtration if there are haematobium symptoms, else Kato-Katz), then treatment if positive, or one more try if the test wasn't available """
     TREATMENT_ID = 'Schisto_Test'
     FACILITY_LEVEL = '1a'
     FOOTPRINTS = [{'LabParasit': 1}]
@@ -474,8 +485,14 @@ class HSI_Schisto_TestingFollowingSymptoms(HSI):
         m = self.module
         sm = self.sim.symptommanager
         hs = self.hs
+        blank = np.zeros(len(uids), dtype=bool) # No lab appointment if the test didn't happen
         for rnd in first_of_each(uids):
+            idx = np.flatnonzero(rnd)
             u, n = uids[rnd], info[rnd]
+            m.ss_diagnostic_pathway_pending[u] = False
+            recent = m.recently_treated(u) # MDA or another treatment may have happened while this test was queued
+            blank[idx[recent]] = True
+            idx, u, n = idx[~recent], u[~recent], n[~recent]
             uf = sm.has(u, 'ss_sh_moderate') | sm.has(u, 'ss_sh_heavy')
             sh, smans = m.ss_sh_infection_status[u], m.ss_sm_infection_status[u]
             names = np.where(uf, np.array(['UF_schisto_test_noWB', 'UF_schisto_test_lowWB', 'UF_schisto_test_moderateWB', 'UF_schisto_test_heavyWB'])[sh],
@@ -486,28 +503,43 @@ class HSI_Schisto_TestingFollowingSymptoms(HSI):
                 result, tried = self.run_dx_test(name, u[rows], report_dxtest_tried=True)
                 positive[rows], done[rows] = result.astype(bool), tried[f'{name}_0']
             self.add_equipment(u[done], {'Ordinary Microscope'})
+            positive &= done
             under5 = m.sim.demography.age_years[u[positive]] <= 5
+            m.ss_diagnostic_pathway_pending[u[positive]] = True
             hs.schedule(m.treatment_hsi, u[positive], topen=m.day, priority=0, footprint=np.where(under5, 0, 1))
-            again = ~positive & (n == 0) # Once more, after a delay
+            blank[idx[~done]] = True
+            again = ~done & (n == 0) # Once more, after a delay
+            m.ss_diagnostic_pathway_pending[u[again]] = True
             hs.schedule(self, u[again], topen=m.day + m.rng_delay.rvs(u[again]).astype(int), priority=0, info=n[again] + 1)
-        return
+        return blank
+
+    def never_ran(self, uids, info):
+        self.module.ss_diagnostic_pathway_pending[uids] = False
 
 
 class HSI_Schisto_TreatmentFollowingDiagnosis(HSI):
-    """ Praziquantel, at a dose by age """
+    """ Praziquantel, at a dose by age (unless given recently, e.g. by MDA while this was queued) """
     TREATMENT_ID = 'Schisto_Treatment'
     FACILITY_LEVEL = '1a'
     FOOTPRINTS = [{'Under5OPD': 1}, {'Over5OPD': 1}] # By age (5 or under) when scheduled
 
     def apply(self, uids, info):
         m = self.module
+        blank = np.zeros(len(uids), dtype=bool)
         for rnd in first_of_each(uids):
             u = uids[rnd]
+            m.ss_diagnostic_pathway_pending[u] = False
+            recent = m.recently_treated(u)
+            blank[np.flatnonzero(rnd)[recent]] = True
+            u = u[~recent]
             dose = m.praziquantel_dose(u)
             for d in np.unique(dose):
                 got = u[dose == d][self.get_consumables(u[dose == d], {m.item_code_for_praziquantel: int(d)})]
                 m.do_effect_of_treatment(got, mda=False)
-        return
+        return blank
+
+    def never_ran(self, uids, info):
+        self.module.ss_diagnostic_pathway_pending[uids] = False
 
 
 class HSI_Schisto_MDA(HSI):

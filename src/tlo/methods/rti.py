@@ -3475,14 +3475,14 @@ class RTI_Medical_Intervention_Death_Event(Event, IndividualScopeEventMixin):
     def __init__(self, module, person_id):
         super().__init__(module, person_id=person_id)
         p = self.module.parameters
-        # The probability of death for each range of ISS scores (NB. the last two ranges overlap)
+        # The probability of death for each range of ISS scores
         self.probabilities_of_death = [
             (range(1, 5), 0),
             (range(5, 10), p['prob_death_iss_less_than_9']),
             (range(10, 16), p['prob_death_iss_10_15']),
             (range(16, 25), p['prob_death_iss_16_24']),
             (range(25, 36), p['prob_death_iss_25_35']),
-            (range(25, 76), p['prob_death_iss_35_plus']),
+            (range(36, 76), p['prob_death_iss_35_plus']),
         ]
 
     def apply(self, person_id):

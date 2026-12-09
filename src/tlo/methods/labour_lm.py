@@ -358,7 +358,7 @@ def predict_probability_delivery_at_home(self, df, rng=None, **externals):
          (df.li_ed_lev == 2, 'rrr_hb_delivery_primary_education'),
          (df.li_ed_lev == 3, 'rrr_hb_delivery_secondary_education'),
          *((df.li_wealth == lev, f'rrr_hb_delivery_wealth_{lev}') for lev in (1, 2, 3, 4)),
-         (df.li_mar_stat == 3, 'rrr_hb_delivery_married')])
+         (df.li_mar_stat == 2, 'rrr_hb_delivery_married')])
 
 
 def predict_postnatal_check(self, df, rng=None, **externals):
@@ -366,7 +366,7 @@ def predict_postnatal_check(self, df, rng=None, **externals):
     Population level to allow for scaling at the initialisation of the simulation. This model predicts an
     individuals probability of receiving postnatal care following their delivery. This model is logistic
     as the parameters are odds and odds ratios and the result is returned as a probability. Odds of PNC are higher in
-    older women, lower in rural women, lower in the poorest women, higher in women with ANC4+, higher in those
+    older women, lower in rural women, higher in women with ANC4+, higher in those
     delivering in a facility and via caeasrean section and lower in women with higher parity
     """
     params = self.parameters
@@ -375,7 +375,6 @@ def predict_postnatal_check(self, df, rng=None, **externals):
         [((df.age_years > 29) & (df.age_years < 36), 'or_pnc_age_30_35'),
          ((df.age_years >= 36), 'or_pnc_age_>35'),
          (~df.li_urban, 'or_pnc_rural'),
-         (df.li_wealth == 1, 'or_pnc_wealth_level_1'),
          ((df.la_parity > 4), 'or_pnc_parity_>4'),
          ((df.ac_total_anc_visits_current_pregnancy > 3), 'or_pnc_anc4+'),
          (externals['mode_of_delivery'] == 'caesarean_section', 'or_pnc_caesarean_delivery'),

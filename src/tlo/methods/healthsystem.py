@@ -1607,13 +1607,26 @@ class HealthSystem(Module):
                 return False
         return True
 
-    def _call_did_not_run_and_hold_over(self, item: HSIEventQueueItem, hold_over: List[HSIEventQueueItem]) -> None:
+    def _call_did_not_run_and_hold_over(
+        self, item: HSIEventQueueItem, hold_over: List[HSIEventQueueItem], log_never_ran: bool = False
+    ) -> None:
         """Call `did_not_run` for the HSI event of a queue item that cannot run: if this returns no response or a True
         signal, add the item to the hold-over queue (otherwise -- the disease module returns False -- the event is not
-        rescheduled and will not run). Then log that the event did not run."""
+        rescheduled and will not run). Then log that the event did not run. With `log_never_ran` (mode 2), an event
+        that will not be rescheduled is instead logged as never ran."""
         event = item.hsi_event
         if event.did_not_run() is not False:
             hp.heappush(hold_over, item)
+        elif log_never_ran:
+            fully_defined = event.facility_info is not None
+            self.write_to_never_ran_hsi_log(
+                event_details=event.as_namedtuple(),
+                person_id=event.target if fully_defined else -1,
+                facility_id=event.facility_info.id if fully_defined else -1,
+                priority=item.priority,
+                clinic=item.clinic_eligibility,
+            )
+            return
         self.record_hsi_event(
             hsi_event=event,
             actual_appt_footprint=event.EXPECTED_APPT_FOOTPRINT,
@@ -1865,7 +1878,7 @@ class HealthSystemScheduler(RegularEvent, PopulationScopeEventMixin):
             elif not capabilities_still_available.issuperset(event.expected_time_requests):
                 # The event is now due to run today and the person is confirmed to be still alive, but some of the
                 # officers required have run out: do not run.
-                self.module._call_did_not_run_and_hold_over(next_event_tuple, hold_over)
+                self.module._call_did_not_run_and_hold_over(next_event_tuple, hold_over, log_never_ran=True)
 
             else:
                 # Officers still available: run event immediately. Note: in current logic, a little overtime is
@@ -1973,7 +1986,7 @@ class HealthSystemScheduler(RegularEvent, PopulationScopeEventMixin):
                 # In previous iteration, have already run all the events for today that could run
                 # given capabilities available, so put back any remaining events due today to the
                 # hold_over queue as it would not be possible to run them today.
-                self.module._call_did_not_run_and_hold_over(next_event_tuple, hold_over)
+                self.module._call_did_not_run_and_hold_over(next_event_tuple, hold_over, log_never_ran=True)
 
         # add events from the list_of_events_not_due_today back into the queue
         while len(list_of_events_not_due_today) > 0:
@@ -2012,9 +2025,11 @@ class HealthSystemScheduler(RegularEvent, PopulationScopeEventMixin):
                 did_run=True,
             )
 
-        # Restart the total footprint of all calls today, beginning with those due to existing in-patients.
+        # Restart the total footprint of all calls - and across all clinics - today.
         # Important: Here we assign all inpatient bed-days to the GenericClinic
+        self.module.running_total_footprint = defaultdict(Counter)
         self.module.running_total_footprint["GenericClinic"] = inpatient_footprints
+        
 
         # Create hold-over list. This will hold events that cannot occur today before they are added back to the queue.
         hold_over = list()

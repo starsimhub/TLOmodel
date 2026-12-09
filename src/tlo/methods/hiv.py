@@ -536,10 +536,10 @@ class Hiv(Module, GenericFirstAppointmentsMixin):
         return [
             Predictor("li_urban").when(False, p["rr_rural"]),
             Predictor("li_wealth", conditions_are_mutually_exclusive=True)
-            .when(2, p["rr_windex_poorer"])
+            .when(4, p["rr_windex_poorer"])
             .when(3, p["rr_windex_middle"])
-            .when(4, p["rr_windex_richer"])
-            .when(5, p["rr_windex_richest"]),
+            .when(2, p["rr_windex_richer"])
+            .when(1, p["rr_windex_richest"]),
             Predictor("li_ed_lev", conditions_are_mutually_exclusive=True)
             .when(2, p["rr_edlevel_primary"])
             .when(3, p["rr_edlevel_secondary"]),
@@ -562,7 +562,7 @@ class Hiv(Module, GenericFirstAppointmentsMixin):
             Predictor("hv_behaviour_change").when(True, p["rr_behaviour_change"])
         ]
         conditional_predictors = [
-            Predictor().when('(ss_sh_infection_status == "High-infection") &(sex == "F")', p["rr_schisto"]),
+            Predictor().when('(ss_sh_infection_status == "Heavy-infection") &(sex == "F")', p["rr_schisto"]),
         ] if "Schisto" in self.sim.modules else []
         self.lm["rr_of_infection"] = LinearModel.multiplicative(*(predictors + conditional_predictors))
 
@@ -2611,7 +2611,7 @@ class HSI_Hiv_EndOfLifeCare(_HivHSI):
     def apply(self, person_id, squeeze_factor):
         df = self.sim.population.props
 
-        if not df.at[person_id, "is_alive"] or df.at[person_id, "hv_art"] == "virally_suppressed":
+        if not df.at[person_id, "is_alive"] or df.at[person_id, "hv_art"] == "on_VL_suppressed":
             return self.sim.modules["HealthSystem"].get_blank_appt_footprint()
 
         logger.debug(key="message", data=f"HSI_Hiv_EndOfLifeCare: inpatient admission for {person_id}")

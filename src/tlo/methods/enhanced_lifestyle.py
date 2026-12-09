@@ -720,7 +720,7 @@ class LifestyleModels:
         for level in range(3, 6):
             wealth.when(level, or_per_lower_wealth ** (level - 1))
         return LinearModel(LinearModelType.LOGISTIC,
-                           1 / (1 - self.params['init_p_no_access_handwashing_wealth1']),
+                           self.params['init_p_no_access_handwashing_wealth1'] / (1 - self.params['init_p_no_access_handwashing_wealth1']),
                            wealth)
 
     def salt_intake_linear_model(self) -> LinearModel:
@@ -749,7 +749,7 @@ class LifestyleModels:
         p = self.params
         wealth = Predictor('li_wealth')
         for level in range(2, 6):
-            wealth.when(level, (p['init_or_higher_bmi_per_higher_wealth_level'] ** level) ** bmi_power)
+            wealth.when(level, (p['init_or_higher_bmi_per_higher_wealth_level'] ** (level - 1)) ** bmi_power)
 
         return LinearModel(LinearModelType.LOGISTIC,
                            init_odds_bmi_urban_m_not_high_sugar_age1529_not_tob_wealth1[index],
@@ -887,7 +887,7 @@ class LifestyleModels:
             adults_not_tob = df.index[(df.age_years >= 15) & df.is_alive & ~df.li_tob]
             eff_p_tob = pd.Series(data=p['r_tob'], index=adults_not_tob, dtype=float)
             eff_p_tob.loc[(df.sex == 'M') & (df.age_years >= 20) & (df.age_years < 40)] *= p['rr_tob_age2039']
-            eff_p_tob.loc[(df.sex == 'M') & df.age_years >= 40] *= p['rr_tob_agege40']
+            eff_p_tob.loc[(df.sex == 'M') & (df.age_years >= 40)] *= p['rr_tob_agege40']
             eff_p_tob.loc[df.sex == 'F'] *= p['rr_tob_f']
             eff_p_tob *= p['rr_tob_wealth'] ** (pd.to_numeric(df.loc[adults_not_tob, 'li_wealth']) - 1)
             tob_trans.loc[adults_not_tob] = rng.random_sample(len(adults_not_tob)) < eff_p_tob
@@ -1084,7 +1084,7 @@ class LifestyleModels:
             # select individuals who are not high salt and make some to be high salt
             not_high_salt_idx = df.index[~df.li_high_salt & df.is_alive]
             eff_rate_high_salt = pd.Series(data=p['r_high_salt_urban'], index=not_high_salt_idx, dtype=float)
-            eff_rate_high_salt[df.li_urban] *= p['rr_high_salt_rural']
+            eff_rate_high_salt[~df.li_urban] *= p['rr_high_salt_rural']
             random_draw = rng.random_sample(len(not_high_salt_idx))
             trans_high_salt.loc[not_high_salt_idx[random_draw < eff_rate_high_salt]] = True
 
@@ -1143,7 +1143,7 @@ class LifestyleModels:
             eff_rate_higher_bmi[df.age_years >= 50] *= p['rr_higher_bmi_agege50']
             eff_rate_higher_bmi[df.li_tob] *= p['rr_higher_bmi_tob']
             for level in range(2, 6):
-                eff_rate_higher_bmi[df.li_wealth == level] *= p['rr_higher_bmi_per_higher_wealth'] ** level
+                eff_rate_higher_bmi[df.li_wealth == level] *= p['rr_higher_bmi_per_higher_wealth'] ** (level - 1)
             eff_rate_higher_bmi[df.li_high_sugar] *= p['rr_higher_bmi_high_sugar']
 
             random_draw = rng.random_sample(len(bmi_cat_1_to_4_idx))
@@ -1154,7 +1154,7 @@ class LifestyleModels:
             # possible decrease in category of bmi
             bmi_cat_3_to_5_idx = df.index[df.is_alive & df.li_bmi.isin(range(3, 6)) & (df.age_years >= 15)]
             eff_rate_lower_bmi = pd.Series(data=p['r_lower_bmi'], index=bmi_cat_3_to_5_idx, dtype=float)
-            eff_rate_lower_bmi[df.li_urban] *= p['rr_lower_bmi_tob']
+            eff_rate_lower_bmi[df.li_tob] *= p['rr_lower_bmi_tob']
             eff_rate_lower_bmi.loc[df.li_exposed_to_campaign_weight_reduction] *= p['rr_lower_bmi_pop_advice_weight']
             random_draw = rng.random_sample(len(bmi_cat_3_to_5_idx))
             newly_decrease_bmi_cat_idx = bmi_cat_3_to_5_idx[random_draw < eff_rate_lower_bmi]

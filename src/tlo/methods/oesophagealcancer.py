@@ -293,7 +293,7 @@ class OesophagealCancer(cancer_common.CancerModuleMixin, Module, GenericFirstApp
                 cancer_common.stage_predictor('oc_status', [
                     ('low_grade_dysplasia', p['rr_dysphagia_low_grade_dysp'] * r_stage1),
                     # NB. This category is mis-spelled (so those with high grade dysplasia do not develop dysphagia)
-                    ('high_grade_dysplaisa', p['rr_dysphagia_high_grade_dysp'] * r_stage1),
+                    ('high_grade_dysplasia', p['rr_dysphagia_high_grade_dysp'] * r_stage1),
                     ('stage1', r_stage1),
                     ('stage2', p['rr_dysphagia_stage2'] * r_stage1),
                     ('stage3', p['rr_dysphagia_stage3'] * r_stage1),

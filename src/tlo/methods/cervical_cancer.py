@@ -300,7 +300,7 @@ class CervicalCancer(Module, GenericFirstAppointmentsMixin):
 
         def unsuppressed_hiv():
             return [Predictor().when(f'hv_inf & (hv_art == "{art}")', (p['rr_progress_cc_hiv']))
-                    for art in ("on_not_vl_suppressed", "not")]
+                    for art in ("on_not_VL_suppressed", "not")]
 
         lm['hpv'] = LinearModel(
             LinearModelType.MULTIPLICATIVE,
@@ -1063,7 +1063,7 @@ class CervicalCancerLoggingEvent(RegularEvent, PopulationScopeEventMixin):
             "n_diagnosed_1_year_ago": diagnosed_1_year_ago.sum(),
             "n_diagnosed_1_year_ago_died": (diagnosed_1_year_ago & ~df.is_alive).sum(),
             "n_women_hiv_unsuppressed": (alive_women_15plus & (
-                ((df['hv_art'] == 'on_not_vl_suppressed') | (df['hv_art'] == 'not')) & (df['hv_inf']))).sum(),
+                ((df['hv_art'] == 'on_not_VL_suppressed') | (df['hv_art'] == 'not')) & (df['hv_inf']))).sum(),
             "n_women_hivneg": (alive_women & (df['age_years'] > 15) & (~df['hv_inf'])).sum(),
             "n_women_hivpos": (alive_women & (df['age_years'] > 15) & (df['hv_inf'])).sum(),
             "n_thermoabl_past_year": n_past_year('ce_date_thermoabl'),

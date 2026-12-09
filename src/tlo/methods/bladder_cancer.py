@@ -269,7 +269,7 @@ class BladderCancer(cancer_common.CancerModuleMixin, Module, GenericFirstAppoint
             .when('.between(0,14)', 0.0)
         ]
         conditional_predictors = [
-            Predictor('ss_sh_infection_status').when('High-infection', p['rp_bladder_cancer_schisto_h']),
+            Predictor('ss_sh_infection_status').when('Heavy-infection', p['rp_bladder_cancer_schisto_h']),
         ] if "Schisto" in self.sim.modules else []
         return LinearModel(LinearModelType.MULTIPLICATIVE, intercept, *(predictors + conditional_predictors))
 
@@ -287,7 +287,7 @@ class BladderCancer(cancer_common.CancerModuleMixin, Module, GenericFirstAppoint
             Predictor('bc_status').when('none', 1.0).otherwise(0.0),
         ]
         conditional_predictors = [
-            Predictor('ss_sh_infection_status').when('High-infection', p['rp_bladder_cancer_schisto_h']),
+            Predictor('ss_sh_infection_status').when('Heavy-infection', p['rp_bladder_cancer_schisto_h']),
         ] if "Schisto" in self.sim.modules else []
         return {
             'tis_t1': LinearModel(LinearModelType.MULTIPLICATIVE, p['r_tis_t1_bladder_cancer_none'],
